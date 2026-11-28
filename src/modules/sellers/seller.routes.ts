@@ -43,6 +43,7 @@ import { NotificationCategory, NotificationPriority } from '../notifications/not
 import { interGovernorateTrackingService } from '../../services/delivery/inter-governorate-tracking.service';
 import { WishlistAlertsJob } from '../../services/jobs/wishlist-alerts.job';
 import { StorefrontInvalidatorService } from '../../services/storefront-invalidator.service';
+import { invalidateHomeFeedCache } from '../home/home.routes';
 import { formatProductForClient } from '../../utils/product-formatter.util';
 import { parseNonNegativeMoney } from '../../utils/non-negative-money.util';
 
@@ -1970,6 +1971,7 @@ async function updateSellerProduct(userId: string, productId: string, body: any)
 
   if (updatedProduct) {
     const store = seller.stores.find((s) => s.id === updatedProduct.storeId) || seller.stores[0];
+    invalidateHomeFeedCache().catch(() => {});
     StorefrontInvalidatorService.onProductMutation({
       productId: updatedProduct.id,
       slug: updatedProduct.slug,
@@ -1979,6 +1981,33 @@ async function updateSellerProduct(userId: string, productId: string, body: any)
     }).catch((err) => {
       console.warn('[updateSellerProduct] Invalidation error:', err);
     });
+
+    const inv = updatedProduct.inventory;
+    if (inv) {
+      try {
+        const available = Math.max(0, inv.quantity - (inv.reserved || 0));
+        const socket = SocketService.get();
+        if (socket) {
+          socket.emitGlobal('inventory:updated', {
+            productId: updatedProduct.id,
+            quantity: inv.quantity,
+            available,
+            reserved: inv.reserved,
+            status: available <= 0 ? 'Out' : (available <= (inv.lowStockAlert || 5) ? 'Low' : 'Good'),
+            timestamp: new Date().toISOString(),
+          });
+          socket.emitGlobal('product:stock_updated', {
+            productId: updatedProduct.id,
+            stock: available,
+            totalStock: inv.quantity,
+            reservedStock: inv.reserved,
+            availableStock: available,
+            isInStock: available > 0,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      } catch (_) {}
+    }
   }
 
   return formatProductForClient(updatedProduct);
@@ -2204,6 +2233,17 @@ router.post('/me/inventory/adjust', async (req: Request, res: Response, next: Ne
       },
     });
 
+    // Synchronize default/single variant if exists
+    try {
+      const variants = await prisma.productVariant.findMany({ where: { productId } });
+      if (variants.length === 1) {
+        await prisma.productVariant.update({
+          where: { id: variants[0].id },
+          data: { stockQuantity: parsedQty },
+        });
+      }
+    } catch (_) {}
+
     const available = Math.max(0, inventory.quantity - inventory.reserved);
     const status = available <= 0 ? 'Out' : available <= inventory.lowStockAlert ? 'Low' : 'Good';
 
@@ -2212,14 +2252,47 @@ router.post('/me/inventory/adjust', async (req: Request, res: Response, next: Ne
       WishlistAlertsJob.onProductStockRestocked(productId).catch(() => {});
     }
 
-    // Broadcast stock adjustment realtime
+    // Invalidate Redis home feed & storefront caches
+    invalidateHomeFeedCache().catch(() => {});
+    const store = seller.stores.find((s) => s.id === product.storeId) || seller.stores[0];
+    StorefrontInvalidatorService.onProductMutation({
+      productId: product.id,
+      slug: product.slug,
+      storeId: store?.id,
+      storeSlug: store?.slug,
+      categoryId: product.categoryId,
+    }).catch((err) => {
+      console.warn('[adjustInventory] Invalidation error:', err);
+    });
+
+    // Broadcast stock adjustment realtime across customer, seller, and admin platforms
     try {
-      SocketService.get()?.emitGlobal('inventory:updated', {
-        productId,
-        quantity: inventory.quantity,
-        available,
-        status,
-      });
+      const socket = SocketService.get();
+      if (socket) {
+        socket.emitGlobal('inventory:updated', {
+          productId,
+          quantity: inventory.quantity,
+          available,
+          reserved: inventory.reserved,
+          status,
+          timestamp: new Date().toISOString(),
+        });
+        socket.emitGlobal('product:stock_updated', {
+          productId,
+          stock: available,
+          totalStock: inventory.quantity,
+          reservedStock: inventory.reserved,
+          availableStock: available,
+          isInStock: available > 0,
+          timestamp: new Date().toISOString(),
+        });
+        socket.emitGlobal('catalog:updated', {
+          productId,
+          storeId: product.storeId,
+          categoryId: product.categoryId,
+          timestamp: Date.now(),
+        });
+      }
     } catch (_) {}
 
     ResponseUtil.success(res, {

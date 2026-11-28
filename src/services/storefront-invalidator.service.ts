@@ -141,7 +141,7 @@ export class StorefrontInvalidatorService {
       } catch (_) {}
     }
 
-    // 4. Broadcast real-time WebSocket event to all connected customer apps
+    // 4. Broadcast real-time WebSocket event to all connected customer, seller, and admin apps
     try {
       const { SocketService } = await import('./websocket/socket.service');
       const socket = SocketService.get();
@@ -159,6 +159,34 @@ export class StorefrontInvalidatorService {
           storeId,
           timestamp: Date.now(),
         });
+
+        // Broadcast authoritative live stock state on catalog mutation
+        if (!isDelete) {
+          try {
+            const { prisma } = await import('../database/prisma');
+            const inv = await prisma.inventory.findUnique({ where: { productId } });
+            if (inv) {
+              const available = Math.max(0, inv.quantity - inv.reserved);
+              socket.emitGlobal('inventory:updated', {
+                productId,
+                quantity: inv.quantity,
+                available,
+                reserved: inv.reserved,
+                status: available <= 0 ? 'Out' : available <= inv.lowStockAlert ? 'Low' : 'Good',
+                timestamp: new Date().toISOString(),
+              });
+              socket.emitGlobal('product:stock_updated', {
+                productId,
+                stock: available,
+                totalStock: inv.quantity,
+                reservedStock: inv.reserved,
+                availableStock: available,
+                isInStock: available > 0,
+                timestamp: new Date().toISOString(),
+              });
+            }
+          } catch (_) {}
+        }
       }
     } catch (_) {}
   }

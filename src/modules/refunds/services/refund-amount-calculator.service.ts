@@ -16,6 +16,10 @@ import { prisma } from '../../../database/prisma';
 import { AppError } from '../../../middleware/error.middleware';
 import { PaymentStatus, PaymentMethodType, OrderStatus, SellerOrderStatus, RefundStatus } from '@prisma/client';
 import { TaxMath } from '../../tax/tax.math';
+import {
+  heavyDeliveryService,
+  type HeavyProductShippingInput,
+} from '../../../services/delivery/heavy-delivery.service';
 
 export interface RequestedRefundLineItem {
   orderItemId: string;
@@ -57,6 +61,9 @@ export interface RefundCalculationResult {
   sellerSuborderTotal: number;
   shippingFeeCollected: number;
   shippingRefundAmount: number;
+  revisedDeliveryFee?: number;
+  originalDeliveryFee?: number;
+  deliveryRecalculationReason?: string;
   totalPriorRefunded: number;
   totalPendingReserved: number;
   remainingOrderRefundableCap: number;
@@ -97,9 +104,10 @@ export class RefundAmountCalculator {
           include: {
             items: {
               include: {
-                product: { select: { id: true, nameAr: true, nameEn: true, isActive: true } },
+                product: true,
               },
             },
+            deliveryQuoteSnapshot: true,
           },
         },
         refundRequests: {
@@ -333,12 +341,11 @@ export class RefundAmountCalculator {
       });
     }
 
-    // 6. Shipping Fee Refund Allocation:
-    // Only refundable if:
-    // A complete seller-order refund also returns the customer-paid delivery charge.
-    // Partial refunds can include delivery only when the refund policy explicitly allows it.
+    // 6. Shipping Fee Refund Allocation & Capacity-Based Recalculation (§20):
     let shippingRefundAmount = 0;
     const shippingFeeCollected = sellerDeliveryCharge;
+    let revisedDeliveryFee = shippingFeeCollected;
+    let deliveryRecalculationReason = 'DEFAULT';
 
     const isAllItemsInSuborderRefunded = targetSellerOrder.items.every((soItem: any) => {
       const line = lineItems.find((l) => l.orderItemId === soItem.id);
@@ -351,20 +358,113 @@ export class RefundAmountCalculator {
       return reqQty + priorQty >= soItem.quantity;
     });
 
-    const shouldRefundShipping = isAllItemsInSuborderRefunded || (policyAllowShipping && requestShippingRefund);
-    if (shouldRefundShipping && shippingFeeCollected > 0) {
-      // Check if shipping was already refunded on a prior refund request
-      const priorShippingRefunded = (order.refundRequests || []).some(
-        (r: any) =>
-          r.sellerId === targetSellerId &&
-          (r.status === RefundStatus.REFUND_COMPLETED || r.status === RefundStatus.REFUNDED) &&
-          (r.metadata?.includes('shippingRefunded:true') ||
-            r.metadata?.includes('"refundShipping":true') ||
-            r.description?.includes('استرجاع رسوم الشحن') ||
-            r.description?.includes('استرجاع قيمة التوصيل'))
-      );
-      if (!priorShippingRefunded) {
+    const isPreDispatch = [
+      SellerOrderStatus.PENDING,
+      SellerOrderStatus.CONFIRMED,
+      SellerOrderStatus.PROCESSING,
+      SellerOrderStatus.READY_TO_SHIP,
+    ].includes(targetSellerOrder.status);
+
+    if (isPreDispatch) {
+      if (isAllItemsInSuborderRefunded) {
+        // Complete cancellation / refund before departure: full delivery fee refund (§20-A)
         shippingRefundAmount = shippingFeeCollected;
+        revisedDeliveryFee = 0;
+        deliveryRecalculationReason = 'PRE_DISPATCH_FULL_REFUND';
+      } else {
+        // Partial pre-dispatch refund: recalculate remaining load, vehicle, and trips (§20-A)
+        const remainingPhysicalItems: HeavyProductShippingInput[] = [];
+        let remainingSubtotal = 0;
+
+        for (const soItem of targetSellerOrder.items) {
+          const line = lineItems.find((l) => l.orderItemId === soItem.id);
+          const reqQty = line ? line.requestedQuantity : 0;
+          const priorQty = (order.refundRequests || [])
+            .filter((r: any) => r.status === RefundStatus.REFUND_COMPLETED || r.status === RefundStatus.REFUNDED)
+            .flatMap((r: any) => r.items)
+            .filter((ri: any) => ri.orderItemId === soItem.id)
+            .reduce((sum: number, ri: any) => sum + ri.quantity, 0);
+          const remainingQty = soItem.quantity - reqQty - priorQty;
+
+          if (remainingQty > 0) {
+            remainingSubtotal += (Number(soItem.unitPrice || 0) * remainingQty);
+            if (!soItem.isDigital) {
+              const p = soItem.product || {};
+              remainingPhysicalItems.push({
+                productId: soItem.productId,
+                name: soItem.productNameAr || soItem.productNameEn || p.nameAr,
+                quantity: remainingQty,
+                weightKg: (soItem as any).weightKg ?? p.packageWeightKg ?? p.weight ?? 1.0,
+                lengthCm: (soItem as any).lengthCm ?? p.packageLengthCm ?? p.lengthCm,
+                widthCm: (soItem as any).widthCm ?? p.packageWidthCm ?? p.widthCm,
+                heightCm: (soItem as any).heightCm ?? p.packageHeightCm ?? p.heightCm,
+                sellingUnit: (soItem as any).sellingUnit ?? p.sellingUnit,
+                unitDimensionsJson: (soItem as any).unitDimensionsJson ?? p.unitDimensionsJson,
+                isDigital: false,
+                requiresForklift: Boolean((soItem as any).requiresForklift ?? p.requiresForklift),
+                requiresCrane: Boolean((soItem as any).requiresCrane ?? p.requiresCrane),
+                requiresSpecialVehicle: Boolean((soItem as any).requiresSpecialVehicle ?? p.requiresSpecialVehicle),
+                isHazardous: Boolean((soItem as any).isHazardous ?? (p as any).isHazardous),
+                isFragile: Boolean((soItem as any).isFragile ?? p.isFragile),
+              });
+            }
+          }
+        }
+
+        if (remainingPhysicalItems.length === 0) {
+          shippingRefundAmount = shippingFeeCollected;
+          revisedDeliveryFee = 0;
+          deliveryRecalculationReason = 'PRE_DISPATCH_NO_REMAINING_PHYSICAL_ITEMS';
+        } else {
+          // Recalculate remaining cargo load and vehicle requirement
+          const snap = targetSellerOrder.deliveryQuoteSnapshot;
+          const isInterGov = Boolean(targetSellerOrder.isInterGovernorate || snap?.isInterGovernorate);
+          const distanceKm = snap?.distanceKm || 10.0;
+
+          const remainingCargo = heavyDeliveryService.analyzeShipmentCargo(remainingPhysicalItems);
+          const remainingMatch = await heavyDeliveryService.matchVehicle(remainingCargo);
+          const revisedPricing = await heavyDeliveryService.calculateHeavyPricing(remainingCargo, remainingMatch, {
+            distanceKm,
+            isInterGovernorate: isInterGov,
+            originGovernorate: snap?.routeKey?.split(':')[0],
+            destinationGovernorate: snap?.routeKey?.split(':')[1],
+          });
+
+          const calculatedNewFee = revisedPricing.finalDeliveryFee;
+          if (calculatedNewFee < shippingFeeCollected) {
+            // Vehicle size or trips decreased -> refund the difference!
+            shippingRefundAmount = Math.max(0, shippingFeeCollected - calculatedNewFee);
+            revisedDeliveryFee = calculatedNewFee;
+            deliveryRecalculationReason = 'VEHICLE_OR_TRIPS_REDUCED';
+          } else {
+            // Vehicle requirement and trips unchanged -> retain fixed vehicle hire cost!
+            shippingRefundAmount = 0;
+            revisedDeliveryFee = shippingFeeCollected;
+            deliveryRecalculationReason = 'VEHICLE_RETAINED_SAME_TRIPS';
+          }
+
+          // Check Free Delivery Promotion threshold:
+          const originalPromoDiscount = Number(targetSellerOrder.shippingPromotionDiscount || 0);
+          if (originalPromoDiscount > 0) {
+            const promoThreshold = 50000.0;
+            if (remainingSubtotal < promoThreshold) {
+              shippingRefundAmount = 0;
+              deliveryRecalculationReason = 'FREE_SHIPPING_THRESHOLD_LOST';
+            }
+          }
+        }
+      }
+    } else {
+      // Post-dispatch / Delivered / Completed (§20-B):
+      // Transport service has already departed or been performed -> delivery fee retained.
+      if (isAllItemsInSuborderRefunded && (policyAllowShipping && requestShippingRefund)) {
+        shippingRefundAmount = shippingFeeCollected;
+        revisedDeliveryFee = 0;
+        deliveryRecalculationReason = 'POST_DISPATCH_FULL_POLICY_ALLOWED';
+      } else {
+        shippingRefundAmount = 0;
+        revisedDeliveryFee = shippingFeeCollected;
+        deliveryRecalculationReason = 'POST_DISPATCH_TRANSPORT_INCURRED';
       }
     }
 
@@ -404,6 +504,9 @@ export class RefundAmountCalculator {
       sellerSuborderTotal: Number(targetSellerOrder.subtotal || 0),
       shippingFeeCollected,
       shippingRefundAmount,
+      revisedDeliveryFee,
+      originalDeliveryFee: shippingFeeCollected,
+      deliveryRecalculationReason,
       totalPriorRefunded,
       totalPendingReserved,
       remainingOrderRefundableCap,

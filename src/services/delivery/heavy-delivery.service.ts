@@ -42,6 +42,8 @@ export type HeavyCargoClassification =
   | 'GENERAL_BULKY'
   | 'STANDARD_PARCEL';
 
+export type TransportClass = 'NORMAL' | 'MEDIUM' | 'HEAVY';
+
 export type ProductDeliveryClass =
   | 'DIGITAL'
   | 'STANDARD_PARCEL'
@@ -77,10 +79,18 @@ export interface HeavyProductShippingInput {
   categoryNameAr?: string | null;
   categoryNameEn?: string | null;
   isDigital?: boolean | null;
+  // Configurable attributes (§14 - §16)
+  transportClass?: TransportClass;
+  stackingRestricted?: boolean | null;
+  doNotStack?: boolean | null;
+  isHazardous?: boolean | null;
+  sellerRequiresVehicle?: string | null;
+  sellerHeavyDeliveryRequirement?: boolean | null;
 }
 
 export interface ItemDeliveryEligibility {
   deliveryClass: ProductDeliveryClass;
+  transportClass: TransportClass;
   isHeavy: boolean;
   isDigital: boolean;
   requiresSellerConfirmation: boolean;
@@ -98,14 +108,23 @@ export interface ItemDeliveryEligibility {
   specialVehicleType?: string;
   cargoClassification: HeavyCargoClassification;
   cargoDescriptionAr: string;
+  isHazardous?: boolean;
+  stackingRestricted?: boolean;
 }
 
 export interface ShipmentPartitionResult {
   hasMixedShipments: boolean;
+  canConsolidate: boolean;
+  consolidationVehicle?: string;
+  consolidationReason?: string;
+  cannotConsolidateReason?: string;
   digitalItems: HeavyProductShippingInput[];
+  normalItems: HeavyProductShippingInput[];
+  mediumItems: HeavyProductShippingInput[];
   standardItems: HeavyProductShippingInput[];
   heavyItems: HeavyProductShippingInput[];
   unconfirmedItems: HeavyProductShippingInput[];
+  incompatiblePairs?: Array<{ item1: string; item2: string; reason: string }>;
 }
 
 export interface DeliverySubShipment {
@@ -114,6 +133,7 @@ export interface DeliverySubShipment {
   storeId?: string;
   storeName?: string;
   shipmentType: 'STANDARD' | 'HEAVY' | 'DIGITAL';
+  transportClass?: TransportClass;
   titleAr: string;
   titleEn: string;
   items: Array<{
@@ -123,8 +143,10 @@ export interface DeliverySubShipment {
     weightKg?: number;
     isDigital?: boolean;
     sellingUnit?: string;
+    transportClass?: TransportClass;
   }>;
   totalWeightKg: number;
+  totalVolumeCbm?: number;
   deliveryFee: number;
   baseFee: number;
   distanceCharge: number;
@@ -137,6 +159,8 @@ export interface DeliverySubShipment {
   vehicleNameAr?: string;
   vehicleNameEn?: string;
   palletCount?: number;
+  tripsCount?: number;
+  utilizationPercent?: number;
   requiresForklift?: boolean;
   requiresCrane?: boolean;
   allowedDeliveryMethods: Array<{
@@ -153,6 +177,7 @@ export interface DeliverySubShipment {
 export interface CargoAnalysisResult {
   isHeavyOrBulky: boolean;
   classification: HeavyCargoClassification;
+  transportClass: TransportClass;
   totalActualWeightKg: number;
   totalVolumetricWeightKg: number;
   chargeableWeightKg: number;
@@ -171,6 +196,10 @@ export interface CargoAnalysisResult {
   hasIncompleteSpecs: boolean;
   incompleteReason?: string;
   cargoDescriptionAr: string;
+  utilizationPercent?: number;
+  cannotShareReason?: string;
+  isHazardous?: boolean;
+  stackingRestricted?: boolean;
 }
 
 export interface VehicleMatchResult {
@@ -179,6 +208,10 @@ export interface VehicleMatchResult {
   exceedsCapacity: boolean;
   requiresManualQuote: boolean;
   tripsCount: number;
+  utilizationPercent: number;
+  weightUtilization: number;
+  volumeUtilization: number;
+  selectedVehicleCode?: string;
   reason?: string;
 }
 
@@ -209,8 +242,12 @@ export interface HeavyPricingBreakdown {
   vehicleCode: string;
   vehicleNameAr: string;
   vehicleNameEn: string;
+  transportClass: TransportClass;
   palletCount: number;
   tripsCount: number;
+  utilizationPercent: number;
+  fixedHireCost: number;
+  productHandlingCost: number;
   baseFee: number;
   distanceCharge: number;
   loadingFee: number;
@@ -229,10 +266,50 @@ export interface HeavyPricingBreakdown {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Default Heavy Vehicle Classes (Production Fallback)
+// Default Heavy & Multi-Transport Vehicle Classes (Production Fallback)
 // ──────────────────────────────────────────────────────────────────────────────
 
 export const DEFAULT_HEAVY_VEHICLES = [
+  {
+    code: 'MOTORCYCLE',
+    nameAr: 'دراجة نارية (طرود عادية وخفيفة)',
+    nameEn: 'Motorcycle Delivery',
+    maxWeightKg: 15.0,
+    maxVolumeCbm: 0.04,
+    maxLengthCm: 50.0,
+    maxWidthCm: 40.0,
+    maxHeightCm: 40.0,
+    baseFee: 1500.0,
+    ratePerKm: 100.0,
+    interGovernorateHireRate: 12000.0,
+    loadingFee: 0.0,
+    unloadingFee: 0.0,
+    requiresCrane: false,
+    requiresForklift: false,
+    isActive: true,
+    priority: 0,
+    transportClass: 'NORMAL',
+  },
+  {
+    code: 'SMALL_VEHICLE',
+    nameAr: 'مركبة صغيرة / فان (بضائع متوسطة)',
+    nameEn: 'Small Vehicle / Cargo Van',
+    maxWeightKg: 350.0,
+    maxVolumeCbm: 1.5,
+    maxLengthCm: 160.0,
+    maxWidthCm: 120.0,
+    maxHeightCm: 110.0,
+    baseFee: 3500.0,
+    ratePerKm: 150.0,
+    interGovernorateHireRate: 25000.0,
+    loadingFee: 500.0,
+    unloadingFee: 500.0,
+    requiresCrane: false,
+    requiresForklift: false,
+    isActive: true,
+    priority: 1,
+    transportClass: 'MEDIUM',
+  },
   {
     code: 'PICKUP_1T',
     nameAr: 'شاحنة صغيرة / ونيت (1 طن)',
@@ -250,7 +327,8 @@ export const DEFAULT_HEAVY_VEHICLES = [
     requiresCrane: false,
     requiresForklift: false,
     isActive: true,
-    priority: 1,
+    priority: 2,
+    transportClass: 'HEAVY',
   },
   {
     code: 'LIGHT_TRUCK_3T',
@@ -269,7 +347,8 @@ export const DEFAULT_HEAVY_VEHICLES = [
     requiresCrane: false,
     requiresForklift: false,
     isActive: true,
-    priority: 2,
+    priority: 3,
+    transportClass: 'HEAVY',
   },
   {
     code: 'MEDIUM_TRUCK_5T',
@@ -288,7 +367,8 @@ export const DEFAULT_HEAVY_VEHICLES = [
     requiresCrane: false,
     requiresForklift: false,
     isActive: true,
-    priority: 3,
+    priority: 4,
+    transportClass: 'HEAVY',
   },
   {
     code: 'HEAVY_TRUCK_10T',
@@ -307,7 +387,8 @@ export const DEFAULT_HEAVY_VEHICLES = [
     requiresCrane: false,
     requiresForklift: false,
     isActive: true,
-    priority: 4,
+    priority: 5,
+    transportClass: 'HEAVY',
   },
   {
     code: 'TRAILER_30T',
@@ -326,7 +407,8 @@ export const DEFAULT_HEAVY_VEHICLES = [
     requiresCrane: false,
     requiresForklift: true,
     isActive: true,
-    priority: 5,
+    priority: 6,
+    transportClass: 'HEAVY',
   },
   {
     code: 'FLATBED',
@@ -345,7 +427,8 @@ export const DEFAULT_HEAVY_VEHICLES = [
     requiresCrane: true,
     requiresForklift: true,
     isActive: true,
-    priority: 6,
+    priority: 7,
+    transportClass: 'HEAVY',
   },
   {
     code: 'LOWBED',
@@ -364,13 +447,163 @@ export const DEFAULT_HEAVY_VEHICLES = [
     requiresCrane: true,
     requiresForklift: true,
     isActive: true,
-    priority: 7,
+    priority: 8,
+    transportClass: 'HEAVY',
   },
 ];
 
 // ──────────────────────────────────────────────────────────────────────────────
-// In-Memory Vehicle Cache
+// Vehicle Safety & Transport Compatibility Helpers (§14, §15 Scenario D)
 // ──────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Vehicle Safety & Transport Compatibility Validator.
+ * Evaluates whether two products can safely share a single transport vehicle.
+ */
+export function canSafelyShareVehicle(
+  itemA: HeavyProductShippingInput,
+  itemB: HeavyProductShippingInput
+): { canShare: boolean; reason?: string } {
+  if (itemA.isDigital || itemB.isDigital) {
+    return { canShare: true };
+  }
+
+  // Hazardous / chemical vs food products
+  const isItemAHaz = Boolean(itemA.isHazardous);
+  const isItemBHaz = Boolean(itemB.isHazardous);
+
+  const isItemAFood = Boolean(
+    (itemA.categorySlug || '').toLowerCase().includes('food') ||
+    (itemA.categoryNameAr || '').includes('أغذية') ||
+    (itemA.categoryNameAr || '').includes('طعام')
+  );
+  const isItemBFood = Boolean(
+    (itemB.categorySlug || '').toLowerCase().includes('food') ||
+    (itemB.categoryNameAr || '').includes('أغذية') ||
+    (itemB.categoryNameAr || '').includes('طعام')
+  );
+
+  if ((isItemAHaz && isItemBFood) || (isItemBHaz && isItemAFood)) {
+    return {
+      canShare: false,
+      reason: 'مواد كيميائية أو خطرة لا يمكن نقلها بأمان مع المواد الغذائية.',
+    };
+  }
+
+  // Rough heavy stone/machinery requiring crane vs delicate fragile goods without protective crating
+  const isCraneMachineryA = Boolean(itemA.requiresCrane || itemA.packagingType === 'SLAB_RACK_A_FRAME');
+  const isCraneMachineryB = Boolean(itemB.requiresCrane || itemB.packagingType === 'SLAB_RACK_A_FRAME');
+
+  const isDelicateFragileA = Boolean(itemA.isFragile && itemA.packagingType !== 'WOODEN_CRATE');
+  const isDelicateFragileB = Boolean(itemB.isFragile && itemB.packagingType !== 'WOODEN_CRATE');
+
+  if ((isCraneMachineryA && isDelicateFragileB) || (isCraneMachineryB && isDelicateFragileA)) {
+    return {
+      canShare: false,
+      reason: 'بضائع ثقيلة تتطلب رافعة لا يمكن تحميلها بأمان مع منتجات زجاجية هشة بدون صندوق خشبي.',
+    };
+  }
+
+  // Stacking incompatibility preventing shared floor space
+  if ((itemA.doNotStack || itemA.stackingRestricted) && (itemB.doNotStack || itemB.stackingRestricted)) {
+    const combinedLength = (itemA.lengthCm || 0) + (itemB.lengthCm || 0);
+    if (combinedLength > 300) {
+      return {
+        canShare: false,
+        reason: 'قيود الرص والتحميل المباشر تمنع نقل المنتجين معاً في نفس مساحة التحميل الأرضية.',
+      };
+    }
+  }
+
+  return { canShare: true };
+}
+
+/**
+ * Product Transport Classifier (§14).
+ * Classifies a product into NORMAL, MEDIUM, or HEAVY using physical attributes.
+ */
+export function classifyProductTransport(item: HeavyProductShippingInput): {
+  transportClass: TransportClass;
+  reason: string;
+  calculatedWeightKg: number;
+  calculatedVolumeCbm: number;
+  maxDimensionCm: number;
+} {
+  if (item.transportClass === 'NORMAL' || item.transportClass === 'MEDIUM' || item.transportClass === 'HEAVY') {
+    return {
+      transportClass: item.transportClass,
+      reason: 'EXPLICIT_TRANSPORT_CLASS',
+      calculatedWeightKg: item.weightKg || 0,
+      calculatedVolumeCbm: 0,
+      maxDimensionCm: Math.max(item.lengthCm || 0, item.widthCm || 0, item.heightCm || 0),
+    };
+  }
+
+  const lengthCm = item.lengthCm || item.packageLengthCm || 0;
+  const widthCm = item.widthCm || item.packageWidthCm || 0;
+  const heightCm = item.heightCm || item.packageHeightCm || 0;
+  const maxDim = Math.max(lengthCm, widthCm, heightCm);
+
+  const qty = Math.max(1, item.quantity || 1);
+  const singleWeight = item.weightKg || item.packageWeightKg || 0;
+  const totalWeight = singleWeight * qty;
+
+  let volumeCbm = 0;
+  if (lengthCm > 0 && widthCm > 0 && heightCm > 0) {
+    volumeCbm = ((lengthCm * widthCm * heightCm) / 1_000_000) * qty;
+  }
+
+  const isHeavy =
+    Boolean(item.requiresSpecialVehicle) ||
+    Boolean(item.requiresCrane) ||
+    Boolean(item.requiresForklift) ||
+    Boolean(item.isOversized) ||
+    (item.palletCount != null && item.palletCount > 0) ||
+    ['PALLET', 'SLAB_RACK_A_FRAME', 'WOODEN_CRATE'].includes(item.packagingType || '') ||
+    ['SLAB', 'METRIC_TON'].includes(item.sellingUnit || '') ||
+    totalWeight > 50.0 ||
+    singleWeight > 50.0 ||
+    volumeCbm > 0.8 ||
+    maxDim > 140.0;
+
+  if (isHeavy) {
+    return {
+      transportClass: 'HEAVY',
+      reason: totalWeight > 50 ? 'EXCEEDS_50KG_WEIGHT' : (volumeCbm > 0.8 ? 'EXCEEDS_0.8CBM_VOLUME' : 'EQUIPMENT_OR_DIMENSION_LIMIT'),
+      calculatedWeightKg: totalWeight,
+      calculatedVolumeCbm: volumeCbm,
+      maxDimensionCm: maxDim,
+    };
+  }
+
+  const isMedium =
+    totalWeight > 15.0 ||
+    volumeCbm > 0.04 ||
+    maxDim > 50.0 ||
+    Boolean(item.isFragile) ||
+    Boolean(item.stackingRestricted) ||
+    Boolean(item.doNotStack) ||
+    item.sellerRequiresVehicle === 'SMALL_VEHICLE' ||
+    (item.packagingType === 'BOX' && totalWeight > 15.0);
+
+  if (isMedium) {
+    return {
+      transportClass: 'MEDIUM',
+      reason: totalWeight > 15 ? 'WEIGHT_15_TO_50KG' : (volumeCbm > 0.04 ? 'VOLUME_0.04_TO_0.8CBM' : 'FRAGILE_OR_DIMENSION_50_TO_140CM'),
+      calculatedWeightKg: totalWeight,
+      calculatedVolumeCbm: volumeCbm,
+      maxDimensionCm: maxDim,
+    };
+  }
+
+  return {
+    transportClass: 'NORMAL',
+    reason: 'FITS_MOTORCYCLE_SPEC',
+    calculatedWeightKg: totalWeight,
+    calculatedVolumeCbm: volumeCbm,
+    maxDimensionCm: maxDim,
+  };
+}
 
 let _cachedVehicles: any[] | null = null;
 let _cachedVehiclesExpiresAt = 0;
@@ -391,9 +624,18 @@ export class HeavyDeliveryService {
         orderBy: { priority: 'asc' },
       });
       if (vehicles && vehicles.length > 0) {
-        _cachedVehicles = vehicles;
+        // If DB table is seeded with legacy vehicles without MOTORCYCLE or SMALL_VEHICLE, merge default missing classes
+        const existingCodes = new Set(vehicles.map((v: any) => v.code));
+        const merged: any[] = [...vehicles];
+        for (const defV of DEFAULT_HEAVY_VEHICLES) {
+          if (!existingCodes.has(defV.code)) {
+            merged.push(defV);
+          }
+        }
+        merged.sort((a, b) => (a.priority || 0) - (b.priority || 0));
+        _cachedVehicles = merged;
         _cachedVehiclesExpiresAt = Date.now() + VEHICLE_CACHE_TTL_MS;
-        return vehicles;
+        return merged;
       }
     } catch (_) {
       // Fallback below
@@ -427,6 +669,7 @@ export class HeavyDeliveryService {
     if (item.isDigital) {
       return {
         deliveryClass: 'DIGITAL',
+        transportClass: 'NORMAL',
         isHeavy: false,
         isDigital: true,
         requiresSellerConfirmation: false,
@@ -541,7 +784,7 @@ export class HeavyDeliveryService {
         sellingUnit: normalizedUnit,
         spec: meta,
         defaultSqmPerBox: meta.sqmPerBox ?? 1.44,
-        defaultBoxWeightKg: item.packageWeightKg || item.weightKg || 25.0,
+        defaultBoxWeightKg: (meta as any).boxWeightKg || meta.grossWeightKg || item.packageWeightKg || item.weightKg || 25.0,
       });
 
       calculatedWeightKg = tileResult.grossWeightKg;
@@ -561,23 +804,32 @@ export class HeavyDeliveryService {
       }
       isFragile = true;
     } else if (isMachineryItem || normalizedUnit === 'METRIC_TON') {
-      const unitWeight = item.weightKg || (normalizedUnit === 'METRIC_TON' ? 1000.0 : 500.0);
-      const machineryResult = UnitConversionService.calculateMachineryPackaging({
-        requestedQuantity: qty,
-        unitWeightKg: unitWeight,
-        lengthCm: lengthCm > 0 ? lengthCm : 120.0,
-        widthCm: widthCm > 0 ? widthCm : 100.0,
-        heightCm: heightCm > 0 ? heightCm : 120.0,
-        transportFrameWeightKg: meta.packagingWeightKg || meta.rackWeightKg || 0.0,
-      });
+      const hasSpecificWeight = item.weightKg != null && item.weightKg > 0;
+      const hasSpecificDims = lengthCm > 0 || widthCm > 0 || heightCm > 0;
+      if (!hasSpecificWeight && !hasSpecificDims && normalizedUnit !== 'METRIC_TON') {
+        calculatedWeightKg = 0;
+        calculatedVolumeCbm = 0;
+      } else {
+        const unitWeight = hasSpecificWeight
+          ? item.weightKg!
+          : (normalizedUnit === 'METRIC_TON' ? 1000.0 : 500.0);
+        const machineryResult = UnitConversionService.calculateMachineryPackaging({
+          requestedQuantity: qty,
+          unitWeightKg: unitWeight,
+          lengthCm: lengthCm > 0 ? lengthCm : 120.0,
+          widthCm: widthCm > 0 ? widthCm : 100.0,
+          heightCm: heightCm > 0 ? heightCm : 120.0,
+          transportFrameWeightKg: meta.packagingWeightKg || meta.rackWeightKg || 0.0,
+        });
 
-      calculatedWeightKg = machineryResult.totalWeightKg;
-      calculatedVolumeCbm = machineryResult.totalVolumeCbm;
-      if (machineryResult.requiresForklift) requiresForklift = true;
-      if (machineryResult.requiresCrane) requiresCrane = true;
-      if (machineryResult.requiresFlatbedOrLowbed) {
-        requiresSpecialVehicle = true;
-        specialVehicleType = machineryResult.totalWeightKg >= 30000 ? 'LOWBED' : 'FLATBED';
+        calculatedWeightKg = machineryResult.totalWeightKg;
+        calculatedVolumeCbm = machineryResult.totalVolumeCbm;
+        if (machineryResult.requiresForklift) requiresForklift = true;
+        if (machineryResult.requiresCrane) requiresCrane = true;
+        if (machineryResult.requiresFlatbedOrLowbed) {
+          requiresSpecialVehicle = true;
+          specialVehicleType = machineryResult.totalWeightKg >= 30000 ? 'LOWBED' : 'FLATBED';
+        }
       }
     } else if (isFabricItem || normalizedUnit === 'LINEAR_METER' || normalizedUnit === 'ROLL') {
       const fabricResult = UnitConversionService.calculateFabricPackaging({
@@ -637,6 +889,7 @@ export class HeavyDeliveryService {
     if (hasHeavyIndicators && hasMissingPhysicalSpecs) {
       return {
         deliveryClass: 'REQUIRES_SELLER_CONFIRMATION',
+        transportClass: 'HEAVY',
         isHeavy: true,
         isDigital: false,
         requiresSellerConfirmation: true,
@@ -654,6 +907,8 @@ export class HeavyDeliveryService {
         specialVehicleType: item.specialVehicleType || undefined,
         cargoClassification: 'GENERAL_BULKY',
         cargoDescriptionAr: `بضاعة تتطلب مواصفات نقل إضافية (${item.name || ''})`,
+        isHazardous: Boolean(item.isHazardous),
+        stackingRestricted: Boolean(item.stackingRestricted || item.doNotStack),
       };
     }
 
@@ -665,7 +920,7 @@ export class HeavyDeliveryService {
     const girthCm = lengthCm + 2 * (widthCm + heightCm);
     const singlePieceWeight = (item.weightKg || item.packageWeightKg || (qty > 0 ? calculatedWeightKg / qty : 0));
 
-    // Dynamic threshold: An item is only heavy if it physically exceeds standard courier handling
+    // Dynamic threshold: An item is only heavy if it physically exceeds small vehicle handling (Section 14-17)
     const isHeavyFreight =
       requiresSpecialVehicle ||
       requiresCrane ||
@@ -673,15 +928,29 @@ export class HeavyDeliveryService {
       isOversized ||
       palletCount > 0 ||
       item.packagingType === 'SLAB_RACK_A_FRAME' ||
-      singlePieceWeight > 30.0 ||   // Standard courier single parcel limit is 30 kg
-      calculatedWeightKg > 50.0 ||   // Combined weight limit for parcel line is 50 kg
-      maxDimensionCm > 140.0 ||      // Single parcel maximum length is 140 cm
-      girthCm > 300.0 ||             // Standard postal girth limit
-      calculatedVolumeCbm > 0.18;    // Max parcel volume
+      singlePieceWeight > 50.0 ||   // Small vehicle handling upper limit is 50 kg per item
+      calculatedWeightKg > 50.0 ||   // Combined weight limit for medium transport class is 50 kg
+      maxDimensionCm > 140.0 ||      // Small vehicle single item maximum dimension is 140 cm
+      calculatedVolumeCbm > 0.8;     // Small vehicle cargo volume upper limit is 0.8 m³
 
     if (!isHeavyFreight) {
+      const isMedium =
+        calculatedWeightKg > 15.0 ||
+        calculatedVolumeCbm > 0.04 ||
+        maxDimensionCm > 50.0 ||
+        isFragile ||
+        Boolean(item.stackingRestricted) ||
+        Boolean(item.doNotStack) ||
+        item.sellerRequiresVehicle === 'SMALL_VEHICLE';
+
+      const transportClass: TransportClass = isMedium ? 'MEDIUM' : 'NORMAL';
+      const descAr = isMedium
+        ? `بضائع متوسطة (${Math.round(calculatedWeightKg * 10) / 10} كجم) - مركبة صغيرة`
+        : `طرد قياسي عادي (${Math.round(calculatedWeightKg * 10) / 10} كجم) - دراجة نارية`;
+
       return {
         deliveryClass: 'STANDARD_PARCEL',
+        transportClass,
         isHeavy: false,
         isDigital: false,
         requiresSellerConfirmation: false,
@@ -695,7 +964,9 @@ export class HeavyDeliveryService {
         requiresCrane: false,
         requiresSpecialVehicle: false,
         cargoClassification: 'STANDARD_PARCEL',
-        cargoDescriptionAr: `طرد قياسي (${Math.round(calculatedWeightKg * 10) / 10} كجم)`,
+        cargoDescriptionAr: descAr,
+        isHazardous: Boolean(item.isHazardous),
+        stackingRestricted: Boolean(item.stackingRestricted || item.doNotStack),
       };
     }
 
@@ -740,6 +1011,7 @@ export class HeavyDeliveryService {
 
     return {
       deliveryClass: 'HEAVY_FREIGHT',
+      transportClass: 'HEAVY',
       isHeavy: true,
       isDigital: false,
       requiresSellerConfirmation: false,
@@ -755,18 +1027,25 @@ export class HeavyDeliveryService {
       specialVehicleType,
       cargoClassification,
       cargoDescriptionAr: descAr,
+      isHazardous: Boolean(item.isHazardous),
+      stackingRestricted: Boolean(item.stackingRestricted || item.doNotStack),
     };
   }
 
   /**
-   * Partitions items into compatible sub-shipments:
+   * Partitions items into compatible sub-shipments (§14, §16D, §17C):
    *  - digitalItems (0 delivery fee)
-   *  - standardItems (standard parcel rates)
-   *  - heavyItems (dedicated heavy vehicle hire)
-   *  - unconfirmedItems (missing specifications requiring seller confirmation)
+   *  - normalItems (motorcycle compatible)
+   *  - mediumItems (small vehicle / van)
+   *  - heavyItems (heavy freight transport)
+   *  - standardItems (normal + medium union)
+   *  - unconfirmedItems (missing specs)
+   *  - canConsolidate: evaluates whether items can safely share a single vehicle
    */
   partitionShipment(items: HeavyProductShippingInput[]): ShipmentPartitionResult {
     const digitalItems: HeavyProductShippingInput[] = [];
+    const normalItems: HeavyProductShippingInput[] = [];
+    const mediumItems: HeavyProductShippingInput[] = [];
     const standardItems: HeavyProductShippingInput[] = [];
     const heavyItems: HeavyProductShippingInput[] = [];
     const unconfirmedItems: HeavyProductShippingInput[] = [];
@@ -786,19 +1065,65 @@ export class HeavyDeliveryService {
         heavyItems.push(item);
       } else {
         standardItems.push(item);
+        if (eligibility.transportClass === 'MEDIUM') {
+          mediumItems.push(item);
+        } else {
+          normalItems.push(item);
+        }
+      }
+    }
+
+    // Safety and vehicle compatibility evaluation across items
+    let canConsolidate = true;
+    let consolidationReason: string | undefined;
+    const incompatiblePairs: Array<{ item1: string; item2: string; reason: string }> = [];
+    const physicalItems = [...normalItems, ...mediumItems, ...heavyItems];
+
+    for (let i = 0; i < physicalItems.length; i++) {
+      for (let j = i + 1; j < physicalItems.length; j++) {
+        const compat = canSafelyShareVehicle(physicalItems[i], physicalItems[j]);
+        if (!compat.canShare) {
+          canConsolidate = false;
+          consolidationReason = compat.reason;
+          incompatiblePairs.push({
+            item1: physicalItems[i].name || 'منتج 1',
+            item2: physicalItems[j].name || 'منتج 2',
+            reason: compat.reason || 'بضائع غير متوافقة في النقل',
+          });
+        }
+      }
+    }
+
+    let consolidationVehicle: string | undefined;
+    if (canConsolidate) {
+      if (heavyItems.length > 0) {
+        consolidationVehicle = 'HEAVY_TRUCK';
+      } else if (mediumItems.length > 0) {
+        consolidationVehicle = 'SMALL_VEHICLE';
+      } else {
+        consolidationVehicle = 'MOTORCYCLE';
       }
     }
 
     const hasMixedShipments =
-      (standardItems.length > 0 && heavyItems.length > 0) ||
-      (digitalItems.length > 0 && (standardItems.length > 0 || heavyItems.length > 0));
+      (normalItems.length > 0 && (mediumItems.length > 0 || heavyItems.length > 0)) ||
+      (mediumItems.length > 0 && heavyItems.length > 0) ||
+      (digitalItems.length > 0 && physicalItems.length > 0) ||
+      !canConsolidate;
 
     return {
       hasMixedShipments,
+      canConsolidate,
+      consolidationVehicle,
+      consolidationReason,
+      cannotConsolidateReason: consolidationReason,
       digitalItems,
+      normalItems,
+      mediumItems,
       standardItems,
       heavyItems,
       unconfirmedItems,
+      incompatiblePairs: incompatiblePairs.length > 0 ? incompatiblePairs : undefined,
     };
   }
 
@@ -818,6 +1143,7 @@ export class HeavyDeliveryService {
       return {
         isHeavyOrBulky: false,
         classification: 'STANDARD_PARCEL',
+        transportClass: 'NORMAL',
         totalActualWeightKg: 0,
         totalVolumetricWeightKg: 0,
         chargeableWeightKg: 0,
@@ -856,6 +1182,7 @@ export class HeavyDeliveryService {
     let incompleteReason: string | undefined;
 
     let hasAnyHeavyItem = false;
+    let hasAnyMediumItem = false;
     const classificationsCount: Record<HeavyCargoClassification, number> = {
       STANDARD_PARCEL: 0,
       GENERAL_BULKY: 0,
@@ -878,6 +1205,8 @@ export class HeavyDeliveryService {
         hasAnyHeavyItem = true;
       } else if (eligibility.deliveryClass === 'HEAVY_FREIGHT') {
         hasAnyHeavyItem = true;
+      } else if (eligibility.transportClass === 'MEDIUM') {
+        hasAnyMediumItem = true;
       }
 
       totalWeight += eligibility.calculatedWeightKg;
@@ -913,16 +1242,19 @@ export class HeavyDeliveryService {
     }
 
     // Heavy classification check:
-    // Strictly product-driven: item explicitly requires heavy transport, or combined cargo exceeds courier capability
     const isHeavyOrBulky =
       hasAnyHeavyItem ||
-      chargeableWeightKg > 50.0 ||
-      totalVolumeCbm > 0.20 ||
+      totalWeight > 50.0 ||
+      totalVolumeCbm > 0.80 ||
       totalPalletCount > 0 ||
-      maxLength > 150 ||
+      maxLength > 140 ||
       requiresForklift ||
       requiresCrane ||
       requiresSpecialVehicle;
+
+    const transportClass: TransportClass = isHeavyOrBulky
+      ? 'HEAVY'
+      : (hasAnyMediumItem || chargeableWeightKg > 15.0 || totalVolumeCbm > 0.04 || maxLength > 50.0 || isFragile ? 'MEDIUM' : 'NORMAL');
 
     // Pick dominant cargo classification
     let detectedClassification: HeavyCargoClassification = 'STANDARD_PARCEL';
@@ -941,7 +1273,10 @@ export class HeavyDeliveryService {
       }
     }
 
-    let cargoDescriptionAr = 'بضاعة عادية / طرد قياسي';
+    let cargoDescriptionAr = transportClass === 'NORMAL'
+      ? 'طرد قياسي عادي (دراجة نارية)'
+      : (transportClass === 'MEDIUM' ? 'بضائع متوسطة الحجم (مركبة صغيرة)' : 'بضاعة ثقيلة / شاحنة نقل');
+
     switch (detectedClassification) {
       case 'TILES_PORCELAIN':
         cargoDescriptionAr = `سيراميك وبورسلان (${totalPalletCount} طبلية / ${Math.round(totalWeight)} كجم)`;
@@ -969,6 +1304,7 @@ export class HeavyDeliveryService {
     return {
       isHeavyOrBulky,
       classification: detectedClassification,
+      transportClass,
       totalActualWeightKg: Math.round(totalWeight * 100) / 100,
       totalVolumetricWeightKg,
       chargeableWeightKg,
@@ -1004,6 +1340,9 @@ export class HeavyDeliveryService {
         exceedsCapacity: false,
         requiresManualQuote: true,
         tripsCount: 1,
+        weightUtilization: 0,
+        volumeUtilization: 0,
+        utilizationPercent: 0,
         reason: cargo.incompleteReason || 'INCOMPLETE_SPECIFICATIONS',
       };
     }
@@ -1012,6 +1351,15 @@ export class HeavyDeliveryService {
     const validCandidates: Array<{ vehicle: any; tripsCount: number; hireCostScore: number }> = [];
 
     for (const v of vehicles) {
+      // If cargo is heavy, motorcycle and small vehicle cannot be used
+      if (cargo.isHeavyOrBulky && (v.code === 'MOTORCYCLE' || v.code === 'SMALL_VEHICLE')) {
+        continue;
+      }
+      // If cargo is medium, motorcycle cannot be used
+      if (cargo.transportClass === 'MEDIUM' && v.code === 'MOTORCYCLE') {
+        continue;
+      }
+
       // 1. Dimensional limits check for single item physical fit
       if (cargo.maxItemLengthCm > v.maxLengthCm) continue;
       if (cargo.maxItemWidthCm > v.maxWidthCm) continue;
@@ -1053,6 +1401,9 @@ export class HeavyDeliveryService {
         exceedsCapacity: true,
         requiresManualQuote: true,
         tripsCount: 1,
+        utilizationPercent: 100,
+        weightUtilization: 100,
+        volumeUtilization: 100,
         reason: `وزن أو أبعاد الشحنة (${cargo.chargeableWeightKg} كجم، الطول ${cargo.maxItemLengthCm} سم) تتجاوز قدرة المركبات المتاحة أو تتطلب شحن أسطول كبير. يلزم تسعير يدوي خاص (MANUAL_QUOTE).`,
       };
     }
@@ -1068,6 +1419,10 @@ export class HeavyDeliveryService {
     const selected = bestMatch.vehicle;
     const tripsCount = bestMatch.tripsCount;
 
+    const weightUtil = Math.round((cargo.chargeableWeightKg / (selected.maxWeightKg * tripsCount)) * 1000) / 10;
+    const volumeUtil = Math.round((cargo.totalVolumeCbm / (selected.maxVolumeCbm * tripsCount)) * 1000) / 10;
+    const utilizationPercent = Math.min(100, Math.round(Math.max(weightUtil, volumeUtil) * 10) / 10);
+
     // Lowbed always requires manual quote confirmation for route clearances
     if (selected.code === 'LOWBED') {
       return {
@@ -1076,6 +1431,10 @@ export class HeavyDeliveryService {
         exceedsCapacity: false,
         requiresManualQuote: true,
         tripsCount,
+        utilizationPercent,
+        weightUtilization: weightUtil,
+        volumeUtilization: volumeUtil,
+        selectedVehicleCode: selected.code,
         reason: 'الشحنة تتطلب لوبد نقل ثقيل (LOWBED). يلزم تسعير خاص وتنسيق مسبق لتصاريح الطرق.',
       };
     }
@@ -1086,6 +1445,10 @@ export class HeavyDeliveryService {
       exceedsCapacity: false,
       requiresManualQuote: false,
       tripsCount,
+      utilizationPercent,
+      weightUtilization: weightUtil,
+      volumeUtilization: volumeUtil,
+      selectedVehicleCode: selected.code,
     };
   }
 
@@ -1141,8 +1504,12 @@ export class HeavyDeliveryService {
         vehicleCode: vehicleMatch.matchedVehicle?.code || 'SPECIAL_TRANSPORT',
         vehicleNameAr: vehicleMatch.matchedVehicle?.nameAr || 'وسيلة نقل خاصة مخصصة',
         vehicleNameEn: vehicleMatch.matchedVehicle?.nameEn || 'Dedicated Special Transport',
+        transportClass: cargo.transportClass || 'HEAVY',
         palletCount: cargo.palletCount,
         tripsCount: vehicleMatch.tripsCount || 1,
+        utilizationPercent: vehicleMatch.utilizationPercent || 0,
+        fixedHireCost: 0,
+        productHandlingCost: 0,
         baseFee: 0,
         distanceCharge: 0,
         loadingFee: 0,
@@ -1195,8 +1562,12 @@ export class HeavyDeliveryService {
           vehicleCode: vehicle.code,
           vehicleNameAr: vehicle.nameAr,
           vehicleNameEn: vehicle.nameEn,
+          transportClass: cargo.transportClass || 'HEAVY',
           palletCount: cargo.palletCount,
           tripsCount,
+          utilizationPercent: vehicleMatch.utilizationPercent || 0,
+          fixedHireCost: 0,
+          productHandlingCost: 0,
           baseFee: 0,
           distanceCharge: 0,
           loadingFee: 0,
@@ -1218,8 +1589,9 @@ export class HeavyDeliveryService {
       const routeRatePerKm = route?.ratePerKm ?? 0;
       effectiveRoadDistanceKm = options.roadDistanceKm || distanceKm || route?.roadDistanceKm || 0;
 
-      // Base transport cost per trip: Route Base + Vehicle Base Mobilization
-      baseFee = Math.round((routeBase + vehicle.baseFee) * tripsCount);
+      // Base transport cost per trip: Dedicated Inter-Governorate Vehicle Hire Rate
+      const vehHire = vehicle.interGovernorateHireRate || (routeBase + vehicle.baseFee);
+      baseFee = Math.round(vehHire * tripsCount);
 
       // Distance transport cost: Road Distance * (Vehicle Per-Km Rate + Route Per-Km Rate) * tripsCount
       distanceCharge = Math.round(effectiveRoadDistanceKm * (vehicle.ratePerKm + routeRatePerKm) * tripsCount);
@@ -1321,6 +1693,8 @@ export class HeavyDeliveryService {
       ? `نقل مخصص بين المحافظات بواسطة ${vehicle.nameAr}${tripSuffix} (المسافة: ${Math.round(effectiveRoadDistanceKm)} كم، أجرة النقل: ${(baseFee + distanceCharge).toLocaleString()} ر.ي + خدمات التحميل والمناولة)`
       : `توصيل بضائع ثقيلة داخل المحافظة بواسطة ${vehicle.nameAr}${tripSuffix} (أجرة الأساس: ${baseFee.toLocaleString()} ر.ي + رسوم المسافة والمناولة)`;
 
+    const productHandlingCost = loadingFee + unloadingFee + forkliftFee + craneFee + specialHandlingFee;
+
     return {
       deliveryMode: mode,
       quoteType: 'AUTOMATIC_QUOTE',
@@ -1330,8 +1704,12 @@ export class HeavyDeliveryService {
       vehicleCode: vehicle.code,
       vehicleNameAr: vehicle.nameAr,
       vehicleNameEn: vehicle.nameEn,
+      transportClass: cargo.transportClass || 'HEAVY',
       palletCount: cargo.palletCount,
       tripsCount,
+      utilizationPercent: vehicleMatch.utilizationPercent || 0,
+      fixedHireCost: baseFee,
+      productHandlingCost,
       baseFee,
       distanceCharge,
       loadingFee,

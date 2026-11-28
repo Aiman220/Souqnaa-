@@ -79,7 +79,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
                   include: {
                     images: { orderBy: { sortOrder: 'asc' } },
                     store: { select: { id: true, name: true, logo: true, slug: true } },
-                    inventory: { select: { quantity: true } },
+                    inventory: { select: { quantity: true, reserved: true } },
                   },
                 },
                 variant: true,
@@ -94,7 +94,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
           include: {
             store: { select: { id: true, name: true, slug: true, logo: true, isVerified: true } },
             images: { orderBy: { sortOrder: 'asc' } },
-            inventory: { select: { quantity: true } },
+            inventory: { select: { quantity: true, reserved: true } },
           },
         }),
         prisma.product.findMany({
@@ -104,7 +104,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
           include: {
             store: { select: { id: true, name: true, slug: true, logo: true, isVerified: true } },
             images: { orderBy: { sortOrder: 'asc' } },
-            inventory: { select: { quantity: true } },
+            inventory: { select: { quantity: true, reserved: true } },
           },
         }),
         prisma.store.findMany({

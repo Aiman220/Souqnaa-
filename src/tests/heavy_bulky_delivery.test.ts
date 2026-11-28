@@ -240,7 +240,7 @@ async function runTestSuite() {
       `requiresManualQuote: ${massiveMatch.requiresManualQuote}, reason: ${massiveMatch.reason}`
     );
 
-    const massivePricing = heavyDeliveryService.calculateHeavyPricing(massiveCargo, massiveMatch, {
+    const massivePricing = await heavyDeliveryService.calculateHeavyPricing(massiveCargo, massiveMatch, {
       distanceKm: 25,
       isInterGovernorate: false,
     });
@@ -292,7 +292,7 @@ async function runTestSuite() {
     // Crane fee: 0
     // Fragile fee: 5,000 YER
     // Expected subtotal = 18,000 + 3,600 + 4,000 + 4,000 + 15,000 + 5,000 = 49,600 YER
-    const localPricing = heavyDeliveryService.calculateHeavyPricing(tilesCargo, tileVehicleMatch, {
+    const localPricing = await heavyDeliveryService.calculateHeavyPricing(tilesCargo, tileVehicleMatch, {
       distanceKm: 18,
       isInterGovernorate: false,
       discountAmount: 4600, // 4,600 YER promotional discount
@@ -342,7 +342,7 @@ async function runTestSuite() {
       },
     ]);
     const interGovVehicleMatch = await heavyDeliveryService.matchVehicle(interGovCargo);
-    const interGovPricing = heavyDeliveryService.calculateHeavyPricing(interGovCargo, interGovVehicleMatch, {
+    const interGovPricing = await heavyDeliveryService.calculateHeavyPricing(interGovCargo, interGovVehicleMatch, {
       distanceKm: 280,
       isInterGovernorate: true,
       originGovernorate: 'loc-ye-sanaa',
@@ -377,7 +377,7 @@ async function runTestSuite() {
       },
     ]);
     const craneMatch = await heavyDeliveryService.matchVehicle(craneCargo);
-    const cranePricing = heavyDeliveryService.calculateHeavyPricing(craneCargo, craneMatch, {
+    const cranePricing = await heavyDeliveryService.calculateHeavyPricing(craneCargo, craneMatch, {
       distanceKm: 15,
       isInterGovernorate: false,
     });

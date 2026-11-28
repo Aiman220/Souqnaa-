@@ -340,7 +340,7 @@ export class UnitConversionService {
     const boxWeightKg = spec.grossWeightKg && spec.grossWeightKg > 0
       ? spec.grossWeightKg
       : (spec.netWeightKg && spec.netWeightKg > 0 ? spec.netWeightKg : defaultBoxWeightKg);
-    const emptyPalletWeightKg = spec.palletWeightKg && spec.palletWeightKg > 0 ? spec.palletWeightKg : 20.0;
+    const emptyPalletWeightKg = spec.palletWeightKg != null ? spec.palletWeightKg : 0.0;
 
     let totalBoxes = 0.0;
     let totalCoverageSqm = 0.0;

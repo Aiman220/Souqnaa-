@@ -784,6 +784,44 @@ export class DeliveryQuoteService {
 
     const effectiveFundedBy = scheduleInfo?.discountFundedBy || quote.discountFundedBy;
 
+    const pricingBreakdown = {
+      transportClass: quote.transportClass || (quote.isHeavyDelivery ? 'HEAVY' : 'NORMAL'),
+      vehicleCode: quote.vehicleClass || (quote.isHeavyDelivery ? 'HEAVY_TRUCK' : (quote.transportClass === 'MEDIUM' ? 'SMALL_VEHICLE' : 'MOTORCYCLE')),
+      vehicleNameAr: quote.vehicleClassNameAr || (quote.isHeavyDelivery ? 'شاحنة نقل ثقيل' : (quote.transportClass === 'MEDIUM' ? 'مركبة صغيرة / فان' : 'دراجة نارية')),
+      vehicleNameEn: quote.vehicleClassNameEn || (quote.isHeavyDelivery ? 'Heavy Truck' : (quote.transportClass === 'MEDIUM' ? 'Small Vehicle' : 'Motorcycle Delivery')),
+      tripsCount: quote.tripsCount || 1,
+      utilizationPercent: quote.utilizationPercent || 0,
+      palletCount: quote.palletCount || 0,
+      fixedHireCost: quote.fixedHireCost ?? quote.baseFee,
+      productHandlingCost: quote.productHandlingCost ?? (quote.loadingFee || 0) + (quote.unloadingFee || 0) + (quote.forkliftFee || 0) + (quote.craneFee || 0) + (quote.weightFee || 0),
+      baseFee: quote.baseFee,
+      distanceCharge: quote.distanceCharge ?? 0,
+      loadingFee: quote.loadingFee ?? 0,
+      unloadingFee: quote.unloadingFee ?? 0,
+      forkliftFee: quote.forkliftFee ?? 0,
+      craneFee: quote.craneFee ?? 0,
+      specialHandlingFee: quote.weightFee ?? 0,
+      accessSurcharge: quote.accessSurcharge ?? 0,
+      deliveryDiscount: effectiveDiscount,
+      originalDeliveryFee: quote.originalDeliveryFee ?? quote.deliveryFee,
+      adjustedDeliveryFee: effectiveFee,
+      deliveryFeeRefundAmount: quote.deliveryFeeRefundAmount ?? 0,
+      subShipments: quote.subShipments || [],
+      ...(quote.isInterGovernorate ? {
+        routeKey: quote.routeKey,
+        roadDistanceKm: quote.distanceKm,
+        chargeableWeightKg: quote.chargeableWeightKg,
+        routeBaseFee: quote.routeBaseFee ?? quote.baseFee,
+        oversizedSurcharge: quote.oversizedSurcharge ?? 0,
+        deliveryMethodCharge: quote.deliveryMethodCharge ?? quote.extraSellerFee,
+        expressCharge: quote.expressFee,
+        remoteAreaCharge: quote.remoteAreaCharge ?? 0,
+        specialHandlingCharge: quote.specialHandlingCharge ?? 0,
+        carrierCost: quote.carrierCost ?? 0,
+      } : {}),
+    };
+    const pricingBreakdownJson = JSON.stringify(pricingBreakdown);
+
     const interGovSnapshotData = quote.isInterGovernorate ? {
       isInterGovernorate: true,
       routeId: quote.routeId,
@@ -805,23 +843,10 @@ export class DeliveryQuoteService {
       carrierCost: quote.carrierCost ?? 0,
       sellerContribution: quote.sellerContribution ?? 0,
       marketplaceSubsidy: quote.marketplaceSubsidy ?? 0,
-      pricingBreakdownJson: JSON.stringify({
-        routeKey: quote.routeKey,
-        roadDistanceKm: quote.distanceKm,
-        chargeableWeightKg: quote.chargeableWeightKg,
-        routeBaseFee: quote.routeBaseFee ?? quote.baseFee,
-        distanceCharge: quote.distanceCharge ?? 0,
-        weightSurcharge: quote.weightSurcharge ?? quote.weightFee,
-        oversizedSurcharge: quote.oversizedSurcharge ?? 0,
-        deliveryMethodCharge: quote.deliveryMethodCharge ?? quote.extraSellerFee,
-        expressCharge: quote.expressFee,
-        remoteAreaCharge: quote.remoteAreaCharge ?? 0,
-        specialHandlingCharge: quote.specialHandlingCharge ?? 0,
-        carrierCost: quote.carrierCost ?? 0,
-        deliveryDiscount: effectiveDiscount,
-        finalDeliveryFee: effectiveFee,
-      }),
-    } : {};
+      pricingBreakdownJson,
+    } : {
+      pricingBreakdownJson,
+    };
 
     const heavySnapshotData = {
       deliveryMode: quote.deliveryMode || (quote.isInterGovernorate ? 'HEAVY_INTER_GOVERNORATE' : 'STANDARD_PARCEL'),
@@ -837,6 +862,7 @@ export class DeliveryQuoteService {
       craneFee: quote.craneFee ?? 0,
       accessSurcharge: quote.accessSurcharge ?? 0,
       requiresManualQuote: Boolean(quote.requiresManualQuote),
+      pricingBreakdownJson,
     };
 
     await prisma.deliveryQuoteSnapshot.upsert({
