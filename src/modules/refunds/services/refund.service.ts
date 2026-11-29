@@ -83,6 +83,29 @@ export class RefundService {
   }
 
   /**
+   * Dispatches staged notifications post-commit to ensure transaction isolation.
+   * Guarantees that notification failures never roll back financial transactions,
+   * never leave PostgreSQL in an aborted transaction state, and never cause duplicate credits.
+   */
+  public static async dispatchPendingNotifications(refund: any): Promise<void> {
+    const pending = (refund as any)?.__pendingNotifications;
+    if (!Array.isArray(pending) || pending.length === 0) return;
+    for (const notif of pending) {
+      try {
+        await prisma.notification.create({ data: notif });
+      } catch (err) {
+        RefundService.logNotificationError(
+          refund?.id || 'unknown',
+          notif.userId,
+          'REFUND_COMPLETED_NOTIFICATION',
+          err
+        );
+      }
+    }
+    (refund as any).__pendingNotifications = [];
+  }
+
+  /**
    * 1. Customer creates a refund request with authoritative calculation.
    */
   static async createRefundRequest(input: CreateRefundInput) {
@@ -702,6 +725,8 @@ export class RefundService {
       return updated;
     }, { maxWait: 10000, timeout: 25000 });
 
+    await RefundService.dispatchPendingNotifications(updated);
+
     notificationDispatcher.dispatch(
       NotificationEventFactory.refundEvent({
         eventType: 'REFUND_ACCEPTED',
@@ -717,6 +742,7 @@ export class RefundService {
     });
 
     await RefundService.emitAdjustedProductSales((updated as any)?.__adjustedProducts);
+    await RefundService.dispatchPendingNotifications(updated);
 
     try {
       void SocketService.get()?.emitToOrderParticipants(updated.orderId, [
@@ -949,6 +975,7 @@ export class RefundService {
     });
 
     await RefundService.emitAdjustedProductSales((updated as any)?.__adjustedProducts);
+    await RefundService.dispatchPendingNotifications(updated);
 
     try {
       void SocketService.get()?.emitToOrderParticipants(updated.orderId, [
@@ -1360,6 +1387,7 @@ export class RefundService {
     });
 
     await RefundService.emitAdjustedProductSales((updated as any)?.__adjustedProducts);
+    await RefundService.dispatchPendingNotifications(updated);
 
     try {
       void SocketService.get()?.emitToOrderParticipants(updated.orderId, [
@@ -1710,7 +1738,18 @@ export class RefundService {
               suborderItems.length > 0 &&
               suborderItems.every((item: any) => (refundedQtyByItem.get(item.id) || 0) >= item.quantity);
 
-            if (isFullyRefunded) {
+            const targetSuborder = await tx.sellerOrder.findUnique({
+              where: { id: refund.sellerOrderId },
+              select: { id: true, sellerPayout: true },
+            });
+            const remainingAuthoritativePayout = Math.max(0, Number(targetSuborder?.sellerPayout || 0));
+
+            // Set status: REFUNDED and zero sellerPayout ONLY when:
+            // 1. All physical cargo items are fully refunded (isFullyRefunded === true), AND
+            // 2. Authoritative remaining seller liability/payout is zero (remainingAuthoritativePayout <= 0).
+            // If the seller is still owed unrefunded delivery compensation or handling fees,
+            // the suborder retains status: DELIVERED and its remaining sellerPayout so SettlementEngine can settle it.
+            if (isFullyRefunded && remainingAuthoritativePayout <= 0) {
               await tx.sellerOrder.update({
                 where: { id: refund.sellerOrderId },
                 data: {
@@ -1774,17 +1813,18 @@ export class RefundService {
           }
         }
 
-      // 5. Notify customer
-      await tx.notification.create({
-        data: {
-          userId: refund.customerId,
-          titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
-          titleEn: 'Refund Credited to Your Wallet',
-          bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
-          bodyEn: `Refund of ${approvedAmount} ${refund.currency} has been credited to your SOUQNAA wallet`,
-          type: NotificationType.REFUND_COMPLETED,
-          data: JSON.stringify({ refundId: refund.id }),
-        },
+      // 5. Stage customer notification for post-commit dispatch (transaction isolation)
+      if (!(refund as any).__pendingNotifications) {
+        (refund as any).__pendingNotifications = [];
+      }
+      (refund as any).__pendingNotifications.push({
+        userId: refund.customerId,
+        titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
+        titleEn: 'Refund Credited to Your Wallet',
+        bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency || 'YER'} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
+        bodyEn: `Refund of ${approvedAmount} ${refund.currency || 'YER'} has been credited to your SOUQNAA wallet`,
+        type: NotificationType.REFUND_COMPLETED,
+        data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, amount: approvedAmount }),
       });
     }
 
@@ -1834,17 +1874,18 @@ export class RefundService {
           tx
         );
 
-        // In-app customer notification on wallet credit
-        await tx.notification.create({
-          data: {
-            userId: refund.customerId,
-            titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
-            titleEn: 'Refund Credited to Your Wallet',
-            bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency || 'YER'} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
-            bodyEn: `Refund of ${approvedAmount} ${refund.currency || 'YER'} has been credited to your SOUQNAA wallet`,
-            type: NotificationType.REFUND_COMPLETED,
-            data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, amount: approvedAmount }),
-          },
+        // Stage in-app customer notification for post-commit dispatch (transaction isolation)
+        if (!(refund as any).__pendingNotifications) {
+          (refund as any).__pendingNotifications = [];
+        }
+        (refund as any).__pendingNotifications.push({
+          userId: refund.customerId,
+          titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
+          titleEn: 'Refund Credited to Your Wallet',
+          bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency || 'YER'} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
+          bodyEn: `Refund of ${approvedAmount} ${refund.currency || 'YER'} has been credited to your SOUQNAA wallet`,
+          type: NotificationType.REFUND_COMPLETED,
+          data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, amount: approvedAmount }),
         });
       }
 
@@ -1936,7 +1977,18 @@ export class RefundService {
             suborderItems.length > 0 &&
             suborderItems.every((item: any) => (refundedQtyByItem.get(item.id) || 0) >= item.quantity);
 
-          if (isFullyRefunded) {
+          const targetSuborder = await tx.sellerOrder.findUnique({
+            where: { id: refund.sellerOrderId },
+            select: { id: true, sellerPayout: true },
+          });
+          const remainingAuthoritativePayout = Math.max(0, Number(targetSuborder?.sellerPayout || 0));
+
+          // Set status: REFUNDED and zero sellerPayout ONLY when:
+          // 1. All physical cargo items are fully refunded (isFullyRefunded === true), AND
+          // 2. Authoritative remaining seller liability/payout is zero (remainingAuthoritativePayout <= 0).
+          // If the seller is still owed unrefunded delivery compensation or handling fees,
+          // the suborder retains status: DELIVERED and its remaining sellerPayout so SettlementEngine can settle it.
+          if (isFullyRefunded && remainingAuthoritativePayout <= 0) {
             await tx.sellerOrder.update({
               where: { id: refund.sellerOrderId },
               data: {

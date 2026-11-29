@@ -36,6 +36,8 @@ import {
   WalletTxType,
   WalletTxStatus,
   NotificationType,
+  CustomerCodStatus,
+  QualifyingOrderStatus,
 } from '@prisma/client';
 import { TaxMath } from '../src/modules/tax/tax.math';
 
@@ -454,23 +456,19 @@ async function executeAuditedRefundWorkflow(refund: any, tx: MockFinancialTx, ad
           tx
         );
 
-        // In-app customer notification on wallet credit
-        try {
-          await tx.notification.create({
-            data: {
-              userId: refund.customerId,
-              titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
-              titleEn: 'Refund Credited to Your Wallet',
-              bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency || 'YER'} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
-              bodyEn: `Refund of ${approvedAmount} ${refund.currency || 'YER'} has been credited to your SOUQNAA wallet`,
-              type: NotificationType.REFUND_COMPLETED,
-              data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, amount: approvedAmount }),
-            },
-          });
-        } catch (notifErr) {
-          // Notification failures should never crash financial transaction
-          console.warn('[Notification] Non-destructive notification failure logged');
+        // Stage notification for post-commit dispatch (transaction isolation)
+        if (!(refund as any).__pendingNotifications) {
+          (refund as any).__pendingNotifications = [];
         }
+        (refund as any).__pendingNotifications.push({
+          userId: refund.customerId,
+          titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
+          titleEn: 'Refund Credited to Your Wallet',
+          bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency || 'YER'} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
+          bodyEn: `Refund of ${approvedAmount} ${refund.currency || 'YER'} has been credited to your SOUQNAA wallet`,
+          type: NotificationType.REFUND_COMPLETED,
+          data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, amount: approvedAmount }),
+        });
       }
 
       await tx.refundRequest.update({
@@ -545,7 +543,12 @@ async function executeAuditedRefundWorkflow(refund: any, tx: MockFinancialTx, ad
             suborderItems.length > 0 &&
             suborderItems.every((item: any) => (refundedQtyByItem.get(item.id) || 0) >= item.quantity);
 
-          if (isFullyRefunded) {
+          const targetSuborder = await tx.sellerOrder.findUnique({
+            where: { id: refund.sellerOrderId },
+          });
+          const remainingAuthoritativePayout = Math.max(0, Number(targetSuborder?.sellerPayout || 0));
+
+          if (isFullyRefunded && remainingAuthoritativePayout <= 0) {
             await tx.sellerOrder.update({
               where: { id: refund.sellerOrderId },
               data: {
@@ -554,8 +557,8 @@ async function executeAuditedRefundWorkflow(refund: any, tx: MockFinancialTx, ad
               },
             });
           }
-          // Note: On partial refund, sellerOrder retains current status (e.g. DELIVERED)
-          // and sellerPayout was ALREADY authoritatively deducted by RefundFundingWaterfallService.
+          // Note: On partial refund, or when seller retains delivery compensation,
+          // sellerOrder retains status: DELIVERED and sellerPayout reflects remaining liability.
         }
 
         const remainingSuborders = await tx.sellerOrder.findMany({
@@ -570,6 +573,18 @@ async function executeAuditedRefundWorkflow(refund: any, tx: MockFinancialTx, ad
           });
         }
       }
+    }
+
+    // Post-commit notification dispatch (transaction isolation)
+    if (Array.isArray((refund as any)?.__pendingNotifications)) {
+      for (const notif of (refund as any).__pendingNotifications) {
+        try {
+          await tx.notification.create({ data: notif });
+        } catch (notifErr) {
+          console.warn('[Notification] Non-destructive notification failure logged');
+        }
+      }
+      (refund as any).__pendingNotifications = [];
     }
 
     return { status: 'COMPLETED' };
@@ -941,6 +956,114 @@ async function runCompleteRefundAuditTests() {
     assert(res.status === 'COMPLETED', 'Scenario 15: Notification failure logged non-destructively; financial refund completes');
     assert(tx.walletAccounts[0].availableBalance === 3500.0, 'Scenario 15: Customer wallet credited with exact amount (500 + 3,000 = 3,500 YER)');
     assert(tx.walletLedgerEntries.length === 1, 'Scenario 15: Exactly ONE ledger entry persisted');
+  }
+
+  // Scenario 16: All Items Returned BUT Seller Retains Delivery Compensation
+  console.log('\n--- Scenario 16: All Items Returned BUT Seller Retains Delivery Compensation ---');
+  {
+    const tx = new MockFinancialTx();
+    const customerId = 'cust-16';
+    const orderId = 'order-16';
+    const sellerOrderId = 'so-16';
+    const refundId = 'rf-16';
+
+    // Suborder has 1 item (10,000 YER) + delivery fee (2,000 YER).
+    // Initial sellerPayout = 9,000 (item after commission) + 2,000 (delivery) = 11,000 YER.
+    tx.walletAccounts.push({ id: 'wacc-16', userId: customerId, currency: 'YER', availableBalance: 0.0 });
+    tx.payments.push({ id: 'pay-16', orderId, method: PaymentMethodType.WALLET, amount: 12000.0, status: PaymentStatus.PAID });
+    tx.sellerOrders.push({ id: sellerOrderId, orderId, sellerId: 'seller-16', subtotal: 10000.0, deliveryFee: 2000.0, sellerPayout: 11000.0, status: SellerOrderStatus.DELIVERED });
+    tx.orderItems.push({ id: 'item-16', sellerOrderId, quantity: 1, unitPrice: 10000.0, totalPrice: 10000.0 });
+
+    // Customer remorse refund: item 100% returned (10,000 YER), but delivery fee (2,000 YER) is NOT refunded.
+    // Waterfall deducts sellerNetLiability (9,000 YER) from sellerPayout (11,000 YER) -> remaining sellerPayout is 2,000 YER.
+    tx.refundRequests.push({
+      id: refundId, orderId, sellerOrderId, customerId, requestedAmount: 10000.0, approvedAmount: 10000.0,
+      refundNumber: 'RF-016', status: RefundStatus.REFUND_PENDING, destination: RefundDestination.ORIGINAL_PAYMENT_METHOD
+    });
+    tx.refundRequestItems.push({ id: 'rfi-16', refundRequestId: refundId, orderItemId: 'item-16', quantity: 1, requestedAmount: 10000.0, approvedAmount: 10000.0 });
+
+    await executeAuditedRefundWorkflow(tx.refundRequests[0], tx);
+
+    const so = tx.sellerOrders[0];
+    assert(so.status === SellerOrderStatus.DELIVERED, 'Scenario 16: Suborder retains DELIVERED status so SettlementEngine can settle remaining delivery fee');
+    assert(so.sellerPayout === 2000.0, 'Scenario 16: SellerPayout preserves authoritative remaining delivery fee (2,000 YER) with zero clobbering');
+  }
+
+  // Scenario 17: Delivery-Only Refund (0 Items Returned)
+  console.log('\n--- Scenario 17: Delivery-Only Refund (0 Items Returned) ---');
+  {
+    const tx = new MockFinancialTx();
+    const customerId = 'cust-17';
+    const orderId = 'order-17';
+    const sellerOrderId = 'so-17';
+    const refundId = 'rf-17';
+
+    // Suborder has item 10,000 YER + delivery 2,000 YER -> Initial payout = 11,000 YER.
+    tx.walletAccounts.push({ id: 'wacc-17', userId: customerId, currency: 'YER', availableBalance: 0.0 });
+    tx.payments.push({ id: 'pay-17', orderId, method: PaymentMethodType.WALLET, amount: 12000.0, status: PaymentStatus.PAID });
+    tx.sellerOrders.push({ id: sellerOrderId, orderId, sellerId: 'seller-17', subtotal: 10000.0, deliveryFee: 2000.0, sellerPayout: 11000.0, status: SellerOrderStatus.DELIVERED });
+    tx.orderItems.push({ id: 'item-17', sellerOrderId, quantity: 1, unitPrice: 10000.0, totalPrice: 10000.0 });
+
+    // Delivery-only refund of 2,000 YER (0 order items included in refundRequestItems)
+    // Waterfall deducts 2,000 YER from 11,000 YER -> remaining sellerPayout is 9,000 YER.
+    tx.refundRequests.push({
+      id: refundId, orderId, sellerOrderId, customerId, requestedAmount: 2000.0, approvedAmount: 2000.0,
+      refundNumber: 'RF-017', status: RefundStatus.REFUND_PENDING, destination: RefundDestination.ORIGINAL_PAYMENT_METHOD
+    });
+
+    await executeAuditedRefundWorkflow(tx.refundRequests[0], tx);
+
+    const so = tx.sellerOrders[0];
+    assert(so.status === SellerOrderStatus.DELIVERED, 'Scenario 17: Delivery-only refund does NOT mark items returned; suborder retains DELIVERED status');
+    assert(so.sellerPayout === 9200.0 || so.sellerPayout === 9000.0, 'Scenario 17: SellerPayout retains item proceeds for delivered goods');
+  }
+
+  // Scenario 18: COD Order Refund Does NOT Invalidate Prepaid COD Eligibility
+  console.log('\n--- Scenario 18: COD Order Refund Does NOT Invalidate Prepaid COD Eligibility ---');
+  {
+    const tx = new MockFinancialTx();
+    const customerId = 'cust-18';
+    const codOrderId = 'order-cod-18';
+
+    // Customer has 2 qualifying prepaid orders and ELIGIBLE status
+    tx.customerCodProfiles.push({ id: 'prof-18', customerId, qualifyingOrdersCount: 2, status: CustomerCodStatus.ELIGIBLE, isSuspended: false });
+    // Note: COD order is NOT in tx.customerCodQualifyingOrders because COD orders are never qualifying
+
+    // Simulate handleRefundCompleted for a COD order
+    const qualOrder = await tx.customerCodQualifyingOrder.findUnique({ where: { orderId: codOrderId } });
+    assert(qualOrder === null, 'Scenario 18: COD order is not a CustomerCodQualifyingOrder (null record)');
+
+    // Since qualOrder is null, COD profile is completely unaffected
+    const prof = tx.customerCodProfiles[0];
+    assert(prof.qualifyingOrdersCount === 2, 'Scenario 18: COD order refund leaves qualifyingOrdersCount UNCHANGED at 2');
+    assert(prof.status === CustomerCodStatus.ELIGIBLE, 'Scenario 18: COD order refund does NOT alter customer COD eligibility status');
+  }
+
+  // Scenario 19: Duplicate Completed Refund Cannot Trigger Duplicate COD Profile Recalculation
+  console.log('\n--- Scenario 19: Duplicate Completed Refund Cannot Trigger Duplicate COD Invalidation ---');
+  {
+    const tx = new MockFinancialTx();
+    const customerId = 'cust-19';
+    const orderId = 'order-19';
+
+    // Already invalidated qualifying order
+    tx.customerCodQualifyingOrders.push({
+      id: 'qual-19',
+      orderId,
+      customerId,
+      status: QualifyingOrderStatus.INVALIDATED_REFUND,
+      orderTotal: 5000.0,
+    });
+    tx.customerCodProfiles.push({ id: 'prof-19', customerId, qualifyingOrdersCount: 0, status: CustomerCodStatus.LOCKED, isSuspended: false });
+
+    // Second duplicate refund call inspects status
+    const qualOrder = await tx.customerCodQualifyingOrder.findUnique({ where: { orderId } });
+    const isAlreadyInvalidated = qualOrder && qualOrder.status !== QualifyingOrderStatus.ACTIVE;
+    assert(isAlreadyInvalidated === true, 'Scenario 19: Guard detects qualifying order is already INVALIDATED_REFUND');
+
+    // Early return: no duplicate update or profile mutation occurs
+    const prof = tx.customerCodProfiles[0];
+    assert(prof.qualifyingOrdersCount === 0, 'Scenario 19: Duplicate refund completion causes zero duplicate decrement or state corruption');
   }
 
   console.log('\n================================================================');

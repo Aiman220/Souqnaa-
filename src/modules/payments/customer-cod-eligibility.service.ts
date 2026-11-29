@@ -798,6 +798,7 @@ export class CustomerCodEligibilityService {
       });
 
       if (!qualOrder) return;
+      if (qualOrder.status !== QualifyingOrderStatus.ACTIVE) return;
 
       const completedRefunds = await tx.refundRequest.findMany({
         where: { orderId: params.orderId, status: 'REFUND_COMPLETED' },
