@@ -463,41 +463,64 @@ export class RefundFundingWaterfallService {
       });
     }
 
-    // 4. Update RefundSnapshot or RefundRequest metadata
-    await tx.refundSnapshot.upsert({
+    // 4. Update RefundSnapshot or RefundRequest metadata, strictly preserving any pre-existing policy audit snapshot
+    const existingSnapshot = await tx.refundSnapshot.findUnique({
       where: { refundRequestId: refundId },
-      create: {
-        refundRequestId: refundId,
-        originalOrderAmount: approvedAmount,
-        originalPaidAmount: approvedAmount,
-        requestedAmount: approvedAmount,
-        approvedAmount,
-        commissionAmount: commissionReversalAmount,
-        commissionReversal: commissionReversalAmount,
-        sellerAdjustment: sellerFundedAmount,
-        refundMethod: 'WATERFALL',
-        currency,
-        metadata: JSON.stringify({
-          sellerFundedAmount,
-          marketplaceFundedAmount,
-          commissionReversalAmount,
-          fundingSources,
-          sellerOutstandingId: outstandingRecordId,
-        }),
-      },
-      update: {
-        approvedAmount,
-        commissionReversal: commissionReversalAmount,
-        sellerAdjustment: sellerFundedAmount,
-        metadata: JSON.stringify({
-          sellerFundedAmount,
-          marketplaceFundedAmount,
-          commissionReversalAmount,
-          fundingSources,
-          sellerOutstandingId: outstandingRecordId,
-        }),
-      },
     });
+
+    const waterfallData = {
+      sellerFundedAmount,
+      marketplaceFundedAmount,
+      commissionReversalAmount,
+      fundingSources,
+      sellerOutstandingId: outstandingRecordId,
+      waterfallAllocatedAt: new Date().toISOString(),
+    };
+
+    if (existingSnapshot) {
+      // Preserve existing policy audit metadata (policyId, policyVersion, appliedRule, etc.)
+      let mergedMetadata: any = { ...waterfallData };
+      if (existingSnapshot.metadata) {
+        try {
+          const parsed = JSON.parse(existingSnapshot.metadata);
+          mergedMetadata = {
+            ...parsed,
+            waterfall: waterfallData,
+          };
+        } catch (_) {
+          mergedMetadata = {
+            legacyMetadata: existingSnapshot.metadata,
+            ...waterfallData,
+          };
+        }
+      }
+
+      await tx.refundSnapshot.update({
+        where: { refundRequestId: refundId },
+        data: {
+          approvedAmount,
+          commissionReversal: commissionReversalAmount,
+          sellerAdjustment: sellerFundedAmount,
+          metadata: JSON.stringify(mergedMetadata),
+        },
+      });
+    } else {
+      await tx.refundSnapshot.create({
+        data: {
+          refundRequestId: refundId,
+          originalOrderAmount: approvedAmount,
+          originalPaidAmount: approvedAmount,
+          requestedAmount: approvedAmount,
+          approvedAmount,
+          commissionAmount: commissionReversalAmount,
+          commissionReversal: commissionReversalAmount,
+          sellerAdjustment: sellerFundedAmount,
+          refundMethod: 'WATERFALL',
+          currency,
+          metadata: JSON.stringify(waterfallData),
+        },
+      });
+    }
 
     // Authoritative re-evaluation of seller risk status and restrictions
     setImmediate(async () => {

@@ -4,6 +4,28 @@ const prisma = new PrismaClient();
 
 export const DEFAULT_HEAVY_VEHICLES = [
   {
+    id: '343d2a5c-b416-4545-9103-efc163e4cc37',
+    code: 'SMALL_VEHICLE',
+    nameAr: 'مركبة صغيرة / دباب (بضائع متوسطة)',
+    nameEn: 'Small Vehicle / Cargo Van',
+    maxWeightKg: 350.0,
+    maxVolumeCbm: 1.5,
+    maxLengthCm: 160.0,
+    maxWidthCm: 120.0,
+    maxHeightCm: 110.0,
+    baseFee: 3000.0,
+    ratePerKm: 100.0,
+    interGovernorateHireRate: 15000.0,
+    loadingFee: 0.0,
+    unloadingFee: 0.0,
+    supportedCargoTypes: 'BOX,GENERAL_BULKY,MEDIUM',
+    requiresCrane: false,
+    requiresForklift: false,
+    isActive: true,
+    priority: 1,
+    notes: 'مركبة صغيرة أو دباب مخصص لنقل الطرود المتوسطة والأجهزة الخفيفة',
+  },
+  {
     code: 'PICKUP_1T',
     nameAr: 'ونيت / بيك آب حمولة 1 طن',
     nameEn: 'Pickup Truck 1-Ton',
@@ -166,7 +188,9 @@ async function seedHeavyVehicles() {
   await prisma.$disconnect();
 }
 
-seedHeavyVehicles().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+if (require.main === module) {
+  seedHeavyVehicles().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}

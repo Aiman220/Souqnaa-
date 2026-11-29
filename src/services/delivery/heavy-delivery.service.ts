@@ -62,9 +62,16 @@ export interface HeavyProductShippingInput {
   packageLengthCm?: number | null;
   packageWidthCm?: number | null;
   packageHeightCm?: number | null;
+  weightUnit?: string | null; // KG, G, TON, LB
+  dimensionUnit?: string | null; // CM, M, MM, IN
+  volumeCbm?: number | null;
   sellingUnit?: string | null; // PIECE, BOX, SQM, SLAB, TON, SET
   unitDimensionsJson?: string | null;
   palletCount?: number | null;
+  palletLengthCm?: number | null;
+  palletWidthCm?: number | null;
+  palletHeightCm?: number | null;
+  packageCount?: number | null;
   packagingType?: string | null;
   isFragile?: boolean | null;
   isOversized?: boolean | null;
@@ -79,11 +86,20 @@ export interface HeavyProductShippingInput {
   categoryNameAr?: string | null;
   categoryNameEn?: string | null;
   isDigital?: boolean | null;
+  // Handling, orientation, and stacking restrictions (§1 - Physical Fit)
+  uprightOnly?: boolean | null;
+  flatLoadingOnly?: boolean | null;
+  maxStackingHeightCm?: number | null;
+  maxStackLayers?: number | null;
+  centerOfGravityMm?: number | null;
+  specialLoadingEquipment?: string | null;
   // Configurable attributes (§14 - §16)
   transportClass?: TransportClass;
   stackingRestricted?: boolean | null;
   doNotStack?: boolean | null;
   isHazardous?: boolean | null;
+  aFrameBaseHeightCm?: number | null;
+  slabCount?: number | null;
   sellerRequiresVehicle?: string | null;
   sellerHeavyDeliveryRequirement?: boolean | null;
 }
@@ -200,6 +216,40 @@ export interface CargoAnalysisResult {
   cannotShareReason?: string;
   isHazardous?: boolean;
   stackingRestricted?: boolean;
+  items?: HeavyProductShippingInput[];
+}
+
+export type VehicleFitStatus = 'FIT_VERIFIED' | 'FIT_REJECTED' | 'FIT_NOT_VERIFIED';
+
+export interface PhysicalVehicleFitResult {
+  fitStatus: VehicleFitStatus;
+  isCompatible: boolean;
+  tripsCount: number;
+  tripsByWeight: number;
+  tripsByVolume: number;
+  tripsByFloorArea: number;
+  tripsByPallets: number;
+  floorAreaSqmRequired: number;
+  floorAreaUtilizationPercent: number;
+  palletPositionsRequired: number;
+  palletUtilizationPercent: number;
+  weightUtilizationPercent: number;
+  volumeUtilizationPercent: number;
+  overallUtilizationPercent: number;
+  permittedOrientations: string[];
+  failureCode?: string;
+  failureReason?: string;
+  failureReasonAr?: string;
+  requiresManualQuote: boolean;
+  details?: Record<string, any>;
+}
+
+export interface PhysicalVehicleFitOptions {
+  maxScheduledTripsPerDay?: number;
+  deliveryDate?: string | Date;
+  routeId?: string;
+  isRouteServiceable?: boolean;
+  availableDailyTrips?: number;
 }
 
 export interface VehicleMatchResult {
@@ -213,6 +263,8 @@ export interface VehicleMatchResult {
   volumeUtilization: number;
   selectedVehicleCode?: string;
   reason?: string;
+  fitStatus?: VehicleFitStatus;
+  physicalFitResult?: PhysicalVehicleFitResult;
 }
 
 export interface HeavyPricingCalculationOptions {
@@ -269,6 +321,108 @@ export interface HeavyPricingBreakdown {
 // Default Heavy & Multi-Transport Vehicle Classes (Production Fallback)
 // ──────────────────────────────────────────────────────────────────────────────
 
+export const VEHICLE_CARGO_SPECS: Record<string, {
+  usableFloorAreaSqm: number;
+  doorWidthCm: number;
+  doorHeightCm: number;
+  maxPalletPositions: number;
+  maxCargoHeightCm: number;
+  supportsSlabsOnAFrame: boolean;
+  maxScheduledTripsPerDay: number;
+  isEnclosed: boolean;
+}> = {
+  MOTORCYCLE: {
+    usableFloorAreaSqm: 0.20,
+    doorWidthCm: 40.0,
+    doorHeightCm: 40.0,
+    maxPalletPositions: 0,
+    maxCargoHeightCm: 40.0,
+    supportsSlabsOnAFrame: false,
+    maxScheduledTripsPerDay: 8,
+    isEnclosed: true,
+  },
+  SMALL_VEHICLE: {
+    usableFloorAreaSqm: 1.80,
+    doorWidthCm: 110.0,
+    doorHeightCm: 100.0,
+    maxPalletPositions: 1,
+    maxCargoHeightCm: 110.0,
+    supportsSlabsOnAFrame: false,
+    maxScheduledTripsPerDay: 6,
+    isEnclosed: true,
+  },
+  PICKUP_1T: {
+    usableFloorAreaSqm: 3.20,
+    doorWidthCm: 160.0,
+    doorHeightCm: 140.0,
+    maxPalletPositions: 2,
+    maxCargoHeightCm: 140.0,
+    supportsSlabsOnAFrame: false,
+    maxScheduledTripsPerDay: 5,
+    isEnclosed: false,
+  },
+  LIGHT_TRUCK_3T: {
+    usableFloorAreaSqm: 8.0,
+    doorWidthCm: 190.0,
+    doorHeightCm: 190.0,
+    maxPalletPositions: 6,
+    maxCargoHeightCm: 200.0,
+    supportsSlabsOnAFrame: false,
+    maxScheduledTripsPerDay: 4,
+    isEnclosed: true,
+  },
+  MEDIUM_TRUCK_5T: {
+    usableFloorAreaSqm: 13.0,
+    doorWidthCm: 210.0,
+    doorHeightCm: 210.0,
+    maxPalletPositions: 10,
+    maxCargoHeightCm: 220.0,
+    supportsSlabsOnAFrame: false,
+    maxScheduledTripsPerDay: 3,
+    isEnclosed: true,
+  },
+  HEAVY_TRUCK_10T: {
+    usableFloorAreaSqm: 19.0,
+    doorWidthCm: 230.0,
+    doorHeightCm: 230.0,
+    maxPalletPositions: 16,
+    maxCargoHeightCm: 240.0,
+    supportsSlabsOnAFrame: false,
+    maxScheduledTripsPerDay: 2,
+    isEnclosed: true,
+  },
+  TRAILER_30T: {
+    usableFloorAreaSqm: 33.0,
+    doorWidthCm: 240.0,
+    doorHeightCm: 250.0,
+    maxPalletPositions: 33,
+    maxCargoHeightCm: 260.0,
+    supportsSlabsOnAFrame: false,
+    maxScheduledTripsPerDay: 2,
+    isEnclosed: true,
+  },
+  FLATBED: {
+    usableFloorAreaSqm: 22.5,
+    doorWidthCm: 250.0,
+    doorHeightCm: 250.0,
+    maxPalletPositions: 18,
+    maxCargoHeightCm: 250.0,
+    supportsSlabsOnAFrame: true,
+    maxScheduledTripsPerDay: 3,
+    isEnclosed: false,
+  },
+  LOWBED: {
+    usableFloorAreaSqm: 48.0,
+    doorWidthCm: 300.0,
+    doorHeightCm: 320.0,
+    maxPalletPositions: 30,
+    maxCargoHeightCm: 320.0,
+    supportsSlabsOnAFrame: true,
+    maxScheduledTripsPerDay: 2,
+    isEnclosed: false,
+  },
+};
+
 export const DEFAULT_HEAVY_VEHICLES = [
   {
     code: 'MOTORCYCLE',
@@ -289,6 +443,7 @@ export const DEFAULT_HEAVY_VEHICLES = [
     isActive: true,
     priority: 0,
     transportClass: 'NORMAL',
+    ...VEHICLE_CARGO_SPECS.MOTORCYCLE,
   },
   {
     code: 'SMALL_VEHICLE',
@@ -309,6 +464,7 @@ export const DEFAULT_HEAVY_VEHICLES = [
     isActive: true,
     priority: 1,
     transportClass: 'MEDIUM',
+    ...VEHICLE_CARGO_SPECS.SMALL_VEHICLE,
   },
   {
     code: 'PICKUP_1T',
@@ -329,6 +485,7 @@ export const DEFAULT_HEAVY_VEHICLES = [
     isActive: true,
     priority: 2,
     transportClass: 'HEAVY',
+    ...VEHICLE_CARGO_SPECS.PICKUP_1T,
   },
   {
     code: 'LIGHT_TRUCK_3T',
@@ -349,6 +506,7 @@ export const DEFAULT_HEAVY_VEHICLES = [
     isActive: true,
     priority: 3,
     transportClass: 'HEAVY',
+    ...VEHICLE_CARGO_SPECS.LIGHT_TRUCK_3T,
   },
   {
     code: 'MEDIUM_TRUCK_5T',
@@ -369,6 +527,7 @@ export const DEFAULT_HEAVY_VEHICLES = [
     isActive: true,
     priority: 4,
     transportClass: 'HEAVY',
+    ...VEHICLE_CARGO_SPECS.MEDIUM_TRUCK_5T,
   },
   {
     code: 'HEAVY_TRUCK_10T',
@@ -389,6 +548,7 @@ export const DEFAULT_HEAVY_VEHICLES = [
     isActive: true,
     priority: 5,
     transportClass: 'HEAVY',
+    ...VEHICLE_CARGO_SPECS.HEAVY_TRUCK_10T,
   },
   {
     code: 'TRAILER_30T',
@@ -409,6 +569,7 @@ export const DEFAULT_HEAVY_VEHICLES = [
     isActive: true,
     priority: 6,
     transportClass: 'HEAVY',
+    ...VEHICLE_CARGO_SPECS.TRAILER_30T,
   },
   {
     code: 'FLATBED',
@@ -429,6 +590,7 @@ export const DEFAULT_HEAVY_VEHICLES = [
     isActive: true,
     priority: 7,
     transportClass: 'HEAVY',
+    ...VEHICLE_CARGO_SPECS.FLATBED,
   },
   {
     code: 'LOWBED',
@@ -449,6 +611,7 @@ export const DEFAULT_HEAVY_VEHICLES = [
     isActive: true,
     priority: 8,
     transportClass: 'HEAVY',
+    ...VEHICLE_CARGO_SPECS.LOWBED,
   },
 ];
 
@@ -516,6 +679,80 @@ export function canSafelyShareVehicle(
   }
 
   return { canShare: true };
+}
+
+/**
+ * 2D Orthogonal Floor Interference Checker.
+ * Verifies whether a set of non-stackable bounding footprints can physically
+ * fit together inside a rectangular container floor without overlapping.
+ */
+export function canPackOrthogonally2D(
+  items: Array<{ length: number; width: number; name?: string }>,
+  containerLength: number,
+  containerWidth: number
+): boolean {
+  if (items.length === 0) return true;
+  if (items.length === 1) {
+    const it = items[0];
+    return (
+      (it.length <= containerLength && it.width <= containerWidth) ||
+      (it.width <= containerLength && it.length <= containerWidth)
+    );
+  }
+
+  // 2 items: exact orthogonal bounding test with 90-degree rotation support
+  if (items.length === 2) {
+    const [a, b] = items;
+    const aDims = [
+      { l: a.length, w: a.width },
+      { l: a.width, w: a.length },
+    ];
+    const bDims = [
+      { l: b.length, w: b.width },
+      { l: b.width, w: b.length },
+    ];
+
+    for (const ad of aDims) {
+      for (const bd of bDims) {
+        // End-to-end along container length
+        if (ad.l + bd.l <= containerLength && Math.max(ad.w, bd.w) <= containerWidth) {
+          return true;
+        }
+        // Side-by-side along container width
+        if (ad.w + bd.w <= containerWidth && Math.max(ad.l, bd.l) <= containerLength) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // 3+ items: Area check
+  const totalItemArea = items.reduce((sum, it) => sum + it.length * it.width, 0);
+  if (totalItemArea > containerLength * containerWidth) return false;
+
+  // Guillotine / Shelf-packing heuristic along container length
+  const sorted = [...items].sort((a, b) => b.length * b.width - a.length * a.width);
+  let shelfLen = 0;
+  let shelfWid = 0;
+  let totalLengthUsed = 0;
+
+  for (const it of sorted) {
+    const l = Math.max(it.length, it.width);
+    const w = Math.min(it.length, it.width);
+    if (shelfWid + w <= containerWidth && Math.max(shelfLen, l) + totalLengthUsed <= containerLength) {
+      shelfWid += w;
+      shelfLen = Math.max(shelfLen, l);
+    } else {
+      totalLengthUsed += shelfLen;
+      shelfLen = l;
+      shelfWid = w;
+      if (totalLengthUsed + shelfLen > containerLength || shelfWid > containerWidth) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 /**
@@ -605,6 +842,52 @@ export function classifyProductTransport(item: HeavyProductShippingInput): {
   };
 }
 
+export function normalizeDimensionToCm(value?: number | null, unit?: string | null): number {
+  if (value == null || isNaN(value)) return 0;
+  const u = (unit || 'CM').toUpperCase().trim();
+  switch (u) {
+    case 'M':
+    case 'METER':
+    case 'METERS':
+      return Math.round(value * 100.0 * 100) / 100;
+    case 'MM':
+    case 'MILLIMETER':
+    case 'MILLIMETERS':
+      return Math.round((value / 10.0) * 100) / 100;
+    case 'IN':
+    case 'INCH':
+    case 'INCHES':
+      return Math.round(value * 2.54 * 100) / 100;
+    case 'CM':
+    default:
+      return Math.round(value * 100) / 100;
+  }
+}
+
+export function normalizeWeightToKg(value?: number | null, unit?: string | null): number {
+  if (value == null || isNaN(value)) return 0;
+  const u = (unit || 'KG').toUpperCase().trim();
+  switch (u) {
+    case 'G':
+    case 'GRAM':
+    case 'GRAMS':
+      return Math.round((value / 1000.0) * 1000) / 1000;
+    case 'TON':
+    case 'TONNE':
+    case 'TONS':
+    case 'METRIC_TON':
+      return Math.round(value * 1000.0 * 100) / 100;
+    case 'LB':
+    case 'LBS':
+    case 'POUND':
+    case 'POUNDS':
+      return Math.round(value * 0.45359237 * 100) / 100;
+    case 'KG':
+    default:
+      return Math.round(value * 100) / 100;
+  }
+}
+
 let _cachedVehicles: any[] | null = null;
 let _cachedVehiclesExpiresAt = 0;
 const VEHICLE_CACHE_TTL_MS = 60 * 1000;
@@ -613,6 +896,7 @@ export class HeavyDeliveryService {
   /**
    * Load active heavy vehicle classes from DB with in-memory caching
    * and fallback to predefined classes if database table is unseeded.
+   * Blends virtual cargo specifications into DB records.
    */
   async getActiveVehicleClasses(): Promise<any[]> {
     if (_cachedVehicles && Date.now() < _cachedVehiclesExpiresAt) {
@@ -624,9 +908,27 @@ export class HeavyDeliveryService {
         orderBy: { priority: 'asc' },
       });
       if (vehicles && vehicles.length > 0) {
+        // Blend specifications into each vehicle from DB
+        const enrichedDbVehicles = vehicles.map((v: any) => {
+          const spec = VEHICLE_CARGO_SPECS[v.code] || {};
+          const fallbackFloor = Math.round(((v.maxLengthCm * v.maxWidthCm) / 10000) * 0.85 * 10) / 10;
+          const fallbackPallets = Math.floor(fallbackFloor / 1.1);
+          return {
+            ...v,
+            usableFloorAreaSqm: v.usableFloorAreaSqm ?? spec.usableFloorAreaSqm ?? fallbackFloor,
+            doorWidthCm: v.doorWidthCm ?? spec.doorWidthCm ?? v.maxWidthCm,
+            doorHeightCm: v.doorHeightCm ?? spec.doorHeightCm ?? v.maxHeightCm,
+            maxPalletPositions: v.maxPalletPositions ?? spec.maxPalletPositions ?? fallbackPallets,
+            maxCargoHeightCm: v.maxCargoHeightCm ?? spec.maxCargoHeightCm ?? v.maxHeightCm,
+            supportsSlabsOnAFrame: v.supportsSlabsOnAFrame ?? spec.supportsSlabsOnAFrame ?? (v.code === 'FLATBED' || v.code === 'LOWBED'),
+            maxScheduledTripsPerDay: v.maxScheduledTripsPerDay ?? spec.maxScheduledTripsPerDay ?? 3,
+            isEnclosed: v.isEnclosed ?? spec.isEnclosed ?? (v.code !== 'FLATBED' && v.code !== 'LOWBED' && v.code !== 'PICKUP_1T'),
+          };
+        });
+
         // If DB table is seeded with legacy vehicles without MOTORCYCLE or SMALL_VEHICLE, merge default missing classes
-        const existingCodes = new Set(vehicles.map((v: any) => v.code));
-        const merged: any[] = [...vehicles];
+        const existingCodes = new Set(enrichedDbVehicles.map((v: any) => v.code));
+        const merged: any[] = [...enrichedDbVehicles];
         for (const defV of DEFAULT_HEAVY_VEHICLES) {
           if (!existingCodes.has(defV.code)) {
             merged.push(defV);
@@ -705,9 +1007,16 @@ export class HeavyDeliveryService {
     let calculatedVolumeCbm = 0;
     let palletCount = item.palletCount || 0;
     let slabCount = 0;
-    let lengthCm = item.lengthCm || item.packageLengthCm || 0;
-    let widthCm = item.widthCm || item.packageWidthCm || 0;
-    let heightCm = item.heightCm || item.packageHeightCm || 0;
+
+    const rawLen = item.packageLengthCm ?? item.lengthCm ?? 0;
+    const rawWid = item.packageWidthCm ?? item.widthCm ?? 0;
+    const rawHgt = item.packageHeightCm ?? item.heightCm ?? 0;
+    let lengthCm = normalizeDimensionToCm(rawLen, item.dimensionUnit);
+    let widthCm = normalizeDimensionToCm(rawWid, item.dimensionUnit);
+    let heightCm = normalizeDimensionToCm(rawHgt, item.dimensionUnit);
+
+    const rawWt = item.packageWeightKg ?? item.weightKg ?? 0;
+    const normalizedItemWeight = normalizeWeightToKg(rawWt, item.weightUnit);
 
     let requiresForklift = Boolean(item.requiresForklift);
     let requiresCrane = Boolean(item.requiresCrane);
@@ -762,7 +1071,7 @@ export class HeavyDeliveryService {
         requestedQuantity: qty,
         sellingUnit: normalizedUnit,
         spec: meta,
-        verifiedSlabWeightKg: item.weightKg && item.weightKg > 0 ? item.weightKg : undefined,
+        verifiedSlabWeightKg: normalizedItemWeight > 0 ? normalizedItemWeight : undefined,
       });
 
       slabCount = marbleResult.slabCount;
@@ -784,7 +1093,7 @@ export class HeavyDeliveryService {
         sellingUnit: normalizedUnit,
         spec: meta,
         defaultSqmPerBox: meta.sqmPerBox ?? 1.44,
-        defaultBoxWeightKg: (meta as any).boxWeightKg || meta.grossWeightKg || item.packageWeightKg || item.weightKg || 25.0,
+        defaultBoxWeightKg: (meta as any).boxWeightKg || meta.grossWeightKg || normalizedItemWeight || 25.0,
       });
 
       calculatedWeightKg = tileResult.grossWeightKg;
@@ -804,14 +1113,14 @@ export class HeavyDeliveryService {
       }
       isFragile = true;
     } else if (isMachineryItem || normalizedUnit === 'METRIC_TON') {
-      const hasSpecificWeight = item.weightKg != null && item.weightKg > 0;
+      const hasSpecificWeight = normalizedItemWeight > 0;
       const hasSpecificDims = lengthCm > 0 || widthCm > 0 || heightCm > 0;
       if (!hasSpecificWeight && !hasSpecificDims && normalizedUnit !== 'METRIC_TON') {
         calculatedWeightKg = 0;
         calculatedVolumeCbm = 0;
       } else {
         const unitWeight = hasSpecificWeight
-          ? item.weightKg!
+          ? normalizedItemWeight
           : (normalizedUnit === 'METRIC_TON' ? 1000.0 : 500.0);
         const machineryResult = UnitConversionService.calculateMachineryPackaging({
           requestedQuantity: qty,
@@ -855,7 +1164,7 @@ export class HeavyDeliveryService {
       }
     } else {
       // General item
-      const singleWeight = item.weightKg || item.packageWeightKg || 0;
+      const singleWeight = normalizedItemWeight;
       calculatedWeightKg = singleWeight * qty;
       if (lengthCm > 0 && widthCm > 0 && heightCm > 0) {
         calculatedVolumeCbm = UnitConversionService.calculateVolumeFromCm(lengthCm, widthCm, heightCm) * qty;
@@ -1196,8 +1505,18 @@ export class HeavyDeliveryService {
       CONSTRUCTION_MATERIALS: 0,
     };
 
+    const enrichedItems: HeavyProductShippingInput[] = [];
     for (const item of physicalItems) {
       const eligibility = this.evaluateItemEligibility(item);
+      enrichedItems.push({
+        ...item,
+        palletCount: eligibility.palletCount || item.palletCount || 0,
+        slabCount: eligibility.slabCount || 0,
+        weightKg: item.weightKg || eligibility.calculatedWeightKg,
+        lengthCm: item.lengthCm || eligibility.dimensions.lengthCm,
+        widthCm: item.widthCm || eligibility.dimensions.widthCm,
+        heightCm: item.heightCm || eligibility.dimensions.heightCm,
+      });
 
       if (eligibility.deliveryClass === 'REQUIRES_SELLER_CONFIRMATION') {
         hasIncompleteSpecs = true;
@@ -1323,14 +1642,766 @@ export class HeavyDeliveryService {
       hasIncompleteSpecs,
       incompleteReason,
       cargoDescriptionAr,
+      items: enrichedItems,
+    };
+  }
+
+  /**
+   * Physical Vehicle-Fit Validation (§1 - Physical vehicle-fit validation for oversized goods).
+   *
+   * Verifies whether physical cargo can actually fit inside a candidate vehicle:
+   *  - Dimensions, packaging dimensions, upright-only vs flat loading
+   *  - Marble slabs vertical orientation on A-frame racks (never horizontal/flat)
+   *  - Tiles pallet configuration, non-stackable pallet floor positions
+   *  - Machinery door opening access, crane/forklift equipment, flatbed/lowbed
+   *  - Usable floor area and safe stacking layers
+   *  - Required trip calculation: max(weight, volume, floorArea, pallets)
+   *  - Operational availability and max scheduled trips per day
+   */
+  validatePhysicalVehicleFit(
+    cargo: CargoAnalysisResult,
+    vehicle: any,
+    options?: PhysicalVehicleFitOptions
+  ): PhysicalVehicleFitResult {
+    // 1. Missing or incomplete product attributes (§1A)
+    if (cargo.hasIncompleteSpecs) {
+      return {
+        fitStatus: 'FIT_NOT_VERIFIED',
+        isCompatible: false,
+        tripsCount: 1,
+        tripsByWeight: 1,
+        tripsByVolume: 1,
+        tripsByFloorArea: 1,
+        tripsByPallets: 1,
+        floorAreaSqmRequired: 0,
+        floorAreaUtilizationPercent: 0,
+        palletPositionsRequired: 0,
+        palletUtilizationPercent: 0,
+        weightUtilizationPercent: 0,
+        volumeUtilizationPercent: 0,
+        overallUtilizationPercent: 0,
+        permittedOrientations: [],
+        failureCode: 'MISSING_OR_INVALID_DIMENSIONS',
+        failureReason: cargo.incompleteReason || 'بيانات أبعاد أو أوزان المنتج غير مكتملة، يلزم تسعير ومطابقة يدوية.',
+        failureReasonAr: 'بيانات أبعاد أو أوزان المنتج غير مكتملة، يلزم تسعير ومطابقة يدوية.',
+        requiresManualQuote: true,
+      };
+    }
+
+    // Route serviceability check (§1C)
+    if (options?.isRouteServiceable === false) {
+      return {
+        fitStatus: 'FIT_REJECTED',
+        isCompatible: false,
+        tripsCount: 1,
+        tripsByWeight: 1,
+        tripsByVolume: 1,
+        tripsByFloorArea: 1,
+        tripsByPallets: 1,
+        floorAreaSqmRequired: 0,
+        floorAreaUtilizationPercent: 0,
+        palletPositionsRequired: 0,
+        palletUtilizationPercent: 0,
+        weightUtilizationPercent: 0,
+        volumeUtilizationPercent: 0,
+        overallUtilizationPercent: 0,
+        permittedOrientations: [],
+        failureCode: 'ROUTE_NOT_SERVICEABLE',
+        failureReason: 'المسار المطلوب غير متاح أو غير مخدوم للمركبة المحددة.',
+        failureReasonAr: 'المسار المطلوب غير متاح أو غير مخدوم للمركبة المحددة.',
+        requiresManualQuote: true,
+      };
+    }
+
+    const items = cargo.items || [];
+    const isEnclosed = Boolean(vehicle.isEnclosed);
+
+    // Validate vehicle specifications without hardcoded capacity defaults
+    const vehicleMaxWeight = vehicle.maxWeightKg;
+    const vehicleMaxVol = vehicle.maxVolumeCbm;
+    const vehicleLen = vehicle.maxLengthCm;
+    const vehicleWid = vehicle.maxWidthCm;
+    const vehicleHgt = vehicle.maxHeightCm;
+
+    if (
+      vehicleMaxWeight == null || vehicleMaxWeight <= 0 ||
+      vehicleMaxVol == null || vehicleMaxVol <= 0 ||
+      vehicleLen == null || vehicleLen <= 0 ||
+      vehicleWid == null || vehicleWid <= 0 ||
+      vehicleHgt == null || vehicleHgt <= 0
+    ) {
+      return {
+        fitStatus: 'FIT_NOT_VERIFIED',
+        isCompatible: false,
+        tripsCount: 1,
+        tripsByWeight: 1,
+        tripsByVolume: 1,
+        tripsByFloorArea: 1,
+        tripsByPallets: 1,
+        floorAreaSqmRequired: 0,
+        floorAreaUtilizationPercent: 0,
+        palletPositionsRequired: 0,
+        palletUtilizationPercent: 0,
+        weightUtilizationPercent: 0,
+        volumeUtilizationPercent: 0,
+        overallUtilizationPercent: 0,
+        permittedOrientations: [],
+        failureCode: 'INCOMPLETE_VEHICLE_SPECIFICATIONS',
+        failureReason: 'مواصفات المركبة الفنية غير مكتملة في قاعدة البيانات (الأبعاد أو الحمولة القصوى غير محددة).',
+        failureReasonAr: 'مواصفات المركبة الفنية غير مكتملة في قاعدة البيانات (الأبعاد أو الحمولة القصوى غير محددة).',
+        requiresManualQuote: true,
+      };
+    }
+
+    const cargoMaxHgt = vehicle.maxCargoHeightCm || vehicleHgt;
+    const doorWid = vehicle.doorWidthCm || vehicleWid;
+    const doorHgt = vehicle.doorHeightCm || vehicleHgt;
+    const usableFloorSqm = vehicle.usableFloorAreaSqm != null && vehicle.usableFloorAreaSqm > 0
+      ? vehicle.usableFloorAreaSqm
+      : ((vehicleLen * vehicleWid) / 10000);
+    const maxPalletPositions = vehicle.maxPalletPositions;
+    const supportsSlabs = Boolean(vehicle.supportsSlabsOnAFrame);
+
+    // 2. Marble slabs orientation & special support validation (§1A, §1B)
+    const hasSlabs =
+      cargo.classification === 'MARBLE_GRANITE' ||
+      cargo.slabCount > 0 ||
+      items.some(
+        (it) => it.packagingType === 'SLAB_RACK_A_FRAME' || it.sellingUnit === 'SLAB'
+      );
+
+    if (hasSlabs) {
+      if (!supportsSlabs) {
+        return {
+          fitStatus: 'FIT_REJECTED',
+          isCompatible: false,
+          tripsCount: 1,
+          tripsByWeight: 1,
+          tripsByVolume: 1,
+          tripsByFloorArea: 1,
+          tripsByPallets: 1,
+          floorAreaSqmRequired: 0,
+          floorAreaUtilizationPercent: 0,
+          palletPositionsRequired: 0,
+          palletUtilizationPercent: 0,
+          weightUtilizationPercent: 0,
+          volumeUtilizationPercent: 0,
+          overallUtilizationPercent: 0,
+          permittedOrientations: [],
+          failureCode: 'INCOMPATIBLE_VEHICLE_TYPE_FOR_SLABS',
+          failureReason: 'ألواح الرخام والجرانيت تتطلب شاحنة سطحة مجهزة بقواعد تثبيت A-frame ولا يمكن نقلها في مركبة مقفلة أو بدون قواعد.',
+          failureReasonAr: 'ألواح الرخام والجرانيت تتطلب شاحنة سطحة مجهزة بقواعد تثبيت A-frame ولا يمكن نقلها في مركبة مقفلة أو بدون قواعد.',
+          requiresManualQuote: false,
+        };
+      }
+
+      // Check A-frame base height configuration without guessing hardcoded 20cm
+      const slabItem = items.find((it) => it.packagingType === 'SLAB_RACK_A_FRAME' || it.sellingUnit === 'SLAB');
+      let slabMeta: any = {};
+      if (slabItem?.unitDimensionsJson) {
+        try {
+          slabMeta = typeof slabItem.unitDimensionsJson === 'string'
+            ? JSON.parse(slabItem.unitDimensionsJson)
+            : slabItem.unitDimensionsJson;
+        } catch { slabMeta = {}; }
+      }
+      const aFrameBaseHeight =
+        slabItem?.aFrameBaseHeightCm ??
+        slabMeta.aFrameBaseHeightCm ??
+        vehicle.aFrameBaseHeightCm ??
+        null;
+
+      const maxSlabHgt = cargo.maxItemHeightCm || 160;
+
+      if (aFrameBaseHeight != null && aFrameBaseHeight > 0) {
+        if (maxSlabHgt + aFrameBaseHeight > cargoMaxHgt) {
+          return {
+            fitStatus: 'FIT_REJECTED',
+            isCompatible: false,
+            tripsCount: 1,
+            tripsByWeight: 1,
+            tripsByVolume: 1,
+            tripsByFloorArea: 1,
+            tripsByPallets: 1,
+            floorAreaSqmRequired: 0,
+            floorAreaUtilizationPercent: 0,
+            palletPositionsRequired: 0,
+            palletUtilizationPercent: 0,
+            weightUtilizationPercent: 0,
+            volumeUtilizationPercent: 0,
+            overallUtilizationPercent: 0,
+            permittedOrientations: [],
+            failureCode: 'SLAB_HEIGHT_EXCEEDS_VEHICLE',
+            failureReason: `ارتفاع لوح الرخام على قاعدة A-frame (${maxSlabHgt + aFrameBaseHeight} سم) يتجاوز أقصى ارتفاع مسموح به في المركبة (${cargoMaxHgt} سم).`,
+            failureReasonAr: `ارتفاع لوح الرخام على قاعدة A-frame (${maxSlabHgt + aFrameBaseHeight} سم) يتجاوز أقصى ارتفاع مسموح به في المركبة (${cargoMaxHgt} سم).`,
+            requiresManualQuote: false,
+          };
+        }
+      } else {
+        // No explicit A-frame base clearance configured
+        if (maxSlabHgt > cargoMaxHgt) {
+          return {
+            fitStatus: 'FIT_REJECTED',
+            isCompatible: false,
+            tripsCount: 1,
+            tripsByWeight: 1,
+            tripsByVolume: 1,
+            tripsByFloorArea: 1,
+            tripsByPallets: 1,
+            floorAreaSqmRequired: 0,
+            floorAreaUtilizationPercent: 0,
+            palletPositionsRequired: 0,
+            palletUtilizationPercent: 0,
+            weightUtilizationPercent: 0,
+            volumeUtilizationPercent: 0,
+            overallUtilizationPercent: 0,
+            permittedOrientations: [],
+            failureCode: 'SLAB_HEIGHT_EXCEEDS_VEHICLE',
+            failureReason: `ارتفاع لوح الرخام (${maxSlabHgt} سم) يتجاوز الارتفاع المسموح به للمركبة (${cargoMaxHgt} سم).`,
+            failureReasonAr: `ارتفاع لوح الرخام (${maxSlabHgt} سم) يتجاوز الارتفاع المسموح به للمركبة (${cargoMaxHgt} سم).`,
+            requiresManualQuote: false,
+          };
+        }
+        if (maxSlabHgt >= cargoMaxHgt * 0.90) {
+          return {
+            fitStatus: 'FIT_NOT_VERIFIED',
+            isCompatible: false,
+            tripsCount: 1,
+            tripsByWeight: 1,
+            tripsByVolume: 1,
+            tripsByFloorArea: 1,
+            tripsByPallets: 1,
+            floorAreaSqmRequired: 0,
+            floorAreaUtilizationPercent: 0,
+            palletPositionsRequired: 0,
+            palletUtilizationPercent: 0,
+            weightUtilizationPercent: 0,
+            volumeUtilizationPercent: 0,
+            overallUtilizationPercent: 0,
+            permittedOrientations: [],
+            failureCode: 'A_FRAME_CLEARANCE_NOT_SPECIFIED',
+            failureReason: `ارتفاع لوح الرخام (${maxSlabHgt} سم) قريب من سقف المركبة وخلوص قاعدة A-frame غير محدد في المواصفات. يلزم فحص يدوي.`,
+            failureReasonAr: `ارتفاع لوح الرخام (${maxSlabHgt} سم) قريب من سقف المركبة وخلوص قاعدة A-frame غير محدد في المواصفات. يلزم فحص يدوي.`,
+            requiresManualQuote: true,
+          };
+        }
+      }
+
+      if (cargo.maxItemLengthCm > vehicleLen) {
+        return {
+          fitStatus: 'FIT_REJECTED',
+          isCompatible: false,
+          tripsCount: 1,
+          tripsByWeight: 1,
+          tripsByVolume: 1,
+          tripsByFloorArea: 1,
+          tripsByPallets: 1,
+          floorAreaSqmRequired: 0,
+          floorAreaUtilizationPercent: 0,
+          palletPositionsRequired: 0,
+          palletUtilizationPercent: 0,
+          weightUtilizationPercent: 0,
+          volumeUtilizationPercent: 0,
+          overallUtilizationPercent: 0,
+          permittedOrientations: [],
+          failureCode: 'SLAB_LENGTH_EXCEEDS_VEHICLE',
+          failureReason: `طول لوح الرخام (${cargo.maxItemLengthCm} سم) يتجاوز طول سطح التحميل (${vehicleLen} سم).`,
+          failureReasonAr: `طول لوح الرخام (${cargo.maxItemLengthCm} سم) يتجاوز طول سطح التحميل (${vehicleLen} سم).`,
+          requiresManualQuote: false,
+        };
+      }
+    }
+
+    // 3. Machinery and Industrial Equipment Door Opening & Special Vehicle (§1A, §1B)
+    const requiresLowbed =
+      cargo.specialVehicleType === 'LOWBED' ||
+      items.some(
+        (it) => it.specialVehicleType === 'LOWBED' || it.packagingType === 'HEAVY_MACHINERY_LOWBED'
+      );
+
+    if (requiresLowbed && vehicle.code !== 'LOWBED') {
+      return {
+        fitStatus: 'FIT_REJECTED',
+        isCompatible: false,
+        tripsCount: 1,
+        tripsByWeight: 1,
+        tripsByVolume: 1,
+        tripsByFloorArea: 1,
+        tripsByPallets: 1,
+        floorAreaSqmRequired: 0,
+        floorAreaUtilizationPercent: 0,
+        palletPositionsRequired: 0,
+        palletUtilizationPercent: 0,
+        weightUtilizationPercent: 0,
+        volumeUtilizationPercent: 0,
+        overallUtilizationPercent: 0,
+        permittedOrientations: [],
+        failureCode: 'REQUIRES_LOWBED_SPECIAL_CARRIER',
+        failureReason: 'المعدة الصناعية تتطلب لوبد نقل معدات ثقيلة مخصص (LOWBED).',
+        failureReasonAr: 'المعدة الصناعية تتطلب لوبد نقل معدات ثقيلة مخصص (LOWBED).',
+        requiresManualQuote: false,
+      };
+    }
+
+    // Check indivisible piece weight against vehicle maximum payload capacity.
+    // Divisible cargo (e.g. tile boxes/pallets, bagged cement, reinforcement steel) is safely transported
+    // across multiple vehicle trips without false rejection.
+    const exceedsPieceWeight = items.some((it) => {
+      const isIndivisible = Boolean(
+        it.packagingType === 'HEAVY_MACHINERY_LOWBED' ||
+        it.requiresSpecialVehicle ||
+        (it.categorySlug || '').includes('machin') ||
+        (it.name || '').includes('ماكينة') ||
+        (it.name || '').includes('مولد') ||
+        it.sellingUnit === 'SLAB'
+      );
+      if (!isIndivisible) return false;
+      const units = Math.max(1, it.quantity || 1, it.palletCount || 1);
+      const pieceWeight = (it.weightKg || it.packageWeightKg || 0) / units;
+      return pieceWeight > vehicleMaxWeight;
+    });
+    if (exceedsPieceWeight) {
+      return {
+        fitStatus: 'FIT_REJECTED',
+        isCompatible: false,
+        tripsCount: 1,
+        tripsByWeight: 999,
+        tripsByVolume: 1,
+        tripsByFloorArea: 1,
+        tripsByPallets: 1,
+        floorAreaSqmRequired: 0,
+        floorAreaUtilizationPercent: 0,
+        palletPositionsRequired: 0,
+        palletUtilizationPercent: 0,
+        weightUtilizationPercent: 100,
+        volumeUtilizationPercent: 0,
+        overallUtilizationPercent: 100,
+        permittedOrientations: [],
+        failureCode: 'ITEM_WEIGHT_EXCEEDS_VEHICLE_PAYLOAD',
+        failureReason: 'وزن القطعة الواحدة يتجاوز الحمولة القصوى للمركبة ولا يمكن تجزئتها.',
+        failureReasonAr: 'وزن القطعة الواحدة يتجاوز الحمولة القصوى للمركبة ولا يمكن تجزئتها.',
+        requiresManualQuote: false,
+      };
+    }
+
+    // Equipment loading access check: If cargo requires crane and vehicle is enclosed
+    if (cargo.requiresCrane && isEnclosed) {
+      return {
+        fitStatus: 'FIT_REJECTED',
+        isCompatible: false,
+        tripsCount: 1,
+        tripsByWeight: 1,
+        tripsByVolume: 1,
+        tripsByFloorArea: 1,
+        tripsByPallets: 1,
+        floorAreaSqmRequired: 0,
+        floorAreaUtilizationPercent: 0,
+        palletPositionsRequired: 0,
+        palletUtilizationPercent: 0,
+        weightUtilizationPercent: 0,
+        volumeUtilizationPercent: 0,
+        overallUtilizationPercent: 0,
+        permittedOrientations: [],
+        failureCode: 'CRANE_ACCESS_INCOMPATIBLE',
+        failureReason: 'البضائع تتطلب تحميل برافعة (Crane)، ولا يمكن تحميلها داخل مركبة مقفلة أو مغطاة السقف.',
+        failureReasonAr: 'البضائع تتطلب تحميل برافعة (Crane)، ولا يمكن تحميلها داخل مركبة مقفلة أو مغطاة السقف.',
+        requiresManualQuote: false,
+      };
+    }
+
+    // 4. Door opening & individual item dimensions fit
+    for (const item of items) {
+      const iLen = item.lengthCm || item.packageLengthCm || 0;
+      const iWid = item.widthCm || item.packageWidthCm || 0;
+      const iHgt = item.heightCm || item.packageHeightCm || 0;
+      const isUpright = Boolean(item.uprightOnly);
+
+      // Check door access for enclosed vehicle
+      if (isEnclosed && iLen > 0 && iWid > 0 && iHgt > 0) {
+        let fitsDoor = false;
+        if (isUpright) {
+          fitsDoor = iHgt <= doorHgt && Math.min(iLen, iWid) <= doorWid;
+        } else {
+          const dims = [iLen, iWid, iHgt].sort((a, b) => a - b);
+          fitsDoor =
+            (dims[0] <= doorWid && dims[1] <= doorHgt) ||
+            (dims[0] <= doorHgt && dims[1] <= doorWid);
+        }
+
+        if (!fitsDoor) {
+          return {
+            fitStatus: 'FIT_REJECTED',
+            isCompatible: false,
+            tripsCount: 1,
+            tripsByWeight: 1,
+            tripsByVolume: 1,
+            tripsByFloorArea: 1,
+            tripsByPallets: 1,
+            floorAreaSqmRequired: 0,
+            floorAreaUtilizationPercent: 0,
+            palletPositionsRequired: 0,
+            palletUtilizationPercent: 0,
+            weightUtilizationPercent: 0,
+            volumeUtilizationPercent: 0,
+            overallUtilizationPercent: 0,
+            permittedOrientations: [],
+            failureCode: 'DOOR_OPENING_TOO_SMALL',
+            failureReason: `أبعاد مدخل باب المركبة (${doorWid}×${doorHgt} سم) لا تتسع لإدخال المنتج "${item.name || ''}" (${iLen}×${iWid}×${iHgt} سم) بأمان.`,
+            failureReasonAr: `أبعاد مدخل باب المركبة (${doorWid}×${doorHgt} سم) لا تتسع لإدخال المنتج "${item.name || ''}" (${iLen}×${iWid}×${iHgt} سم) بأمان.`,
+            requiresManualQuote: false,
+          };
+        }
+      }
+
+      // Check internal cargo dimensions
+      if (isUpright) {
+        if (
+          iHgt > cargoMaxHgt ||
+          Math.max(iLen, iWid) > vehicleLen ||
+          Math.min(iLen, iWid) > vehicleWid
+        ) {
+          return {
+            fitStatus: 'FIT_REJECTED',
+            isCompatible: false,
+            tripsCount: 1,
+            tripsByWeight: 1,
+            tripsByVolume: 1,
+            tripsByFloorArea: 1,
+            tripsByPallets: 1,
+            floorAreaSqmRequired: 0,
+            floorAreaUtilizationPercent: 0,
+            palletPositionsRequired: 0,
+            palletUtilizationPercent: 0,
+            weightUtilizationPercent: 0,
+            volumeUtilizationPercent: 0,
+            overallUtilizationPercent: 0,
+            permittedOrientations: [],
+            failureCode: 'ITEM_UPRIGHT_EXCEEDS_VEHICLE',
+            failureReason: `المنتج "${item.name || ''}" يجب نقله رأسياً، وأبعاده تتجاوز الارتفاع أو المساحة المتاحة للمركبة.`,
+            failureReasonAr: `المنتج "${item.name || ''}" يجب نقله رأسياً، وأبعاده تتجاوز الارتفاع أو المساحة المتاحة للمركبة.`,
+            requiresManualQuote: false,
+          };
+        }
+      } else {
+        const dims = [iLen, iWid, iHgt].sort((a, b) => b - a);
+        const vDims = [vehicleLen, vehicleWid, cargoMaxHgt].sort((a, b) => b - a);
+        if (dims[0] > vDims[0] || dims[1] > vDims[1] || dims[2] > vDims[2]) {
+          return {
+            fitStatus: 'FIT_REJECTED',
+            isCompatible: false,
+            tripsCount: 1,
+            tripsByWeight: 1,
+            tripsByVolume: 1,
+            tripsByFloorArea: 1,
+            tripsByPallets: 1,
+            floorAreaSqmRequired: 0,
+            floorAreaUtilizationPercent: 0,
+            palletPositionsRequired: 0,
+            palletUtilizationPercent: 0,
+            weightUtilizationPercent: 0,
+            volumeUtilizationPercent: 0,
+            overallUtilizationPercent: 0,
+            permittedOrientations: [],
+            failureCode: 'ITEM_DIMENSIONS_EXCEED_VEHICLE',
+            failureReason: `أبعاد المنتج "${item.name || ''}" (${iLen}×${iWid}×${iHgt} سم) تتجاوز الأبعاد الداخلية لصندوق المركبة.`,
+            failureReasonAr: `أبعاد المنتج "${item.name || ''}" (${iLen}×${iWid}×${iHgt} سم) تتجاوز الأبعاد الداخلية لصندوق المركبة.`,
+            requiresManualQuote: false,
+          };
+        }
+      }
+    }
+
+    // 5. Floor Area, Stacking Constraints & Pallet Positions (§1B)
+    let totalFloorAreaSqm = 0;
+    for (const item of items) {
+      if (item.palletCount && item.palletCount > 0) {
+        const pLen = item.palletLengthCm || 120;
+        const pWid = item.palletWidthCm || 80;
+        const singlePalletFootprintSqm = (pLen * pWid) / 10000;
+        totalFloorAreaSqm += singlePalletFootprintSqm * item.palletCount;
+      } else {
+        const qty = Math.max(1, item.quantity || 1);
+        const iLen = item.lengthCm || item.packageLengthCm || 60;
+        const iWid = item.widthCm || item.packageWidthCm || 60;
+        const iHgt = item.heightCm || item.packageHeightCm || 60;
+        const singleFootprintSqm = (iLen * iWid) / 10000;
+
+        const noStack = Boolean(
+          item.doNotStack || item.stackingRestricted || item.maxStackLayers === 1
+        );
+        if (noStack) {
+          totalFloorAreaSqm += singleFootprintSqm * qty;
+        } else {
+          const heightLayers = Math.max(
+            1,
+            Math.floor(cargoMaxHgt / Math.max(10, iHgt))
+          );
+          const maxLayers = item.maxStackLayers
+            ? Math.min(item.maxStackLayers, heightLayers)
+            : Math.min(3, heightLayers);
+          const effectiveLayers = Math.max(1, maxLayers);
+          const footprintNeeded = singleFootprintSqm * Math.ceil(qty / effectiveLayers);
+          totalFloorAreaSqm += footprintNeeded;
+        }
+      }
+    }
+
+    totalFloorAreaSqm = Math.round(totalFloorAreaSqm * 100) / 100;
+
+    // Pallets validation: Pallets of tiles or heavy goods cannot be double-stacked
+    const palletPositionsRequired = cargo.palletCount || 0;
+    let tripsByPallets = 1;
+    if (palletPositionsRequired > 0) {
+      if (maxPalletPositions == null || maxPalletPositions <= 0) {
+        return {
+          fitStatus: 'FIT_REJECTED',
+          isCompatible: false,
+          tripsCount: 1,
+          tripsByWeight: 1,
+          tripsByVolume: 1,
+          tripsByFloorArea: 1,
+          tripsByPallets: 999,
+          floorAreaSqmRequired: totalFloorAreaSqm,
+          floorAreaUtilizationPercent: 100,
+          palletPositionsRequired,
+          palletUtilizationPercent: 100,
+          weightUtilizationPercent: 0,
+          volumeUtilizationPercent: 0,
+          overallUtilizationPercent: 100,
+          permittedOrientations: [],
+          failureCode: 'NO_PALLET_CAPACITY',
+          failureReason: 'المركبة لا تدعم نقل طبالي البضائع الثقيلة أو سعة الطبالي غير محددة.',
+          failureReasonAr: 'المركبة لا تدعم نقل طبالي البضائع الثقيلة أو سعة الطبالي غير محددة.',
+          requiresManualQuote: false,
+        };
+      }
+
+      // Check door access for pallets if vehicle is enclosed
+      for (const item of items) {
+        if (item.palletCount && item.palletCount > 0) {
+          const pWid = item.palletWidthCm || (item.widthCm && item.widthCm >= 60 ? item.widthCm : 80);
+          const pHgt = item.palletHeightCm || (item.heightCm && item.heightCm >= 50 ? item.heightCm : 100);
+          if (isEnclosed && (pWid > doorWid || pHgt > doorHgt)) {
+            return {
+              fitStatus: 'FIT_REJECTED',
+              isCompatible: false,
+              tripsCount: 1,
+              tripsByWeight: 1,
+              tripsByVolume: 1,
+              tripsByFloorArea: 1,
+              tripsByPallets: 1,
+              floorAreaSqmRequired: totalFloorAreaSqm,
+              floorAreaUtilizationPercent: 0,
+              palletPositionsRequired,
+              palletUtilizationPercent: 0,
+              weightUtilizationPercent: 0,
+              volumeUtilizationPercent: 0,
+              overallUtilizationPercent: 0,
+              permittedOrientations: [],
+              failureCode: 'PALLET_DOOR_ACCESS_EXCEEDED',
+              failureReason: `أبعاد الطبلية (${pWid}×${pHgt} سم) تتجاوز أبعاد باب المركبة (${doorWid}×${doorHgt} سم).`,
+              failureReasonAr: `أبعاد الطبلية (${pWid}×${pHgt} سم) تتجاوز أبعاد باب المركبة (${doorWid}×${doorHgt} سم).`,
+              requiresManualQuote: false,
+            };
+          }
+        }
+      }
+
+      tripsByPallets = Math.ceil(palletPositionsRequired / maxPalletPositions);
+    }
+
+    // 6. Multi-Trip calculations: Weight, Volume, Floor Area, Pallets
+    const tripsByWeight = Math.max(1, Math.ceil(cargo.chargeableWeightKg / vehicleMaxWeight));
+    const tripsByVolume = Math.max(1, Math.ceil(cargo.totalVolumeCbm / vehicleMaxVol));
+    let tripsByFloorArea =
+      usableFloorSqm > 0 ? Math.max(1, Math.ceil(totalFloorAreaSqm / usableFloorSqm)) : 1;
+
+    // 2D Orthogonal Floor Interference verification:
+    // Do not assume separate non-stackable items fit together merely by summing areas
+    const nonStackableFootprints: Array<{ length: number; width: number; name: string }> = [];
+    for (const item of items) {
+      const isNonStackable = Boolean(
+        item.doNotStack ||
+        item.stackingRestricted ||
+        item.maxStackLayers === 1 ||
+        item.palletCount ||
+        item.packagingType === 'PALLET' ||
+        item.packagingType === 'SLAB_RACK_A_FRAME' ||
+        item.sellingUnit === 'SLAB'
+      );
+      if (isNonStackable) {
+        if (item.palletCount && item.palletCount > 0) {
+          const pLen = item.palletLengthCm || 120;
+          const pWid = item.palletWidthCm || 80;
+          for (let p = 0; p < item.palletCount; p++) {
+            nonStackableFootprints.push({ length: pLen, width: pWid, name: item.name || 'طبلية' });
+          }
+        } else {
+          const qty = Math.max(1, item.quantity || 1);
+          const l = item.lengthCm || item.packageLengthCm || 60;
+          const w = item.widthCm || item.packageWidthCm || 60;
+          for (let q = 0; q < qty; q++) {
+            nonStackableFootprints.push({ length: l, width: w, name: item.name || 'عنصر' });
+          }
+        }
+      }
+    }
+
+    if (nonStackableFootprints.length >= 2 && tripsByFloorArea === 1) {
+      const canFit2D = canPackOrthogonally2D(nonStackableFootprints, vehicleLen, vehicleWid);
+      if (!canFit2D) {
+        // Spatial collision prevents single floor trip: forces multi-trip
+        tripsByFloorArea = Math.max(tripsByFloorArea, 2);
+      }
+    }
+
+    const requiredTrips = Math.max(
+      1,
+      tripsByWeight,
+      tripsByVolume,
+      tripsByFloorArea,
+      tripsByPallets
+    );
+
+    // 7. Vehicle availability & route scheduling limit (§1C)
+    if (options?.availableDailyTrips != null && requiredTrips > options.availableDailyTrips) {
+      return {
+        fitStatus: 'FIT_REJECTED',
+        isCompatible: false,
+        tripsCount: requiredTrips,
+        tripsByWeight,
+        tripsByVolume,
+        tripsByFloorArea,
+        tripsByPallets,
+        floorAreaSqmRequired: totalFloorAreaSqm,
+        floorAreaUtilizationPercent:
+          Math.round((totalFloorAreaSqm / (usableFloorSqm * requiredTrips)) * 1000) / 10,
+        palletPositionsRequired,
+        palletUtilizationPercent:
+          maxPalletPositions && maxPalletPositions > 0
+            ? Math.round((palletPositionsRequired / (maxPalletPositions * requiredTrips)) * 1000) / 10
+            : 0,
+        weightUtilizationPercent:
+          Math.round((cargo.chargeableWeightKg / (vehicleMaxWeight * requiredTrips)) * 1000) / 10,
+        volumeUtilizationPercent:
+          Math.round((cargo.totalVolumeCbm / (vehicleMaxVol * requiredTrips)) * 1000) / 10,
+        overallUtilizationPercent: 100,
+        permittedOrientations: [],
+        failureCode: 'EXCEEDS_SCHEDULED_AVAILABILITY',
+        failureReason: `عدد الرحلات المطلوبة (${requiredTrips} رحلات) يتجاوز السعة المجدولة المتاحة في التاريخ والمسار المطلوب (${options.availableDailyTrips} رحلات).`,
+        failureReasonAr: `عدد الرحلات المطلوبة (${requiredTrips} رحلات) يتجاوز السعة المجدولة المتاحة في التاريخ والمسار المطلوب (${options.availableDailyTrips} رحلات).`,
+        requiresManualQuote: false,
+      };
+    }
+
+    const maxDailyTrips =
+      options?.maxScheduledTripsPerDay ?? vehicle.maxScheduledTripsPerDay ?? 4;
+    if (requiredTrips > maxDailyTrips) {
+      return {
+        fitStatus: 'FIT_REJECTED',
+        isCompatible: false,
+        tripsCount: requiredTrips,
+        tripsByWeight,
+        tripsByVolume,
+        tripsByFloorArea,
+        tripsByPallets,
+        floorAreaSqmRequired: totalFloorAreaSqm,
+        floorAreaUtilizationPercent:
+          Math.round((totalFloorAreaSqm / (usableFloorSqm * requiredTrips)) * 1000) / 10,
+        palletPositionsRequired,
+        palletUtilizationPercent:
+          maxPalletPositions && maxPalletPositions > 0
+            ? Math.round(
+                (palletPositionsRequired / (maxPalletPositions * requiredTrips)) * 1000
+              ) / 10
+            : 0,
+        weightUtilizationPercent:
+          Math.round((cargo.chargeableWeightKg / (vehicleMaxWeight * requiredTrips)) * 1000) / 10,
+        volumeUtilizationPercent:
+          Math.round((cargo.totalVolumeCbm / (vehicleMaxVol * requiredTrips)) * 1000) / 10,
+        overallUtilizationPercent: 100,
+        permittedOrientations: [],
+        failureCode: 'EXCEEDS_VEHICLE_DAILY_TRIP_LIMIT',
+        failureReason: `عدد الرحلات المطلوبة (${requiredTrips} رحلات) يتجاوز الحد الأقصى المتاح للمركبة (${maxDailyTrips} رحلات/يوم).`,
+        failureReasonAr: `عدد الرحلات المطلوبة (${requiredTrips} رحلات) يتجاوز الحد الأقصى المتاح للمركبة (${maxDailyTrips} رحلات/يوم).`,
+        requiresManualQuote: false,
+      };
+    }
+
+    if (requiredTrips > 10) {
+      return {
+        fitStatus: 'FIT_REJECTED',
+        isCompatible: false,
+        tripsCount: requiredTrips,
+        tripsByWeight,
+        tripsByVolume,
+        tripsByFloorArea,
+        tripsByPallets,
+        floorAreaSqmRequired: totalFloorAreaSqm,
+        floorAreaUtilizationPercent: 100,
+        palletPositionsRequired,
+        palletUtilizationPercent: 100,
+        weightUtilizationPercent: 100,
+        volumeUtilizationPercent: 100,
+        overallUtilizationPercent: 100,
+        permittedOrientations: [],
+        failureCode: 'EXCEEDS_MAX_TRIPS_MANUAL_QUOTE',
+        failureReason: 'عدد الرحلات المطلوبة يتجاوز 10 رحلات، يلزم تسعير خاص وأسطول مخصص.',
+        failureReasonAr: 'عدد الرحلات المطلوبة يتجاوز 10 رحلات، يلزم تسعير خاص وأسطول مخصص.',
+        requiresManualQuote: true,
+      };
+    }
+
+    // 8. Compute Utilizations
+    const weightUtil =
+      Math.round((cargo.chargeableWeightKg / (vehicleMaxWeight * requiredTrips)) * 1000) / 10;
+    const volumeUtil =
+      Math.round((cargo.totalVolumeCbm / (vehicleMaxVol * requiredTrips)) * 1000) / 10;
+    const floorUtil =
+      usableFloorSqm > 0
+        ? Math.round((totalFloorAreaSqm / (usableFloorSqm * requiredTrips)) * 1000) / 10
+        : 0;
+    const palletUtil =
+      maxPalletPositions > 0 && palletPositionsRequired > 0
+        ? Math.round(
+            (palletPositionsRequired / (maxPalletPositions * requiredTrips)) * 1000
+          ) / 10
+        : 0;
+
+    const overallUtil = Math.min(
+      100,
+      Math.round(Math.max(weightUtil, volumeUtil, floorUtil, palletUtil) * 10) / 10
+    );
+
+    return {
+      fitStatus: 'FIT_VERIFIED',
+      isCompatible: true,
+      tripsCount: requiredTrips,
+      tripsByWeight,
+      tripsByVolume,
+      tripsByFloorArea,
+      tripsByPallets,
+      floorAreaSqmRequired: totalFloorAreaSqm,
+      floorAreaUtilizationPercent: floorUtil,
+      palletPositionsRequired,
+      palletUtilizationPercent: palletUtil,
+      weightUtilizationPercent: weightUtil,
+      volumeUtilizationPercent: volumeUtil,
+      overallUtilizationPercent: overallUtil,
+      permittedOrientations: ['UPRIGHT', 'HORIZONTAL', 'FLAT'],
+      requiresManualQuote: false,
     };
   }
 
   /**
    * Selects the smallest optimal active vehicle that satisfies payload weight,
-   * volume capacity, cargo dimensions, and special equipment requirements.
+   * volume capacity, physical dimensional fit, usable floor area, pallet capacity,
+   * and special equipment requirements (§1, §15).
    */
-  async matchVehicle(cargo: CargoAnalysisResult): Promise<VehicleMatchResult> {
+  async matchVehicle(
+    cargo: CargoAnalysisResult,
+    options?: PhysicalVehicleFitOptions
+  ): Promise<VehicleMatchResult> {
     const vehicles = await this.getActiveVehicleClasses();
 
     if (cargo.hasIncompleteSpecs) {
@@ -1343,12 +2414,39 @@ export class HeavyDeliveryService {
         weightUtilization: 0,
         volumeUtilization: 0,
         utilizationPercent: 0,
+        fitStatus: 'FIT_NOT_VERIFIED',
+        physicalFitResult: {
+          fitStatus: 'FIT_NOT_VERIFIED',
+          isCompatible: false,
+          tripsCount: 1,
+          tripsByWeight: 1,
+          tripsByVolume: 1,
+          tripsByFloorArea: 1,
+          tripsByPallets: 1,
+          floorAreaSqmRequired: 0,
+          floorAreaUtilizationPercent: 0,
+          palletPositionsRequired: 0,
+          palletUtilizationPercent: 0,
+          weightUtilizationPercent: 0,
+          volumeUtilizationPercent: 0,
+          overallUtilizationPercent: 0,
+          permittedOrientations: [],
+          failureCode: 'MISSING_OR_INVALID_DIMENSIONS',
+          failureReason: cargo.incompleteReason || 'INCOMPLETE_SPECIFICATIONS',
+          failureReasonAr: cargo.incompleteReason || 'بيانات المنتج غير مكتملة',
+          requiresManualQuote: true,
+        },
         reason: cargo.incompleteReason || 'INCOMPLETE_SPECIFICATIONS',
       };
     }
 
     // Filter vehicles that can safely carry this cargo (considering single-trip or multi-trip capacity)
-    const validCandidates: Array<{ vehicle: any; tripsCount: number; hireCostScore: number }> = [];
+    const validCandidates: Array<{
+      vehicle: any;
+      tripsCount: number;
+      hireCostScore: number;
+      physicalFit: PhysicalVehicleFitResult;
+    }> = [];
 
     for (const v of vehicles) {
       // If cargo is heavy, motorcycle and small vehicle cannot be used
@@ -1360,12 +2458,7 @@ export class HeavyDeliveryService {
         continue;
       }
 
-      // 1. Dimensional limits check for single item physical fit
-      if (cargo.maxItemLengthCm > v.maxLengthCm) continue;
-      if (cargo.maxItemWidthCm > v.maxWidthCm) continue;
-      if (cargo.maxItemHeightCm > v.maxHeightCm) continue;
-
-      // 2. Special flatbed/lowbed requirements
+      // Special flatbed/lowbed requirements
       if (cargo.requiresSpecialVehicle) {
         if (cargo.specialVehicleType === 'FLATBED' && v.code !== 'FLATBED' && v.code !== 'LOWBED') {
           continue;
@@ -1376,22 +2469,24 @@ export class HeavyDeliveryService {
       }
 
       // LOWBED is strictly reserved for oversized machinery or explicit LOWBED special transport requests
-      if (v.code === 'LOWBED' && cargo.specialVehicleType !== 'LOWBED' && cargo.classification !== 'MACHINERY_INDUSTRIAL') {
+      if (
+        v.code === 'LOWBED' &&
+        cargo.specialVehicleType !== 'LOWBED' &&
+        cargo.classification !== 'MACHINERY_INDUSTRIAL'
+      ) {
         continue;
       }
 
-      // 3. Calculate trips required based on weight payload and volume capacity
-      const tripsByWeight = Math.ceil(cargo.chargeableWeightKg / v.maxWeightKg);
-      const tripsByVolume = Math.ceil(cargo.totalVolumeCbm / v.maxVolumeCbm);
-      const tripsCount = Math.max(1, tripsByWeight, tripsByVolume);
+      // Physical Vehicle-Fit Validation (§1)
+      const physicalFit = this.validatePhysicalVehicleFit(cargo, v, options);
+      if (physicalFit.fitStatus !== 'FIT_VERIFIED') {
+        continue;
+      }
 
-      // Excessive trip count check (more than 10 trips requires manual quote / dedicated fleet dispatch)
-      if (tripsCount > 10) continue;
-
-      // Score by total vehicle hire cost to pick the most economical vehicle
+      const tripsCount = physicalFit.tripsCount;
       const hireCostScore = (v.baseFee || 10000) * tripsCount;
 
-      validCandidates.push({ vehicle: v, tripsCount, hireCostScore });
+      validCandidates.push({ vehicle: v, tripsCount, hireCostScore, physicalFit });
     }
 
     if (validCandidates.length === 0) {
@@ -1404,6 +2499,7 @@ export class HeavyDeliveryService {
         utilizationPercent: 100,
         weightUtilization: 100,
         volumeUtilization: 100,
+        fitStatus: 'FIT_REJECTED',
         reason: `وزن أو أبعاد الشحنة (${cargo.chargeableWeightKg} كجم، الطول ${cargo.maxItemLengthCm} سم) تتجاوز قدرة المركبات المتاحة أو تتطلب شحن أسطول كبير. يلزم تسعير يدوي خاص (MANUAL_QUOTE).`,
       };
     }
@@ -1418,10 +2514,7 @@ export class HeavyDeliveryService {
     const bestMatch = validCandidates[0];
     const selected = bestMatch.vehicle;
     const tripsCount = bestMatch.tripsCount;
-
-    const weightUtil = Math.round((cargo.chargeableWeightKg / (selected.maxWeightKg * tripsCount)) * 1000) / 10;
-    const volumeUtil = Math.round((cargo.totalVolumeCbm / (selected.maxVolumeCbm * tripsCount)) * 1000) / 10;
-    const utilizationPercent = Math.min(100, Math.round(Math.max(weightUtil, volumeUtil) * 10) / 10);
+    const physicalFit = bestMatch.physicalFit;
 
     // Lowbed always requires manual quote confirmation for route clearances
     if (selected.code === 'LOWBED') {
@@ -1431,10 +2524,12 @@ export class HeavyDeliveryService {
         exceedsCapacity: false,
         requiresManualQuote: true,
         tripsCount,
-        utilizationPercent,
-        weightUtilization: weightUtil,
-        volumeUtilization: volumeUtil,
+        utilizationPercent: physicalFit.overallUtilizationPercent,
+        weightUtilization: physicalFit.weightUtilizationPercent,
+        volumeUtilization: physicalFit.volumeUtilizationPercent,
         selectedVehicleCode: selected.code,
+        fitStatus: 'FIT_VERIFIED',
+        physicalFitResult: physicalFit,
         reason: 'الشحنة تتطلب لوبد نقل ثقيل (LOWBED). يلزم تسعير خاص وتنسيق مسبق لتصاريح الطرق.',
       };
     }
@@ -1445,10 +2540,12 @@ export class HeavyDeliveryService {
       exceedsCapacity: false,
       requiresManualQuote: false,
       tripsCount,
-      utilizationPercent,
-      weightUtilization: weightUtil,
-      volumeUtilization: volumeUtil,
+      utilizationPercent: physicalFit.overallUtilizationPercent,
+      weightUtilization: physicalFit.weightUtilizationPercent,
+      volumeUtilization: physicalFit.volumeUtilizationPercent,
       selectedVehicleCode: selected.code,
+      fitStatus: 'FIT_VERIFIED',
+      physicalFitResult: physicalFit,
     };
   }
 

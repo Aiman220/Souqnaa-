@@ -1,5 +1,6 @@
 import { prisma } from '../../../database/prisma';
 import { redis } from '../../../database/redis';
+import * as crypto from 'crypto';
 import { AppError } from '../../../middleware/error.middleware';
 import {
   RefundStatus,
@@ -37,6 +38,7 @@ import { TaxMath } from '../../tax/tax.math';
 export interface CreateRefundInput {
   orderId: string;
   customerId: string;
+  idempotencyKey?: string;
   reasonId?: string;
   reasonText?: string;
   description?: string;
@@ -126,11 +128,21 @@ export class RefundService {
       throw new AppError('سبب وتفاصيل طلب الاسترجاع مطلوبة', 400);
     }
 
-    // 1. Authoritative Backend Calculation via RefundAmountCalculator
+    let resolvedReasonCode: string | null = null;
+    if (reasonId) {
+      try {
+        const rObj = await prisma.refundReason.findUnique({ where: { id: reasonId } });
+        if (rObj) resolvedReasonCode = rObj.code;
+      } catch (_) {}
+    }
+
+    // 1. Authoritative Backend Calculation via RefundAmountCalculator & RefundPolicyEvaluatorService (§2)
     const calculatedRefund = await RefundAmountCalculator.calculateRefund({
       orderId,
       customerId,
       items,
+      refundReasonCode: resolvedReasonCode,
+      refundReasonText: resolvedReasonText || null,
     });
 
     // 2. Behavioral Abuse & Fraud Risk Assessment
@@ -185,10 +197,99 @@ export class RefundService {
       } catch (_) {}
     }
 
-    const refundNumber = `RF-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+    // 0. Database-Level Idempotency and Payload Signature Verification (§4)
+    // - Scoped strictly to (customerId, orderId, idempotencyKey).
+    // - Enforced at database level via @unique constraint on refundNumber.
+    // - Prevents reusing the same idempotencyKey for a different refund payload.
+    let refundNumber: string;
+    let expectedPayloadHash: string | null = null;
+
+    if (input.idempotencyKey) {
+      const sanitizedKey = input.idempotencyKey.trim();
+      const idempotencyScopeHash = crypto
+        .createHash('sha256')
+        .update(`${customerId}:${orderId}:${sanitizedKey}`)
+        .digest('hex')
+        .slice(0, 16);
+
+      // Deterministic payload signature: item IDs, quantities, and destination
+      const sortedItemSignatures = validatedItems
+        .map((i) => `${i.orderItemId}:${i.quantity}`)
+        .sort()
+        .join(',');
+      expectedPayloadHash = crypto
+        .createHash('sha256')
+        .update(`${sortedItemSignatures}:${destination}`)
+        .digest('hex')
+        .slice(0, 8);
+
+      // Check if a request already exists for this customer + order + idempotencyKey
+      const existingReq = await prisma.refundRequest.findFirst({
+        where: {
+          customerId,
+          orderId,
+          refundNumber: { startsWith: `RF-IDM-${idempotencyScopeHash}` },
+        },
+        include: {
+          items: true,
+          evidence: true,
+          statusHistory: true,
+          snapshot: true,
+        },
+      });
+
+      if (existingReq) {
+        // Prevent key reuse for a different refund payload
+        if (!existingReq.refundNumber.endsWith(`-${expectedPayloadHash}`)) {
+          throw new AppError(
+            'تم استخدام مفتاح عدم التكرار (Idempotency Key) مسبقاً مع بيانات طلب استرجاع مختلفة ولا يمكن تعديل المحتوى.',
+            409,
+            'IDEMPOTENCY_PAYLOAD_MISMATCH'
+          );
+        }
+        return existingReq; // Legitimate retry: return original result
+      }
+
+      refundNumber = `RF-IDM-${idempotencyScopeHash}-${expectedPayloadHash}`;
+    } else {
+      refundNumber = `RF-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+    }
 
     const refund = await prisma.$transaction(async (tx) => {
-      const req = await tx.refundRequest.create({
+      // Concurrency protection: verify no active concurrent refund request already exists for these order items
+      const requestedItemIds = validatedItems.map((v) => v.orderItemId);
+      const concurrentActiveRefund = await tx.refundRequest.findFirst({
+        where: {
+          orderId: order.id,
+          status: {
+            notIn: [
+              RefundStatus.CLOSED,
+              RefundStatus.CANCELLED,
+              RefundStatus.REJECTED,
+              RefundStatus.REFUND_COMPLETED,
+              RefundStatus.REFUNDED,
+            ],
+          },
+          items: {
+            some: {
+              orderItemId: { in: requestedItemIds },
+            },
+          },
+        },
+        select: { id: true, refundNumber: true },
+      });
+
+      if (concurrentActiveRefund) {
+        throw new AppError(
+          `يوجد طلب استرجاع نشط قيد المتابعة مسبقاً (${concurrentActiveRefund.refundNumber}) لنفس المنتجات في هذا الطلب`,
+          409,
+          'CONCURRENT_REFUND_REQUEST'
+        );
+      }
+
+      let req: any;
+      try {
+        req = await tx.refundRequest.create({
         data: {
           refundNumber,
           orderId: order.id,
@@ -234,6 +335,7 @@ export class RefundService {
                 changedBy: customerId,
                 actorType: RefundActorType.CUSTOMER,
                 reason: 'تقديم طلب الاسترجاع من قبل العميل',
+                metadata: calculatedRefund.auditSnapshot ? JSON.stringify(calculatedRefund.auditSnapshot) : null,
               },
             ],
           },
@@ -244,6 +346,55 @@ export class RefundService {
           statusHistory: true,
         },
       });
+    } catch (createErr: any) {
+      if (createErr.code === 'P2002' && input.idempotencyKey) {
+        const raceExisting = await tx.refundRequest.findUnique({
+          where: { refundNumber },
+          include: {
+            items: true,
+            evidence: true,
+            statusHistory: true,
+            snapshot: true,
+          },
+        });
+        if (raceExisting) {
+          return raceExisting;
+        }
+      }
+      throw createErr;
+    }
+
+      // Save immutable policy audit snapshot (§2D, Requirement 3)
+      if (calculatedRefund.auditSnapshot) {
+        const existingSnapshot = await tx.refundSnapshot.findUnique({
+          where: { refundRequestId: req.id },
+        });
+        if (!existingSnapshot) {
+          try {
+            await tx.refundSnapshot.create({
+              data: {
+                refundRequestId: req.id,
+                originalOrderAmount: calculatedRefund.originalOrderTotal,
+                originalPaidAmount: calculatedRefund.actualCollectedAmount,
+                requestedAmount: totalAuthoritativeAmount,
+                approvedAmount: 0,
+                commissionAmount: 0,
+                commissionReversal: 0,
+                sellerAdjustment: 0,
+                refundMethod: 'AUTHORITATIVE_POLICY',
+                currency: order.currency || 'YER',
+                pricingVersion: calculatedRefund.auditSnapshot.policyVersion || 'SOUQNA_REFUND_POLICY_2026_V1',
+                metadata: JSON.stringify(calculatedRefund.auditSnapshot),
+              },
+            });
+          } catch (snapErr: any) {
+            // Prisma P2002: unique constraint on refundRequestId ensures snapshot immutability under concurrency
+            if (snapErr.code !== 'P2002') {
+              throw snapErr;
+            }
+          }
+        }
+      }
 
       // If manual transfer selected, create initial manual transfer request
       if (destination === RefundDestination.MANUAL_WALLET_TRANSFER && walletProvider && walletNumber) {
@@ -409,6 +560,11 @@ export class RefundService {
    */
   static async sellerAccept(refundId: string, sellerUserId: string, reason?: string) {
     const updated = await prisma.$transaction(async (tx) => {
+      // Concurrency control: acquire database row lock on the refund record to prevent racing decisions
+      try {
+        await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refundId);
+      } catch (_) {}
+
       const refund = await tx.refundRequest.findUnique({
         where: { id: refundId },
         include: { seller: true, order: true },
@@ -591,6 +747,11 @@ export class RefundService {
     }
 
     const updated = await prisma.$transaction(async (tx) => {
+      // Concurrency control: acquire database row lock on the refund record to prevent racing decisions
+      try {
+        await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refundId);
+      } catch (_) {}
+
       const refund = await tx.refundRequest.findUnique({
         where: { id: refundId },
         include: { seller: true, order: true },
@@ -715,6 +876,11 @@ export class RefundService {
    */
   static async customerAcceptDecision(refundId: string, customerId: string) {
     const updated = await prisma.$transaction(async (tx) => {
+      // Concurrency control: acquire database row lock on the refund record
+      try {
+        await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refundId);
+      } catch (_) {}
+
       const refund = await tx.refundRequest.findUnique({
         where: { id: refundId },
         include: { order: true },
@@ -820,6 +986,11 @@ export class RefundService {
     }
 
     const updated = await prisma.$transaction(async (tx) => {
+      // Concurrency control: acquire database row lock on the refund record to prevent racing decisions
+      try {
+        await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refundId);
+      } catch (_) {}
+
       const refund = await tx.refundRequest.findUnique({
         where: { id: refundId },
         include: { seller: true, order: true },
@@ -1015,6 +1186,11 @@ export class RefundService {
     }
 
     const updated = await prisma.$transaction(async (tx) => {
+      // Concurrency control: acquire database row lock on the refund record
+      try {
+        await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refundId);
+      } catch (_) {}
+
       const refund = await tx.refundRequest.findUnique({
         where: { id: refundId },
         include: { order: true, seller: true },
@@ -1281,27 +1457,84 @@ export class RefundService {
     const destination = refund.destination || RefundDestination.CUSTOMER_WALLET;
     const approvedAmount = refund.approvedAmount || refund.requestedAmount;
 
-    // Acquire Execution Lock to guarantee only ONE execution per refund
+    // 0. Strict Database Transaction Row-Level Locking (§3)
+    // Acquired on both RefundRequest and RefundExecutionLock to serialize concurrent executions.
+    // In PostgreSQL, any concurrent transaction attempting execution is blocked at the database engine
+    // level for the entire duration of the active transaction, preventing dual execution even if long-running.
+    try {
+      await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refund.id);
+    } catch (_) {}
+
+    try {
+      await tx.$executeRawUnsafe(`SELECT id FROM "RefundExecutionLock" WHERE "refundId" = $1 FOR UPDATE`, refund.id);
+    } catch (_) {}
+
+    // 1. Re-check current status under row lock
+    const currentRefund = await tx.refundRequest.findUnique({
+      where: { id: refund.id },
+      select: { id: true, status: true },
+    });
+
+    if (
+      currentRefund &&
+      (currentRefund.status === RefundStatus.REFUND_COMPLETED ||
+        currentRefund.status === RefundStatus.REFUNDED ||
+        currentRefund.status === RefundStatus.CLOSED)
+    ) {
+      return; // Already executed and settled. Early exit idempotently without duplicate disbursements.
+    }
+
+    // 2. Execution Lock with Ownership Fencing and Transaction Verification
     const existingLock = await tx.refundExecutionLock.findUnique({
       where: { refundId: refund.id },
     });
 
-    if (existingLock && existingLock.status === 'COMPLETED') {
-      return; // Already executed
-    }
+    if (existingLock) {
+      if (existingLock.status === 'COMPLETED') {
+        return; // Already completed idempotently; return without secondary execution
+      }
 
-    await tx.refundExecutionLock.upsert({
-      where: { refundId: refund.id },
-      create: {
-        refundId: refund.id,
-        destination,
-        status: destination === RefundDestination.CUSTOMER_WALLET ? 'COMPLETED' : 'LOCKED',
-        completedAt: destination === RefundDestination.CUSTOMER_WALLET ? new Date() : null,
-      },
-      update: {
-        destination,
-      },
-    });
+      if (existingLock.status === 'LOCKED') {
+        // Because the database row lock FOR UPDATE is held above, we are guaranteed that:
+        // 1. No other active transaction is currently executing (the row lock would have blocked us).
+        // 2. The previous transaction either committed (caught above), rolled back, or process crashed.
+        // Verify current refund is in an authorized, executable state:
+        const executableStatuses: RefundStatus[] = [
+          RefundStatus.SUBMITTED,
+          RefundStatus.SELLER_ACCEPTED,
+          RefundStatus.ADMIN_APPROVED,
+          RefundStatus.REFUND_PENDING,
+          RefundStatus.REFUND_PROCESSING,
+        ];
+
+        if (!currentRefund || !executableStatuses.includes(currentRefund.status)) {
+          throw new AppError(
+            `لا يمكن متابعة تنفيذ الاسترداد المالي: حالة الطلب [${currentRefund?.status}] غير مؤهلة للتنفيذ.`,
+            400,
+            'INVALID_REFUND_STATUS'
+          );
+        }
+
+        // Safely refresh lock timestamp for authorized retry recovery
+        await tx.refundExecutionLock.update({
+          where: { refundId: refund.id },
+          data: {
+            destination,
+            lockedAt: new Date(),
+            status: 'LOCKED',
+          },
+        });
+      }
+    } else {
+      await tx.refundExecutionLock.create({
+        data: {
+          refundId: refund.id,
+          destination,
+          status: 'LOCKED',
+          lockedAt: new Date(),
+        },
+      });
+    }
 
     // 1. Authoritative Refund Funding Waterfall Allocation (Priority 1-6)
     const waterfallResult = await RefundFundingWaterfallService.allocateRefundFunding(tx, {
@@ -1391,12 +1624,20 @@ export class RefundService {
       }
 
 
-      // 3. Mark Refund as REFUND_COMPLETED
+      // 3. Mark Refund as REFUND_COMPLETED and finalize execution lock
       await tx.refundRequest.update({
         where: { id: refund.id },
         data: {
           status: RefundStatus.REFUND_COMPLETED,
           resolvedAt: new Date(),
+        },
+      });
+
+      await tx.refundExecutionLock.updateMany({
+        where: { refundId: refund.id },
+        data: {
+          status: 'COMPLETED',
+          completedAt: new Date(),
         },
       });
 
@@ -1434,47 +1675,53 @@ export class RefundService {
             data: { status: newStatus },
           });
 
+          // Recalculate customer COD eligibility on refund completion
+          await CustomerCodEligibilityService.handleRefundCompleted({
+            orderId: refund.orderId,
+            refundApprovedAmount: approvedAmount,
+            totalOrderAmount: payment.amount,
+            isFraudOrDisputed: false,
+            tx,
+          });
+
           // Synchronize target sellerOrder with partial vs full refund accuracy
           if (refund.sellerOrderId) {
-            const sellerOrder = await tx.sellerOrder.findUnique({
-              where: { id: refund.sellerOrderId },
-              select: { id: true, subtotal: true, deliveryFee: true, sellerPayout: true, status: true },
+            const suborderItems = await tx.orderItem.findMany({
+              where: { sellerOrderId: refund.sellerOrderId },
+              select: { id: true, quantity: true },
             });
 
-            if (sellerOrder) {
-              const completedSellerRefunds = await tx.refundRequest.findMany({
-                where: {
-                  sellerOrderId: refund.sellerOrderId,
+            const completedItemRefunds = await tx.refundRequestItem.findMany({
+              where: {
+                orderItemId: { in: suborderItems.map((i: any) => i.id) },
+                refundRequest: {
                   status: RefundStatus.REFUND_COMPLETED,
                 },
-                select: { approvedAmount: true },
-              });
-              const totalSellerRefunded = completedSellerRefunds.reduce(
-                (sum: number, r: { approvedAmount: number | null }) => sum + (r.approvedAmount || 0),
-                0
-              );
-              const suborderGross = (sellerOrder.subtotal || 0) + (sellerOrder.deliveryFee || 0);
-              const isFullyRefunded = totalSellerRefunded >= (suborderGross - 0.01);
+              },
+              select: { orderItemId: true, quantity: true },
+            });
 
-              if (isFullyRefunded) {
-                await tx.sellerOrder.update({
-                  where: { id: refund.sellerOrderId },
-                  data: {
-                    status: SellerOrderStatus.REFUNDED,
-                    sellerPayout: 0,
-                  },
-                });
-              } else {
-                // RFND-001: Partial refund keeps sellerOrder DELIVERED so remaining items remain settleable
-                const updatedPayout = Math.max(0, TaxMath.subtract(sellerOrder.sellerPayout || 0, approvedAmount));
-                await tx.sellerOrder.update({
-                  where: { id: refund.sellerOrderId },
-                  data: {
-                    sellerPayout: updatedPayout,
-                  },
-                });
-              }
+            const refundedQtyByItem = new Map<string, number>();
+            for (const cir of completedItemRefunds) {
+              refundedQtyByItem.set(cir.orderItemId, (refundedQtyByItem.get(cir.orderItemId) || 0) + cir.quantity);
             }
+
+            const isFullyRefunded =
+              suborderItems.length > 0 &&
+              suborderItems.every((item: any) => (refundedQtyByItem.get(item.id) || 0) >= item.quantity);
+
+            if (isFullyRefunded) {
+              await tx.sellerOrder.update({
+                where: { id: refund.sellerOrderId },
+                data: {
+                  status: SellerOrderStatus.REFUNDED,
+                  sellerPayout: 0,
+                },
+              });
+            }
+            // Note: On partial refunds (isFullyRefunded === false), sellerOrder retains its current status (e.g. DELIVERED)
+            // and sellerPayout was ALREADY authoritatively deducted by RefundFundingWaterfallService.allocateRefundFunding
+            // under Priority 1. Do NOT perform duplicate subtraction here.
           }
 
           // Check if ALL active seller orders of this order are now refunded or terminal
@@ -1562,8 +1809,18 @@ export class RefundService {
     } else {
       // Destination 3: ORIGINAL_PAYMENT_METHOD, BANK_TRANSFER, etc.
       const orderPayment = refund.orderId ? await tx.payment.findUnique({ where: { orderId: refund.orderId } }) : null;
-      if (orderPayment && orderPayment.method === PaymentMethodType.CASH_ON_DELIVERY) {
-        // Automatically credit customer wallet for COD refunds
+      
+      const isOriginalWallet = orderPayment && orderPayment.method === PaymentMethodType.WALLET;
+      const isCod = orderPayment && orderPayment.method === PaymentMethodType.CASH_ON_DELIVERY;
+
+      // Credit internal customer wallet ONLY when destination is ORIGINAL_PAYMENT_METHOD
+      // and the original order was paid with WALLET or CASH_ON_DELIVERY.
+      // External destinations (e.g. BANK_TRANSFER) and external payment methods (e.g. CREDIT_CARD, MADA)
+      // must NEVER credit the internal customer wallet.
+      const shouldCreditCustomerWallet =
+        destination === RefundDestination.ORIGINAL_PAYMENT_METHOD && (isOriginalWallet || isCod);
+
+      if (shouldCreditCustomerWallet) {
         await CustomerWalletService.creditRefund(
           {
             refundId: refund.id,
@@ -1576,16 +1833,37 @@ export class RefundService {
           },
           tx
         );
+
+        // In-app customer notification on wallet credit
+        await tx.notification.create({
+          data: {
+            userId: refund.customerId,
+            titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
+            titleEn: 'Refund Credited to Your Wallet',
+            bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency || 'YER'} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
+            bodyEn: `Refund of ${approvedAmount} ${refund.currency || 'YER'} has been credited to your SOUQNAA wallet`,
+            type: NotificationType.REFUND_COMPLETED,
+            data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, amount: approvedAmount }),
+          },
+        });
       }
 
       // Funding was already allocated and reserved via RefundFundingWaterfallService above
 
-      // 2. Mark Refund as REFUND_COMPLETED
+      // 2. Mark Refund as REFUND_COMPLETED and finalize execution lock
       await tx.refundRequest.update({
         where: { id: refund.id },
         data: {
           status: RefundStatus.REFUND_COMPLETED,
           resolvedAt: new Date(),
+        },
+      });
+
+      await tx.refundExecutionLock.updateMany({
+        where: { refundId: refund.id },
+        data: {
+          status: 'COMPLETED',
+          completedAt: new Date(),
         },
       });
 
@@ -1596,7 +1874,9 @@ export class RefundService {
           toStatus: RefundStatus.REFUND_COMPLETED,
           changedBy: adminUserId || refund.customerId,
           actorType: adminUserId ? RefundActorType.ADMIN : RefundActorType.SYSTEM,
-          reason: orderPayment?.method === PaymentMethodType.CASH_ON_DELIVERY
+          reason: isOriginalWallet
+            ? 'اعتماد الاسترداد المالي للطلب المدفوع بالمحفظة وإعادة إيداع المبلغ في محفظة العميل (طريقة الدفع الأصلية)'
+            : isCod
             ? 'اعتماد الاسترداد المالي للطلب نقداً عند الاستلام وإيداع المبلغ في محفظة العميل'
             : 'اعتماد الاسترداد المالي وإعادة قيد المبالغ على حساب المتجر',
         },
@@ -1622,23 +1902,52 @@ export class RefundService {
         });
 
         // Recalculate customer COD eligibility on refund completion
-        try {
-          await CustomerCodEligibilityService.handleRefundCompleted({
-            orderId: refund.orderId,
-            refundApprovedAmount: approvedAmount,
-            totalOrderAmount: orderPayment.amount,
-            isFraudOrDisputed: false,
-            tx,
-          });
-        } catch (codErr) {
-          console.error('[Customer COD] Failed to process refund on COD qualifying order:', codErr);
-        }
+        await CustomerCodEligibilityService.handleRefundCompleted({
+          orderId: refund.orderId,
+          refundApprovedAmount: approvedAmount,
+          totalOrderAmount: orderPayment.amount,
+          isFraudOrDisputed: false,
+          tx,
+        });
 
+        // Synchronize target sellerOrder with partial vs full refund accuracy
         if (refund.sellerOrderId) {
-          await tx.sellerOrder.update({
-            where: { id: refund.sellerOrderId },
-            data: { status: SellerOrderStatus.REFUNDED },
+          const suborderItems = await tx.orderItem.findMany({
+            where: { sellerOrderId: refund.sellerOrderId },
+            select: { id: true, quantity: true },
           });
+
+          const completedItemRefunds = await tx.refundRequestItem.findMany({
+            where: {
+              orderItemId: { in: suborderItems.map((i: any) => i.id) },
+              refundRequest: {
+                status: RefundStatus.REFUND_COMPLETED,
+              },
+            },
+            select: { orderItemId: true, quantity: true },
+          });
+
+          const refundedQtyByItem = new Map<string, number>();
+          for (const cir of completedItemRefunds) {
+            refundedQtyByItem.set(cir.orderItemId, (refundedQtyByItem.get(cir.orderItemId) || 0) + cir.quantity);
+          }
+
+          const isFullyRefunded =
+            suborderItems.length > 0 &&
+            suborderItems.every((item: any) => (refundedQtyByItem.get(item.id) || 0) >= item.quantity);
+
+          if (isFullyRefunded) {
+            await tx.sellerOrder.update({
+              where: { id: refund.sellerOrderId },
+              data: {
+                status: SellerOrderStatus.REFUNDED,
+                sellerPayout: 0,
+              },
+            });
+          }
+          // Note: On partial refunds (isFullyRefunded === false), sellerOrder retains its current status (e.g. DELIVERED)
+          // and sellerPayout was ALREADY authoritatively deducted by RefundFundingWaterfallService.allocateRefundFunding
+          // under Priority 1. Do NOT perform duplicate subtraction here.
         }
 
         const remainingSuborders = await tx.sellerOrder.findMany({
