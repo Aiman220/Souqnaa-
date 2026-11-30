@@ -594,6 +594,7 @@ export class OrderStateMachine {
                 amount: liquidPayout,
                 type: TransactionType.CREDIT,
                 referenceId: sellerOrder.id,
+                idempotencyKey: `seller-order:payout:${sellerOrder.id}`,
                 description: `أرباح الطلب #${sellerOrder.order.orderNumber}${reserveAmount > 0 ? ' (صافي بعد حجز 10% احتياطي 30 يوماً)' : ''}`,
               },
             });
@@ -655,8 +656,11 @@ export class OrderStateMachine {
           const activeAllocations = await tx.sellerReserveAllocation.findMany({
             where: {
               sellerId: sellerOrder.sellerId,
-              status: 'RESERVED',
-              reason: { contains: sellerOrder.order.orderNumber },
+              status: { in: ['RESERVED', 'EXTENDED', 'DISPUTED'] },
+              OR: [
+                { originatingSellerOrderId: sellerOrder.id },
+                { reason: { contains: sellerOrder.order.orderNumber } },
+              ],
             },
           });
           let cancelledReserveTotal = 0;
@@ -1460,6 +1464,7 @@ export class OrderStateMachine {
                   amount: liquidPayout,
                   type: TransactionType.CREDIT,
                   referenceId: so.id,
+                  idempotencyKey: `seller-order:payout:${so.id}`,
                   description: `أرباح الطلب #${order.orderNumber}${reserveAmount > 0 ? ' (صافي بعد حجز 10% احتياطي 30 يوماً)' : ''}`,
                 },
               });

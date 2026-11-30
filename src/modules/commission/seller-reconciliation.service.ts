@@ -7,6 +7,7 @@
 
 import { prisma } from '../../database/prisma';
 import { AppError } from '../../middleware/error.middleware';
+import { TaxMath } from '../tax/tax.math';
 
 export interface ReconciliationSummary {
   runId: string;
@@ -86,17 +87,34 @@ export class SellerReconciliationService {
           where: { status: { in: ['OPEN', 'PARTIALLY_PAID'] } },
         },
         reserveAllocations: {
-          where: { status: 'RESERVED' },
+          orderBy: { createdAt: 'asc' },
         },
         riskProfile: true,
         codObligations: true,
+        settlements: {
+          include: {
+            items: {
+              include: {
+                sellerOrder: {
+                  select: {
+                    id: true,
+                    sellerPayout: true,
+                    order: { select: { payment: { select: { method: true } } } },
+                  },
+                },
+              },
+            },
+            debtRecoveryAllocations: true,
+          },
+        },
+        withdrawals: true,
       },
     });
 
     for (const seller of sellers) {
       // 1. Invariant: Sum of open outstandings remainingAmount == SellerBalance.outstandingCommission
       const sumOutstandings = seller.outstandings.reduce(
-        (sum, o) => sum + (o.remainingAmount || 0),
+        (sum, o) => TaxMath.add(sum, o.remainingAmount || 0),
         0
       );
       totalDebt += sumOutstandings;
@@ -118,8 +136,10 @@ export class SellerReconciliationService {
       }
 
       // 2. Invariant: Sum of active SellerReserveAllocation == SellerRiskProfile.totalReservedBalance
-      const sumReserves = seller.reserveAllocations.reduce(
-        (sum, r) => sum + (r.amount || 0),
+      const sumReserves = seller.reserveAllocations
+        .filter((r) => ['RESERVED', 'EXTENDED', 'DISPUTED'].includes(r.status))
+        .reduce(
+        (sum, r) => TaxMath.add(sum, r.amount || 0),
         0
       );
       totalReserves += sumReserves;
@@ -158,8 +178,11 @@ export class SellerReconciliationService {
       // 4. Invariant: Independent double-entry ledger verification
       if (seller.balance?.transactions && seller.balance.transactions.length > 0) {
         const ledgerNet = seller.balance.transactions.reduce((sum: number, tx: any) => {
-          if (tx.type === 'CREDIT') return sum + Math.abs(tx.amount);
-          if (tx.type === 'REFUND' || tx.type === 'WITHDRAWAL' || tx.type === 'DEBIT' || tx.type === 'COMMISSION') return sum - Math.abs(tx.amount);
+          // SellerTransaction.amount is signed. OUTSTANDING_PAYMENT records
+          // liability movements and do not change availableBalance.
+          if (['CREDIT', 'REFUND', 'WITHDRAWAL', 'DEBIT', 'COMMISSION'].includes(tx.type)) {
+            return TaxMath.add(sum, tx.amount);
+          }
           return sum;
         }, 0);
 
@@ -174,6 +197,108 @@ export class SellerReconciliationService {
             actualAmount: parseFloat(available.toFixed(2)),
             discrepancy: parseFloat((available - ledgerNet).toFixed(2)),
             description: `انحراف بين رصيد المحفظة المسجل (${available} ر.ي) وصافي حركة قيود الأستاذ العام (${ledgerNet.toFixed(2)} ر.ي)`,
+          });
+        }
+      }
+
+      // 5. Settlement line, debt-recovery, and actual payout reconciliation.
+      for (const settlement of seller.settlements) {
+        if (settlement.status !== 'COMPLETED') continue;
+
+        const itemNet = settlement.items.reduce(
+          (sum: number, item: any) => TaxMath.add(sum, item.netSellerAmount || 0),
+          0
+        );
+        const componentPayable = Math.max(
+          0,
+          TaxMath.subtract(
+            TaxMath.subtract(settlement.netSettlementAmount, settlement.reserveAmount),
+            settlement.debtRecoveredAmount
+          )
+        );
+        const allocatedDebt = settlement.debtRecoveryAllocations.reduce(
+          (sum: number, allocation: any) => TaxMath.add(sum, allocation.amount || 0),
+          0
+        );
+        for (const [category, expected, actual] of [
+          ['SETTLEMENT_ITEMS', settlement.netSettlementAmount, itemNet],
+          ['SETTLEMENT_PAYABLE', componentPayable, settlement.payableSettlementAmount],
+          ['SETTLEMENT_DEBT_RECOVERY', settlement.debtRecoveredAmount, allocatedDebt],
+        ] as Array<[string, number, number]>) {
+          const difference = TaxMath.subtract(actual, expected);
+          if (Math.abs(difference) > 0.05) {
+            exceptions.push({
+              sellerId: seller.id,
+              entityType: category,
+              entityId: settlement.id,
+              severity: 'CRITICAL',
+              expectedAmount: expected,
+              actualAmount: actual,
+              discrepancy: difference,
+              description: `توجد فجوة بين قيمة التسوية المسجلة والقيود أو البنود المرتبطة بها (${settlement.settlementNumber}).`,
+            });
+          }
+        }
+
+        const incompleteItems = settlement.items.filter((item: any) => !item.sellerOrder);
+        if (incompleteItems.length > 0) {
+          exceptions.push({
+            sellerId: seller.id,
+            entityType: 'SETTLEMENT_PAYOUT',
+            entityId: settlement.id,
+            severity: 'UNVERIFIABLE',
+            expectedAmount: settlement.payableSettlementAmount,
+            description: `تعذر تحديد الطلبات الأصلية لبعض بنود التسوية القديمة (${settlement.settlementNumber}).`,
+          });
+          continue;
+        }
+
+        const itemOrderIds = settlement.items.map((item: any) => item.sellerOrder.id);
+        const priorOrderCredits = seller.balance?.transactions
+          .filter((tx: any) => tx.type === 'CREDIT' && itemOrderIds.includes(tx.referenceId))
+          .reduce((sum: number, tx: any) => TaxMath.add(sum, tx.amount), 0) ?? 0;
+        const codCovered = settlement.items
+          .filter((item: any) => item.sellerOrder.order?.payment?.method === 'CASH_ON_DELIVERY')
+          .reduce((sum: number, item: any) => TaxMath.add(sum, item.sellerOrder.sellerPayout || 0), 0);
+        const expectedPayout = Math.max(
+          0,
+          TaxMath.subtract(TaxMath.subtract(settlement.payableSettlementAmount, priorOrderCredits), codCovered)
+        );
+        const actualPayout = seller.balance?.transactions
+          .filter((tx: any) => tx.type === 'CREDIT' && tx.referenceId === settlement.id)
+          .reduce((sum: number, tx: any) => TaxMath.add(sum, tx.amount), 0) ?? 0;
+        const payoutDifference = TaxMath.subtract(actualPayout, expectedPayout);
+        if (Math.abs(payoutDifference) > 0.05) {
+          exceptions.push({
+            sellerId: seller.id,
+            entityType: 'SETTLEMENT_PAYOUT',
+            entityId: settlement.id,
+            severity: 'CRITICAL',
+            expectedAmount: expectedPayout,
+            actualAmount: actualPayout,
+            discrepancy: payoutDifference,
+            description: `لا يطابق قيد الإيداع الفعلي المبلغ المستحق بعد خصم ما سبق صرفه وطلبات الدفع النقدي (${settlement.settlementNumber}).`,
+          });
+        }
+      }
+
+      // Every withdrawal request debits the wallet once; rejected requests
+      // retain that immutable debit plus a separate refund credit.
+      for (const withdrawal of seller.withdrawals) {
+        const withdrawalDebit = seller.balance?.transactions
+          .filter((tx: any) => tx.type === 'WITHDRAWAL' && tx.referenceId === withdrawal.id)
+          .reduce((sum: number, tx: any) => TaxMath.add(sum, Math.abs(tx.amount)), 0) ?? 0;
+        const difference = TaxMath.subtract(withdrawalDebit, withdrawal.amount);
+        if (Math.abs(difference) > 0.05) {
+          exceptions.push({
+            sellerId: seller.id,
+            entityType: 'WITHDRAWAL_LEDGER',
+            entityId: withdrawal.id,
+            severity: 'HIGH',
+            expectedAmount: withdrawal.amount,
+            actualAmount: withdrawalDebit,
+            discrepancy: difference,
+            description: `طلب السحب لا يطابق خصم المحفظة المرتبط به (${withdrawal.id}).`,
           });
         }
       }

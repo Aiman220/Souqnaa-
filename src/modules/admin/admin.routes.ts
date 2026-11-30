@@ -1035,28 +1035,22 @@ router.put('/sellers/:id', async (req: Request, res: Response, next: NextFunctio
   }
 });
 
-router.delete('/sellers/:id', async (req: Request, res: Response, next: NextFunction) => {
+router.delete('/sellers/:id', requirePermission('sellers:delete'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
     const existing = await prisma.seller.findUnique({
       where: { id },
-      include: { _count: { select: { sellerOrders: true } } },
+      select: { id: true, userId: true },
     });
     if (!existing) throw new AppError('حساب التاجر غير موجود', 404);
 
-    if (existing._count.sellerOrders > 0) {
-      await prisma.$transaction([
-        prisma.seller.update({ where: { id }, data: { status: SellerStatus.SUSPENDED } }),
-        prisma.store.updateMany({ where: { sellerId: id }, data: { isActive: false } }),
-        prisma.user.update({ where: { id: existing.userId }, data: { isActive: false } }),
-      ]);
-      await logAdminAction(req.user?.userId, 'SELLER_SOFT_DELETED', 'sellers', { id, reason: 'Has orders, suspended' }, req);
-      ResponseUtil.success(res, null, 'نظراً لوجود مبيعات وطلبات سابقة، تم إيقاف وأرشفة حساب التاجر ومتاجره');
-    } else {
-      await prisma.user.delete({ where: { id: existing.userId } }); // cascades to Seller, Store, SellerBalance
-      await logAdminAction(req.user?.userId, 'SELLER_DELETED', 'sellers', { id }, req);
-      ResponseUtil.success(res, null, 'تم حذف حساب التاجر والمتجر نهائياً من النظام');
-    }
+    await prisma.$transaction([
+      prisma.seller.update({ where: { id }, data: { status: SellerStatus.SUSPENDED } }),
+      prisma.store.updateMany({ where: { sellerId: id }, data: { isActive: false } }),
+      prisma.user.update({ where: { id: existing.userId }, data: { isActive: false } }),
+    ]);
+    await logAdminAction(req.user?.userId, 'SELLER_SOFT_DELETED', 'sellers', { id, reason: 'Suspended; records retained' }, req);
+    ResponseUtil.success(res, null, 'تم إيقاف حساب التاجر ومتاجره مع الاحتفاظ بسجلاته المالية والتدقيقية');
   } catch (error) {
     next(error);
   }
@@ -4309,8 +4303,8 @@ router.post('/withdrawals/:id/complete', requirePermission('finance:withdrawals'
         throw new AppError('طلب السحب مكتمل بالفعل', 400);
       }
 
-      const w = await tx.withdrawal.update({
-        where: { id },
+      const claim = await tx.withdrawal.updateMany({
+        where: { id, status: { in: [WithdrawalStatus.PENDING, WithdrawalStatus.APPROVED] } },
         data: {
           status: WithdrawalStatus.COMPLETED,
           adminNote: adminNote || null,
@@ -4319,14 +4313,22 @@ router.post('/withdrawals/:id/complete', requirePermission('finance:withdrawals'
           completedAt: new Date(),
         },
       });
+      if (claim.count !== 1) {
+        throw new AppError('تمت معالجة طلب السحب مسبقاً أو تم تحديث حالته بالتزامن.', 409, 'WITHDRAWAL_ALREADY_PROCESSED');
+      }
+      const w = await tx.withdrawal.findUnique({ where: { id } });
+      if (!w) throw new AppError('طلب السحب غير موجود', 404);
 
       // Update seller balance: increment withdrawnBalance (pendingBalance was not incremented upon withdrawal request)
       const balance = await tx.sellerBalance.findUnique({ where: { sellerId: w.sellerId } });
+      if (!balance) {
+        throw new AppError('لا يمكن إكمال السحب لعدم وجود محفظة مالية للبائع.', 409, 'SELLER_BALANCE_MISSING');
+      }
       if (balance) {
         await tx.sellerBalance.update({
           where: { sellerId: w.sellerId },
           data: {
-            withdrawnBalance: balance.withdrawnBalance + w.amount,
+            withdrawnBalance: { increment: w.amount },
           },
         });
       }
@@ -4426,11 +4428,14 @@ router.post('/withdrawals/:id/reject', requirePermission('finance:withdrawals'),
 
       // Restore balance to seller: increment availableBalance (pendingBalance was not touched)
       const balance = await tx.sellerBalance.findUnique({ where: { sellerId: w.sellerId } });
+      if (!balance) {
+        throw new AppError('لا يمكن إعادة رصيد السحب لعدم وجود محفظة مالية للبائع.', 409, 'SELLER_BALANCE_MISSING');
+      }
       if (balance) {
         await tx.sellerBalance.update({
           where: { sellerId: w.sellerId },
           data: {
-            availableBalance: balance.availableBalance + w.amount,
+            availableBalance: { increment: w.amount },
           },
         });
 
@@ -4440,6 +4445,7 @@ router.post('/withdrawals/:id/reject', requirePermission('finance:withdrawals'),
             amount: w.amount,
             type: 'REFUND',
             referenceId: w.id,
+            idempotencyKey: `withdrawal:rejection-refund:${w.id}`,
             description: `إعادة رصيد طلب سحب مرفوض: ${reason}`,
           },
         });
@@ -5002,7 +5008,7 @@ router.post('/sellers/:id/financial-unblock', async (req: Request, res: Response
 });
 
 // ── GET /api/v1/admin/sellers/:id/financial-standing ───────────────────────────
-router.get('/sellers/:id/financial-standing', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/sellers/:id/financial-standing', requirePermission('seller_financial_risk:view'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
     const standing = await SellerFinancialRiskService.getSellerFinancialStanding(id);
@@ -5013,7 +5019,7 @@ router.get('/sellers/:id/financial-standing', async (req: Request, res: Response
 });
 
 // ── GET /api/v1/admin/sellers-financial-risk ───────────────────────────────────
-router.get('/sellers-financial-risk', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/sellers-financial-risk', requirePermission('seller_financial_risk:view'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { filter } = req.query;
     const where: any = {};

@@ -27,6 +27,7 @@ export const SYSTEM_PERMISSIONS: PermissionDefinition[] = [
   // Sellers & Stores
   { action: 'sellers:view', description: 'عرض قائمة التجار وملفات التوثيق' },
   { action: 'sellers:approve', description: 'الموافقة على طلبات انضمام التجار أو تعليقها' },
+  { action: 'sellers:delete', description: 'تعطيل حسابات التجار مع الاحتفاظ بالسجلات المالية وسجل التدقيق' },
   { action: 'seller_performance:view', description: 'عرض مؤشرات ودرجات أداء البائعين وتاريخ السجل' },
   { action: 'seller_performance:recalculate', description: 'إعادة احتساب مؤشرات أداء البائع يدوياً' },
   { action: 'seller_performance:manage_config', description: 'تعديل أوزان وإعدادات محرك تقييم الأداء' },

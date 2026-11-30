@@ -3,6 +3,7 @@ import { NotificationType } from '@prisma/client';
 import {
   DomainNotificationEvent,
   DispatchResult,
+  NotificationChannel,
 } from '../notification.types';
 import { notificationEventBus } from './event-bus';
 import { notificationTemplateService } from './notification-template.service';
@@ -237,6 +238,119 @@ export class NotificationDispatcher {
       channelsSuppressed: suppressedChannels,
       deliveries,
     };
+  }
+
+  /**
+   * Processes a single durable queued notification by ID or idempotencyKey post-commit.
+   */
+  async processQueuedNotification(idOrKey: string): Promise<void> {
+    const notif = await prisma.notification.findFirst({
+      where: {
+        OR: [{ id: idOrKey }, { idempotencyKey: idOrKey }],
+      },
+    });
+
+    if (!notif || notif.status === 'SENT' || notif.status === 'DELIVERED') {
+      return; // Already processed or not found
+    }
+
+    // Atomic CAS transition with lease acquisition (§4)
+    const staleProcessingCutoff = new Date(Date.now() - 5 * 60 * 1000); // 5 min lease
+    const updated = await prisma.notification.updateMany({
+      where: {
+        id: notif.id,
+        OR: [
+          { status: { in: ['QUEUED', 'FAILED'] } },
+          { status: 'PROCESSING', scheduledAt: { lte: staleProcessingCutoff } },
+          { status: 'PROCESSING', scheduledAt: null, createdAt: { lte: staleProcessingCutoff } },
+        ],
+      },
+      data: {
+        status: 'PROCESSING',
+        scheduledAt: new Date(),
+      },
+    });
+
+    if (updated.count === 0) {
+      return; // Claimed concurrently by another active worker
+    }
+
+    try {
+      const allowedChannels: NotificationChannel[] = notif.channels
+        ? JSON.parse(notif.channels)
+        : [NotificationChannel.IN_APP, NotificationChannel.PUSH];
+
+      const deliveries = await notificationDeliveryService.deliverChannels({
+        notificationId: notif.id,
+        recipientId: notif.userId,
+        recipientType: notif.recipientType || 'CUSTOMER',
+        channels: allowedChannels,
+        content: {
+          titleAr: notif.titleAr,
+          titleEn: notif.titleEn,
+          bodyAr: notif.bodyAr,
+          bodyEn: notif.bodyEn,
+          deepLink: notif.deepLink || undefined,
+          imageUrl: notif.imageUrl || undefined,
+        },
+        category: notif.category || 'SYSTEM',
+        priority: notif.priority || 'HIGH',
+        entityType: notif.entityType || undefined,
+        entityId: notif.entityId || undefined,
+        data: notif.data ? JSON.parse(notif.data) : undefined,
+      });
+
+      const hasSuccess = deliveries.some((d) => d.success);
+      await prisma.notification.update({
+        where: { id: notif.id },
+        data: {
+          status: hasSuccess ? 'SENT' : 'FAILED',
+        },
+      });
+    } catch (err: any) {
+      console.error(`[NotificationDispatcher] Failed to process queued notification ${notif.id}:`, err);
+      await prisma.notification.update({
+        where: { id: notif.id },
+        data: {
+          status: 'FAILED',
+        },
+      });
+    }
+  }
+
+  /**
+   * Background recovery worker: processes all un-dispatched QUEUED or crashed PROCESSING notifications.
+   */
+  async processAllQueued(limit = 25): Promise<number> {
+    const staleProcessingCutoff = new Date(Date.now() - 5 * 60 * 1000); // 5 mins
+    const queuedNotifs = await prisma.notification.findMany({
+      where: {
+        OR: [
+          { status: 'QUEUED' },
+          { status: 'FAILED' },
+          {
+            status: 'PROCESSING',
+            OR: [
+              { scheduledAt: { lte: staleProcessingCutoff } },
+              { scheduledAt: null, createdAt: { lte: staleProcessingCutoff } },
+            ],
+          },
+        ],
+      },
+      take: limit,
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+
+    for (const item of queuedNotifs) {
+      try {
+        await this.processQueuedNotification(item.id);
+      } catch (e) {
+        console.error(`[NotificationDispatcher] Batch queued notification recovery failed for ${item.id}:`, e);
+      }
+    }
+
+    return queuedNotifs.length;
   }
 }
 

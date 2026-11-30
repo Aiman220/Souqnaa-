@@ -90,13 +90,17 @@ export class RefundService {
   public static async dispatchPendingNotifications(refund: any): Promise<void> {
     const pending = (refund as any)?.__pendingNotifications;
     if (!Array.isArray(pending) || pending.length === 0) return;
-    for (const notif of pending) {
+    for (const item of pending) {
       try {
-        await prisma.notification.create({ data: notif });
+        if (typeof item === 'string') {
+          await notificationDispatcher.processQueuedNotification(item);
+        } else if (item && typeof item === 'object') {
+          await prisma.notification.create({ data: item });
+        }
       } catch (err) {
         RefundService.logNotificationError(
           refund?.id || 'unknown',
-          notif.userId,
+          typeof item === 'object' ? item.userId : (refund?.customerId || 'unknown'),
           'REFUND_COMPLETED_NOTIFICATION',
           err
         );
@@ -1813,19 +1817,38 @@ export class RefundService {
           }
         }
 
-      // 5. Stage customer notification for post-commit dispatch (transaction isolation)
+      // 5. Durable outbox notification created inside transaction (§4)
+      const notifKey1 = `REFUND_NOTIF_${refund.id}_${refund.customerId}`;
+      try {
+        await tx.notification.upsert({
+          where: {
+            userId_idempotencyKey: {
+              userId: refund.customerId,
+              idempotencyKey: notifKey1,
+            },
+          },
+          create: {
+            userId: refund.customerId,
+            recipientType: 'CUSTOMER',
+            category: 'REFUND',
+            priority: 'HIGH',
+            titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
+            titleEn: 'Refund Credited to Your Wallet',
+            bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency || 'YER'} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
+            bodyEn: `Refund of ${approvedAmount} ${refund.currency || 'YER'} has been credited to your SOUQNAA wallet`,
+            type: NotificationType.REFUND_COMPLETED,
+            data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, amount: approvedAmount }),
+            status: 'QUEUED',
+            idempotencyKey: notifKey1,
+          },
+          update: {},
+        });
+      } catch (_) {}
+
       if (!(refund as any).__pendingNotifications) {
         (refund as any).__pendingNotifications = [];
       }
-      (refund as any).__pendingNotifications.push({
-        userId: refund.customerId,
-        titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
-        titleEn: 'Refund Credited to Your Wallet',
-        bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency || 'YER'} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
-        bodyEn: `Refund of ${approvedAmount} ${refund.currency || 'YER'} has been credited to your SOUQNAA wallet`,
-        type: NotificationType.REFUND_COMPLETED,
-        data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, amount: approvedAmount }),
-      });
+      (refund as any).__pendingNotifications.push(notifKey1);
     }
 
     // Destination 2: Manual External Wallet Transfer
@@ -1874,19 +1897,38 @@ export class RefundService {
           tx
         );
 
-        // Stage in-app customer notification for post-commit dispatch (transaction isolation)
+        // Durable outbox notification created inside transaction (§4)
+        const notifKey2 = `REFUND_NOTIF_${refund.id}_${refund.customerId}`;
+        try {
+          await tx.notification.upsert({
+            where: {
+              userId_idempotencyKey: {
+                userId: refund.customerId,
+                idempotencyKey: notifKey2,
+              },
+            },
+            create: {
+              userId: refund.customerId,
+              recipientType: 'CUSTOMER',
+              category: 'REFUND',
+              priority: 'HIGH',
+              titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
+              titleEn: 'Refund Credited to Your Wallet',
+              bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency || 'YER'} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
+              bodyEn: `Refund of ${approvedAmount} ${refund.currency || 'YER'} has been credited to your SOUQNAA wallet`,
+              type: NotificationType.REFUND_COMPLETED,
+              data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, amount: approvedAmount }),
+              status: 'QUEUED',
+              idempotencyKey: notifKey2,
+            },
+            update: {},
+          });
+        } catch (_) {}
+
         if (!(refund as any).__pendingNotifications) {
           (refund as any).__pendingNotifications = [];
         }
-        (refund as any).__pendingNotifications.push({
-          userId: refund.customerId,
-          titleAr: 'تم إيداع مبلغ الاسترجاع في محفظتك',
-          titleEn: 'Refund Credited to Your Wallet',
-          bodyAr: `تم إيداع مبلغ ${approvedAmount} ${refund.currency || 'YER'} في محفظتك الداخلية بسوقناا للطلب #${refund.refundNumber}`,
-          bodyEn: `Refund of ${approvedAmount} ${refund.currency || 'YER'} has been credited to your SOUQNAA wallet`,
-          type: NotificationType.REFUND_COMPLETED,
-          data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, amount: approvedAmount }),
-        });
+        (refund as any).__pendingNotifications.push(notifKey2);
       }
 
       // Funding was already allocated and reserved via RefundFundingWaterfallService above

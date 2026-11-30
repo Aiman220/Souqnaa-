@@ -45,7 +45,7 @@ import { WishlistAlertsJob } from '../../services/jobs/wishlist-alerts.job';
 import { StorefrontInvalidatorService } from '../../services/storefront-invalidator.service';
 import { invalidateHomeFeedCache } from '../home/home.routes';
 import { formatProductForClient } from '../../utils/product-formatter.util';
-import { parseNonNegativeMoney } from '../../utils/non-negative-money.util';
+import { parseNonNegativeMoney, parseYERAmount } from '../../utils/non-negative-money.util';
 
 const router = Router();
 router.use(authenticate, requireSeller);
@@ -4327,16 +4327,10 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
     }
     try {
     const { amount, savedWalletId, walletProvider, walletNumber, holderName, bankName, iban, accountName } = req.body;
-    const withdrawAmount = parseFloat(amount);
-
-    if (isNaN(withdrawAmount) || withdrawAmount <= 0) {
-      throw new AppError('يرجى إدخال مبلغ سحب صحيح', 400);
-    }
-
     const minWithdrawal = 1000; // 1,000 YER minimum
-    if (withdrawAmount < minWithdrawal) {
-      throw new AppError(`الحد الأدنى لطلب السحب هو ${minWithdrawal} ريال يمني`, 400);
-    }
+    const withdrawAmount = parseYERAmount(amount, 'مبلغ السحب', {
+      minMinorUnits: BigInt(minWithdrawal) * 100n,
+    });
 
     if (!seller.balance) {
       throw new AppError('محفظة البائع غير موجودة', 400);
@@ -4435,6 +4429,7 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
           amount: -withdrawAmount,
           type: 'WITHDRAWAL',
           referenceId: created.id,
+          idempotencyKey: `withdrawal:request:${created.id}`,
           description: `طلب سحب أرباح إلى ${finalProvider || finalBankName || 'محفظة رقمية'} (${finalMasked || finalIban || ''})`,
         },
       });

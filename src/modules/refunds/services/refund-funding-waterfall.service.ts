@@ -94,7 +94,7 @@ export class RefundFundingWaterfallService {
       client.sellerReserveAllocation.findMany({
         where: {
           sellerId,
-          status: 'RESERVED',
+          status: { in: ['RESERVED', 'EXTENDED', 'DISPUTED'] },
           releaseEligibleAt: { lte: new Date() },
         },
         select: { id: true, amount: true },
@@ -296,7 +296,7 @@ export class RefundFundingWaterfallService {
         const matureReserves = await tx.sellerReserveAllocation.findMany({
           where: {
             sellerId,
-            status: 'RESERVED',
+            status: { in: ['RESERVED', 'EXTENDED', 'DISPUTED'] },
             releaseEligibleAt: { lte: new Date() },
           },
           orderBy: { releaseEligibleAt: 'asc' },

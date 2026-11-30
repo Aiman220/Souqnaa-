@@ -12,6 +12,7 @@ import { notificationEventBus } from '../notifications/services/event-bus';
 import { NotificationEventFactory } from '../notifications/events/domain-events';
 import { remoteConfigService } from '../remote-config/remote-config.service';
 import { SellerFinancialRiskService } from './seller-financial-risk.service';
+import { TaxMath } from '../tax/tax.math';
 
 export interface ReserveAllocationResult {
   allocationId: string;
@@ -29,7 +30,7 @@ export class SellerReserveService {
    * Calculates required reserve with exact rounding: netSettlement * percentage
    */
   public static calculateRequiredReserve(amount: number, percentage = 0.10): number {
-    return Math.round(amount * percentage);
+    return TaxMath.multiply(amount, percentage, 2);
   }
 
   /**
@@ -43,6 +44,7 @@ export class SellerReserveService {
       settlementId: string;
       eligibleSettlementAmount: number;
       reservePercentage: number;
+      reserveAmountOverride?: number;
       holdingDays: number;
       riskTier: string;
       currency?: string;
@@ -54,6 +56,7 @@ export class SellerReserveService {
       settlementId,
       eligibleSettlementAmount,
       reservePercentage,
+      reserveAmountOverride,
       holdingDays,
       riskTier,
       currency = 'YER',
@@ -74,9 +77,9 @@ export class SellerReserveService {
       };
     }
 
-    // Idempotency: verify settlement doesn't already have an active reserve allocation
+    const idempotencyKey = `reserve:settlement:${settlementId}`;
     const existing = await tx.sellerReserveAllocation.findFirst({
-      where: { settlementId },
+      where: { OR: [{ idempotencyKey }, { settlementId }] },
     });
     if (existing) {
       return {
@@ -91,13 +94,16 @@ export class SellerReserveService {
       };
     }
 
-    const calculatedReserve = parseFloat((eligibleSettlementAmount * reservePercentage).toFixed(2));
+    const calculatedReserve = reserveAmountOverride === undefined
+      ? TaxMath.multiply(eligibleSettlementAmount, reservePercentage, 2)
+      : TaxMath.round(reserveAmountOverride);
     const releaseEligibleAt = new Date(Date.now() + holdingDays * 24 * 60 * 60 * 1000);
 
     const allocation = await tx.sellerReserveAllocation.create({
       data: {
         sellerId,
         settlementId,
+        idempotencyKey,
         amount: calculatedReserve,
         currency,
         reservePercentage,
@@ -183,12 +189,15 @@ export class SellerReserveService {
       };
     }
 
-    // Idempotency: verify this sellerOrderId doesn't already have an active reserve allocation
+    const idempotencyKey = `reserve:seller-order:${sellerOrderId}`;
     const existing = await tx.sellerReserveAllocation.findFirst({
       where: {
-        sellerId,
-        reason: { contains: orderNumber },
-        status: 'RESERVED',
+        OR: [
+          { originatingSellerOrderId: sellerOrderId },
+          // Compatibility lookup for pre-migration allocations. New records
+          // always use the structured foreign key and idempotency key.
+          { sellerId, reason: { endsWith: `#${orderNumber}` } },
+        ],
       },
     });
 
@@ -210,6 +219,8 @@ export class SellerReserveService {
     const allocation = await tx.sellerReserveAllocation.create({
       data: {
         sellerId,
+        originatingSellerOrderId: sellerOrderId,
+        idempotencyKey,
         amount: reserveAmount,
         currency,
         reservePercentage,
@@ -275,7 +286,7 @@ export class SellerReserveService {
     // Find all mature allocations
     const matureAllocations = await prisma.sellerReserveAllocation.findMany({
       where: {
-        status: 'RESERVED',
+        status: { in: ['RESERVED', 'EXTENDED', 'DISPUTED'] },
         releaseEligibleAt: { lte: now },
       },
       include: {
@@ -301,18 +312,7 @@ export class SellerReserveService {
     const processedAllocations: any[] = [];
 
     for (const alloc of matureAllocations) {
-      // If seller has active legal disputes, extend hold rather than releasing blindly
-      if (alloc.seller.disputes && alloc.seller.disputes.length > 0) {
-        await prisma.sellerReserveAllocation.update({
-          where: { id: alloc.id },
-          data: {
-            status: 'DISPUTED',
-            reason: `تعليق الإفراج عن الاحتياطي لوجود نزاعات قائمة مفتوحة (${alloc.seller.disputes.length} نزاع)`,
-          },
-        });
-        continue;
-      }
-
+      let didProcess = false;
       await prisma.$transaction(async (tx) => {
         // Concurrency safeguard: acquire row-level lock and re-verify status post-lock
         await tx.sellerReserveAllocation.update({
@@ -323,26 +323,53 @@ export class SellerReserveService {
         const freshAlloc = await tx.sellerReserveAllocation.findUnique({
           where: { id: alloc.id },
         });
-        if (!freshAlloc || freshAlloc.status !== 'RESERVED') {
+        if (
+          !freshAlloc ||
+          !['RESERVED', 'EXTENDED', 'DISPUTED'].includes(freshAlloc.status) ||
+          freshAlloc.releaseEligibleAt > now
+        ) {
           // Concurrency safety: Already released or modified by concurrent cycle/admin
           return;
         }
 
-        let remainingReserve = alloc.amount;
+        const activeDisputes = await tx.dispute.findMany({
+          where: {
+            sellerId: freshAlloc.sellerId,
+            status: { in: ['OPEN', 'UNDER_REVIEW'] },
+          },
+          select: { id: true },
+        });
+        if (activeDisputes.length > 0) {
+          await tx.sellerReserveAllocation.updateMany({
+            where: { id: freshAlloc.id, status: freshAlloc.status },
+            data: {
+              status: 'DISPUTED',
+              reason: `تعليق الإفراج عن الاحتياطي لوجود نزاعات قائمة مفتوحة (${activeDisputes.length} نزاع)`,
+            },
+          });
+          return;
+        }
+
+        let remainingReserve = freshAlloc.amount;
         let appliedDebt = 0;
+
+        const sellerBalance = await tx.sellerBalance.findUnique({
+          where: { sellerId: freshAlloc.sellerId },
+        });
+        if (!sellerBalance) {
+          throw new AppError('محفظة البائع غير موجودة لمعالجة الإفراج عن الاحتياطي', 409, 'SELLER_BALANCE_MISSING');
+        }
+        // Serialize reserve recovery for this seller before reading debt rows.
+        await tx.$queryRaw`SELECT "id" FROM "SellerBalance" WHERE "id" = ${sellerBalance.id} FOR UPDATE`;
 
         // Check if seller has confirmed collectible debt
         // RESV-002: Query fresh debts inside transaction to avoid stale pre-fetched debt snapshots
         const openDebts = await tx.sellerOutstanding.findMany({
           where: {
-            sellerId: alloc.sellerId,
+            sellerId: freshAlloc.sellerId,
             status: { in: ['OPEN', 'PARTIALLY_PAID'] },
           },
           orderBy: { createdAt: 'asc' },
-        });
-
-        const sellerBalance = await tx.sellerBalance.findUnique({
-          where: { sellerId: alloc.sellerId },
         });
 
         if (openDebts.length > 0) {
@@ -366,13 +393,14 @@ export class SellerReserveService {
             // Create DebtRecoveryAllocation
             await tx.debtRecoveryAllocation.create({
               data: {
-                sellerId: alloc.sellerId,
+                sellerId: freshAlloc.sellerId,
                 outstandingId: debt.id,
                 amount: payable,
-                currency: alloc.currency,
+                currency: freshAlloc.currency,
                 recoveredFrom: 'RESERVE',
-                transactionRef: alloc.id,
-                notes: `استيفاء مديونية تلقائي من الاحتياطي المنتهي فترة حجزه (${alloc.holdingDays} يوماً)`,
+                transactionRef: freshAlloc.id,
+                idempotencyKey: `reserve:debt:${freshAlloc.id}:${debt.id}`,
+                notes: `استيفاء مديونية تلقائي من الاحتياطي المنتهي فترة حجزه (${freshAlloc.holdingDays} يوماً)`,
               },
             });
 
@@ -383,8 +411,9 @@ export class SellerReserveService {
                   sellerBalanceId: sellerBalance.id,
                   amount: payable,
                   type: 'OUTSTANDING_PAYMENT',
-                  referenceId: alloc.id,
-                  description: `سداد مديونية عبر الاحتياطي المنتهي فترة حجزه (${payable} ${alloc.currency})`,
+                  referenceId: freshAlloc.id,
+                  idempotencyKey: `reserve:debt:${freshAlloc.id}:${debt.id}`,
+                  description: `سداد مديونية عبر الاحتياطي المنتهي فترة حجزه (${payable} ${freshAlloc.currency})`,
                 },
               });
 
@@ -405,29 +434,28 @@ export class SellerReserveService {
         let released = 0;
         if (remainingReserve > 0) {
           released = remainingReserve;
-          if (sellerBalance) {
-            await tx.sellerBalance.update({
-              where: { id: sellerBalance.id },
-              data: {
-                availableBalance: { increment: released },
-              },
-            });
+          await tx.sellerBalance.update({
+            where: { id: sellerBalance.id },
+            data: {
+              availableBalance: { increment: released },
+            },
+          });
 
-            await tx.sellerTransaction.create({
-              data: {
-                sellerBalanceId: sellerBalance.id,
-                amount: released,
-                type: 'CREDIT',
-                referenceId: alloc.id,
-                description: `إفراج عن الاحتياطي المالي بعد انقضاء فترة الحجز (${alloc.holdingDays} يوماً) - مرجع: ${alloc.id.substring(0, 8)}`,
-              },
-            });
-          }
+          await tx.sellerTransaction.create({
+            data: {
+              sellerBalanceId: sellerBalance.id,
+              amount: released,
+              type: 'CREDIT',
+              referenceId: freshAlloc.id,
+              idempotencyKey: `reserve:release:${freshAlloc.id}`,
+              description: `إفراج عن الاحتياطي المالي بعد انقضاء فترة الحجز (${freshAlloc.holdingDays} يوماً) - مرجع: ${freshAlloc.id.substring(0, 8)}`,
+            },
+          });
         }
 
         // Update allocation record
         const updatedAlloc = await tx.sellerReserveAllocation.update({
-          where: { id: alloc.id },
+          where: { id: freshAlloc.id },
           data: {
             status: appliedDebt > 0 && remainingReserve <= 0 ? 'APPLIED_TO_DEBT' : 'RELEASED',
             releasedAt: new Date(),
@@ -435,15 +463,15 @@ export class SellerReserveService {
             appliedToDebtAt: appliedDebt > 0 ? new Date() : null,
             reason: appliedDebt > 0
               ? `تم تطبيق ${appliedDebt} ر.ي لسداد المديونية والإفراج عن ${released} ر.ي للرصيد المتاح`
-              : `إفراج دوري نظامي بعد اكتمال فترة الحجز (${alloc.holdingDays} يوماً)`,
+              : `إفراج دوري نظامي بعد اكتمال فترة الحجز (${freshAlloc.holdingDays} يوماً)`,
           },
         });
 
         // Decrement totalReservedBalance in SellerRiskProfile
         await tx.sellerRiskProfile.updateMany({
-          where: { sellerId: alloc.sellerId },
+          where: { sellerId: freshAlloc.sellerId },
           data: {
-            totalReservedBalance: { decrement: alloc.amount },
+            totalReservedBalance: { decrement: freshAlloc.amount },
             totalDebtRecovered: { increment: appliedDebt },
             lastEvaluatedAt: new Date(),
           },
@@ -456,9 +484,9 @@ export class SellerReserveService {
             action: appliedDebt > 0 ? 'SELLER_RESERVE_APPLIED_AND_RELEASED' : 'SELLER_RESERVE_RELEASED_AUTO',
             resource: 'sellers',
             details: JSON.stringify({
-              allocationId: alloc.id,
-              sellerId: alloc.sellerId,
-              originalAmount: alloc.amount,
+              allocationId: freshAlloc.id,
+              sellerId: freshAlloc.sellerId,
+              originalAmount: freshAlloc.amount,
               appliedDebt,
               releasedAmount: released,
               timestamp: new Date().toISOString(),
@@ -467,19 +495,20 @@ export class SellerReserveService {
         });
 
         if (appliedDebt > 0) {
-          await SellerFinancialRiskService.evaluateAndApplyRestrictions(tx, alloc.sellerId);
+          await SellerFinancialRiskService.evaluateAndApplyRestrictions(tx, freshAlloc.sellerId);
         }
 
         processedCount++;
         releasedAmount += released;
         appliedToDebtAmount += appliedDebt;
         processedAllocations.push(updatedAlloc);
+        didProcess = true;
       });
 
       // Real-time notification to seller
       try {
         const userId = alloc.seller.user?.id;
-        if (userId) {
+        if (didProcess && userId) {
           SocketService.get()?.emitToUser(userId, 'seller:reserve_released', {
             allocationId: alloc.id,
             amount: alloc.amount,
@@ -511,38 +540,32 @@ export class SellerReserveService {
   ): Promise<any> {
     const { allocationId, action, extendDays = 30, reason } = params;
 
-    if (!reason || !reason.trim()) {
+    if (typeof reason !== 'string' || !reason.trim()) {
       throw new AppError('سبب تعديل الاحتياطي مطلوب إجبارياً للتدقيق المحاسبي', 400);
     }
-
-    const allocation = await prisma.sellerReserveAllocation.findUnique({
-      where: { id: allocationId },
-      include: {
-        seller: {
-          include: {
-            balance: true,
-            user: true,
-            outstandings: { where: { status: { in: ['OPEN', 'PARTIALLY_PAID'] } } },
-          },
-        },
-      },
-    });
-
-    if (!allocation) {
-      throw new AppError('سجل الاحتياطي غير موجود', 404);
+    if (reason.trim().length > 1000) {
+      throw new AppError('سبب تعديل الاحتياطي يتجاوز الحد المسموح به', 400);
     }
-
-    if (allocation.status !== 'RESERVED' && allocation.status !== 'DISPUTED') {
-      throw new AppError(`لا يمكن تعديل هذا الاحتياطي نظراً لحالته الحالية (${allocation.status})`, 400);
+    if (action !== 'RELEASE' && action !== 'EXTEND') {
+      throw new AppError('إجراء تعديل الاحتياطي غير مدعوم', 400, 'INVALID_RESERVE_ACTION');
+    }
+    if (action === 'EXTEND' && (!Number.isSafeInteger(extendDays) || extendDays <= 0 || extendDays > 3650)) {
+      throw new AppError('عدد أيام التمديد يجب أن يكون عدداً صحيحاً بين 1 و3650', 400);
     }
 
     return await prisma.$transaction(async (tx) => {
-      let updated: any;
+      const allocation = await tx.sellerReserveAllocation.findUnique({ where: { id: allocationId } });
+      if (!allocation) {
+        throw new AppError('سجل الاحتياطي غير موجود', 404);
+      }
+      if (!['RESERVED', 'EXTENDED', 'DISPUTED'].includes(allocation.status)) {
+        throw new AppError(`لا يمكن تعديل هذا الاحتياطي نظراً لحالته الحالية (${allocation.status})`, 400);
+      }
 
       if (action === 'EXTEND') {
         const newEligibleAt = new Date(allocation.releaseEligibleAt.getTime() + extendDays * 24 * 60 * 60 * 1000);
-        updated = await tx.sellerReserveAllocation.update({
-          where: { id: allocationId },
+        const claim = await tx.sellerReserveAllocation.updateMany({
+          where: { id: allocationId, status: allocation.status },
           data: {
             status: 'EXTENDED',
             holdingDays: allocation.holdingDays + extendDays,
@@ -550,34 +573,41 @@ export class SellerReserveService {
             reason: `تمديد فترة الحجز بقرار إداري (${extendDays} يوماً إضافية): ${reason.trim()}`,
           },
         });
-      } else if (action === 'RELEASE') {
-        // Direct early release to available balance
-        if (allocation.seller.balance) {
-          await tx.sellerBalance.update({
-            where: { id: allocation.seller.balance.id },
-            data: {
-              availableBalance: { increment: allocation.amount },
-            },
-          });
-
-          await tx.sellerTransaction.create({
-            data: {
-              sellerBalanceId: allocation.seller.balance.id,
-              amount: allocation.amount,
-              type: 'CREDIT',
-              referenceId: allocation.id,
-              description: `إفراج إداري استثنائي عن الاحتياطي المالي (${reason.trim()})`,
-            },
-          });
+        if (claim.count !== 1) {
+          throw new AppError('تم تعديل هذا الاحتياطي بالتزامن. أعد تحميل السجل وحاول مجدداً.', 409, 'RESERVE_ALREADY_PROCESSED');
         }
-
-        updated = await tx.sellerReserveAllocation.update({
-          where: { id: allocationId },
+      } else if (action === 'RELEASE') {
+        // Claim the allocation first. A concurrent worker/admin request must
+        // not post a second credit; any later failure rolls the claim back.
+        const claim = await tx.sellerReserveAllocation.updateMany({
+          where: { id: allocationId, status: allocation.status },
           data: {
             status: 'RELEASED',
             releasedAt: new Date(),
             releasedByAdminId: adminUserId,
             reason: `إفراج إداري استثنائي: ${reason.trim()}`,
+          },
+        });
+        if (claim.count !== 1) {
+          throw new AppError('تم تعديل هذا الاحتياطي بالتزامن. أعد تحميل السجل وحاول مجدداً.', 409, 'RESERVE_ALREADY_PROCESSED');
+        }
+
+        const balance = await tx.sellerBalance.findUnique({ where: { sellerId: allocation.sellerId } });
+        if (!balance) {
+          throw new AppError('محفظة البائع غير موجودة لمعالجة الإفراج عن الاحتياطي', 409, 'SELLER_BALANCE_MISSING');
+        }
+        await tx.sellerBalance.update({
+          where: { id: balance.id },
+          data: { availableBalance: { increment: allocation.amount } },
+        });
+        await tx.sellerTransaction.create({
+          data: {
+            sellerBalanceId: balance.id,
+            amount: allocation.amount,
+            type: 'CREDIT',
+            referenceId: allocation.id,
+            idempotencyKey: `reserve:release:${allocation.id}`,
+            description: `إفراج إداري استثنائي عن الاحتياطي المالي (${reason.trim()})`,
           },
         });
 
@@ -590,6 +620,7 @@ export class SellerReserveService {
         });
       }
 
+      const updated = await tx.sellerReserveAllocation.findUnique({ where: { id: allocationId } });
       await tx.auditLog.create({
         data: {
           userId: adminUserId,

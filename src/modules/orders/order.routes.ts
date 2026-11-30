@@ -1158,6 +1158,13 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
     const orderNumberData = await OrderNumberService.generateNextOrderNumber();
 
     const { newOrder, createdSellerOrders } = await prisma.$transaction(async (tx) => {
+      // Repeat financial-risk validation under the same transaction as order
+      // creation. IDs are locked in a stable order to reduce deadlock risk.
+      await SellerFinancialRiskService.assertCheckoutEligibleForSellers(
+        tx,
+        Array.from(sellerGroups.keys())
+      );
+
       // Maps to associate immutable snapshots
       const sellerOrderMap = new Map<string, string>();
       const orderItemMap = new Map<string, string>();

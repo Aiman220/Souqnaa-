@@ -31,6 +31,10 @@ export class NotificationScheduler {
       this.processScheduledCampaigns().catch((err) => {
         console.error('[NotificationScheduler] Worker execution error:', err);
       });
+      // Durable transactional outbox processor for queued notifications (§4)
+      notificationDispatcher.processAllQueued().catch((err) => {
+        console.error('[NotificationScheduler] Outbox queue processing error:', err);
+      });
       // Routine P2 admin digest aggregation (§3, §5, §6)
       notificationDigestService.processRoutineDigests().catch((err) => {
         console.error('[NotificationScheduler] Digest processing error:', err);

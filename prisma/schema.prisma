@@ -322,6 +322,8 @@ enum TransactionType {
   WITHDRAWAL
   REFUND
   OUTSTANDING_PAYMENT
+  OUTSTANDING_PAYMENT_REVERSAL
+  SETTLEMENT_REVERSAL_LIABILITY
 }
 
 enum WithdrawalStatus {
@@ -780,6 +782,7 @@ model Seller {
   riskProfile           SellerRiskProfile?
   reserveAllocations    SellerReserveAllocation[]
   debtRecoveryAllocations DebtRecoveryAllocation[]
+  settlementReversals SettlementReversal[]
   financialRestrictions FinancialRestriction[]
   codObligations        CodFinancialObligation[]
   recommendationEvents  RecommendationEvent[]
@@ -1805,6 +1808,7 @@ model SellerOrder {
   printLogs            SellerOrderPrintLog[]
   taxSnapshots         OrderTaxSnapshot[]
   settlementItems      SettlementItem[]
+  reserveAllocations   SellerReserveAllocation[]
   codObligations       CodFinancialObligation[]
 
   @@index([orderId])
@@ -3250,13 +3254,24 @@ model SellerTransaction {
   id              String          @id @default(uuid())
   sellerBalanceId String
   sellerBalance   SellerBalance   @relation(fields: [sellerBalanceId], references: [id], onDelete: Cascade)
+  settlementId    String?
+  settlement      Settlement?     @relation(fields: [settlementId], references: [id], onDelete: Restrict)
+  settlementReversalId String?
+  settlementReversal SettlementReversal? @relation("SettlementReversalTransactions", fields: [settlementReversalId], references: [id], onDelete: Restrict)
+  reversalOfTransactionId String?
+  reversalOfTransaction SellerTransaction? @relation("SellerTransactionReversal", fields: [reversalOfTransactionId], references: [id], onDelete: Restrict)
+  reversalEntries SellerTransaction[] @relation("SellerTransactionReversal")
   amount          Float
   type            TransactionType
   referenceId     String?         // Order ID or Withdrawal ID
+  idempotencyKey  String?         @unique
   description     String?
   createdAt       DateTime        @default(now())
 
   @@index([sellerBalanceId])
+  @@index([settlementId])
+  @@index([settlementReversalId])
+  @@index([reversalOfTransactionId])
 }
 
 model Withdrawal {
@@ -3356,6 +3371,8 @@ model SellerOutstanding {
   warningLevel    String            @default("NORMAL") // NORMAL, WARNING, CRITICAL, RESTRICTED
   dueAt           DateTime?
   metadata        String?           // JSON
+  settlementReversalId String?      @unique
+  settlementReversal SettlementReversal? @relation("SettlementReversalLiability", fields: [settlementReversalId], references: [id], onDelete: Restrict)
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
 
@@ -3440,6 +3457,7 @@ enum ReserveStatus {
   APPLIED_TO_DEBT
   EXTENDED
   DISPUTED
+  REVERSED
 }
 
 enum RestrictionType {
@@ -3492,6 +3510,14 @@ model SellerReserveAllocation {
   seller             Seller         @relation(fields: [sellerId], references: [id], onDelete: Cascade)
   settlementId       String?
   settlement         Settlement?    @relation(fields: [settlementId], references: [id], onDelete: SetNull)
+  settlementReversalId String?
+  settlementReversal SettlementReversal? @relation("SettlementReversalReserveEntries", fields: [settlementReversalId], references: [id], onDelete: Restrict)
+  reversalOfAllocationId String?    @unique
+  reversalOfAllocation SellerReserveAllocation? @relation("SellerReserveAllocationReversal", fields: [reversalOfAllocationId], references: [id], onDelete: Restrict)
+  reversalEntries SellerReserveAllocation[] @relation("SellerReserveAllocationReversal")
+  originatingSellerOrderId String?   @unique
+  originatingSellerOrder SellerOrder? @relation(fields: [originatingSellerOrderId], references: [id], onDelete: SetNull)
+  idempotencyKey    String?          @unique
   amount             Float
   currency           String         @default("YER")
   reservePercentage  Float          @default(0.10)
@@ -3509,6 +3535,7 @@ model SellerReserveAllocation {
 
   @@index([sellerId])
   @@index([settlementId])
+  @@index([settlementReversalId])
   @@index([status])
   @@index([releaseEligibleAt])
   @@index([sellerId, status])
@@ -3520,6 +3547,11 @@ model DebtRecoveryAllocation {
   seller          Seller             @relation(fields: [sellerId], references: [id], onDelete: Cascade)
   settlementId    String?
   settlement      Settlement?        @relation(fields: [settlementId], references: [id], onDelete: SetNull)
+  settlementReversalId String?
+  settlementReversal SettlementReversal? @relation("SettlementReversalDebtEntries", fields: [settlementReversalId], references: [id], onDelete: Restrict)
+  reversalOfAllocationId String?     @unique
+  reversalOfAllocation DebtRecoveryAllocation? @relation("DebtRecoveryAllocationReversal", fields: [reversalOfAllocationId], references: [id], onDelete: Restrict)
+  reversalEntries DebtRecoveryAllocation[] @relation("DebtRecoveryAllocationReversal")
   depositId       String?
   deposit         WalletDeposit?     @relation(fields: [depositId], references: [id], onDelete: SetNull)
   outstandingId   String
@@ -3528,11 +3560,13 @@ model DebtRecoveryAllocation {
   currency        String             @default("YER")
   recoveredFrom   String             // SETTLEMENT, DEPOSIT, RESERVE
   transactionRef  String?
+  idempotencyKey  String?            @unique
   notes           String?
   createdAt       DateTime           @default(now())
 
   @@index([sellerId])
   @@index([settlementId])
+  @@index([settlementReversalId])
   @@index([depositId])
   @@index([outstandingId])
   @@index([createdAt])
@@ -6449,6 +6483,8 @@ model Settlement {
   statements            FinancialStatement[]
   reserveAllocations    SellerReserveAllocation[]
   debtRecoveryAllocations DebtRecoveryAllocation[]
+  transactions          SellerTransaction[]
+  reversal              SettlementReversal?
 
   @@index([sellerId])
   @@index([status])
@@ -6458,11 +6494,35 @@ model Settlement {
   @@index([sellerId, status, createdAt(sort: Desc)])
 }
 
+// Append-only audit record for a completed-settlement compensation. One record
+// per settlement is enforced by the unique settlementId and idempotencyKey.
+model SettlementReversal {
+  id                String   @id @default(uuid())
+  settlementId      String   @unique
+  settlement        Settlement @relation(fields: [settlementId], references: [id], onDelete: Restrict)
+  sellerId          String
+  seller            Seller   @relation(fields: [sellerId], references: [id], onDelete: Restrict)
+  createdById       String
+  reason            String
+  idempotencyKey    String   @unique
+  payoutDebited     Float    @default(0.0)
+  payoutLiability   Float    @default(0.0)
+  debtRestored      Float    @default(0.0)
+  reserveReversed   Float    @default(0.0)
+  createdAt         DateTime @default(now())
+  transactions      SellerTransaction[] @relation("SettlementReversalTransactions")
+  reserveEntries    SellerReserveAllocation[] @relation("SettlementReversalReserveEntries")
+  debtEntries       DebtRecoveryAllocation[] @relation("SettlementReversalDebtEntries")
+  createdLiability  SellerOutstanding? @relation("SettlementReversalLiability")
+
+  @@index([sellerId, createdAt])
+}
+
 model SettlementItem {
   id                  String        @id @default(uuid())
   settlementId        String
   settlement          Settlement    @relation(fields: [settlementId], references: [id], onDelete: Cascade)
-  sellerOrderId       String?
+  sellerOrderId       String?       @unique
   sellerOrder         SellerOrder?  @relation(fields: [sellerOrderId], references: [id], onDelete: SetNull)
   orderId             String?
   orderNumber         String?
@@ -6481,7 +6541,6 @@ model SettlementItem {
   createdAt           DateTime      @default(now())
 
   @@index([settlementId])
-  @@index([sellerOrderId])
   @@index([orderId])
 }
 

@@ -14,12 +14,36 @@ import { SellerFinancialRiskService } from '../commission/seller-financial-risk.
 import { SellerReserveService } from '../commission/seller-reserve.service';
 import { SellerReconciliationService } from '../commission/seller-reconciliation.service';
 import { SellerCodSettlementService } from '../commission/seller-cod-settlement.service';
+import { SettlementEngine } from '../settlement/settlement.service';
 
 const router = Router();
 
 // Protect all routes with authentication and ADMIN role
 router.use(authenticate);
 router.use(requireAdmin);
+
+// ── POST /settlements/:settlementId/reverse ────────────────────────────────────
+router.post(
+  '/settlements/:settlementId/reverse',
+  requirePermission('seller_financial_risk:manage'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const settlementId = String(req.params.settlementId || '').trim();
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+      if (!settlementId || reason.length < 8 || reason.length > 1000) {
+        throw new AppError('معرّف التسوية وسبب عكس صالح (8 إلى 1000 حرف) مطلوبان.', 400, 'SETTLEMENT_REVERSAL_AUDIT_REQUIRED');
+      }
+      const result = await SettlementEngine.reverseCompletedSettlement({
+        settlementId,
+        actorId: req.user!.userId,
+        reason,
+      });
+      res.json({ success: true, data: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
 
 // ── GET /dashboard ─────────────────────────────────────────────────────────────
 router.get(
@@ -93,7 +117,7 @@ router.get(
             _count: {
               select: {
                 outstandings: { where: { status: { in: ['OPEN', 'PARTIALLY_PAID'] } } },
-                reserveAllocations: { where: { status: 'RESERVED' } },
+                reserveAllocations: { where: { status: { in: ['RESERVED', 'EXTENDED', 'DISPUTED'] } } },
               },
             },
           },
@@ -186,7 +210,7 @@ router.post(
       const { allocationId, action, extendDays, reservePercentage, reason } = req.body;
       const adminUserId = req.user!.userId;
 
-      if (!reason || !reason.trim()) {
+      if (typeof reason !== 'string' || !reason.trim()) {
         throw new AppError('سبب تعديل الاحتياطي مطلوب إجبارياً للتدقيق المحاسبي', 400);
       }
 
@@ -202,34 +226,50 @@ router.post(
       }
 
       // Update baseline reserve percentage for seller risk profile
-      if (reservePercentage !== undefined && reservePercentage >= 0 && reservePercentage <= 0.50) {
-        const updatedProfile = await prisma.sellerRiskProfile.upsert({
-          where: { sellerId },
-          create: {
-            sellerId,
-            reservePercentage,
-            evaluationNotes: `تعديل يدوي لنسبة الاحتياطي من قبل الإدارة: ${reason.trim()}`,
-          },
-          update: {
-            reservePercentage,
-            evaluationNotes: `تعديل يدوي لنسبة الاحتياطي من قبل الإدارة: ${reason.trim()}`,
-            lastEvaluatedAt: new Date(),
-          },
-        });
+      if (reservePercentage !== undefined) {
+        const thresholds = await SellerFinancialRiskService.getRiskThresholds();
+        const maximumReservePercentage = Number.isFinite(thresholds.maxReservePercentage)
+          ? thresholds.maxReservePercentage
+          : 0.30;
+        if (
+          typeof reservePercentage !== 'number' ||
+          !Number.isFinite(reservePercentage) ||
+          reservePercentage < 0 ||
+          reservePercentage > maximumReservePercentage
+        ) {
+          throw new AppError(`نسبة الاحتياطي يجب أن تكون بين 0 و${maximumReservePercentage}`, 400, 'INVALID_RESERVE_PERCENTAGE');
+        }
 
-        await prisma.auditLog.create({
-          data: {
-            userId: adminUserId,
-            action: 'SELLER_RESERVE_PERCENTAGE_ADJUSTED',
-            resource: 'sellers',
-            details: JSON.stringify({
+        const updatedProfile = await prisma.$transaction(async (tx) => {
+          const profile = await tx.sellerRiskProfile.upsert({
+            where: { sellerId },
+            create: {
               sellerId,
               reservePercentage,
-              reason: reason.trim(),
-              adminUserId,
-              timestamp: new Date().toISOString(),
-            }),
-          },
+              evaluationNotes: `تعديل يدوي لنسبة الاحتياطي من قبل الإدارة: ${reason.trim()}`,
+            },
+            update: {
+              reservePercentage,
+              evaluationNotes: `تعديل يدوي لنسبة الاحتياطي من قبل الإدارة: ${reason.trim()}`,
+              lastEvaluatedAt: new Date(),
+            },
+          });
+
+          await tx.auditLog.create({
+            data: {
+              userId: adminUserId,
+              action: 'SELLER_RESERVE_PERCENTAGE_ADJUSTED',
+              resource: 'sellers',
+              details: JSON.stringify({
+                sellerId,
+                reservePercentage,
+                reason: reason.trim(),
+                adminUserId,
+                timestamp: new Date().toISOString(),
+              }),
+            },
+          });
+          return profile;
         });
 
         return res.json({ success: true, data: updatedProfile });

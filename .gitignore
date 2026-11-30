@@ -28,3 +28,6 @@ npm-debug.log*
 # Coverage and testing artifacts
 coverage/
 .nyc_output/
+
+# Disposable local PostgreSQL cluster for guarded integration tests
+.phase2-test-pg/

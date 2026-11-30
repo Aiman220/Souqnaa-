@@ -446,7 +446,7 @@ export class SellerFinancialRiskService {
           where: { status: { in: ['OPEN', 'PARTIALLY_PAID'] } },
         },
         reserveAllocations: {
-          where: { status: 'RESERVED' },
+          where: { status: { in: ['RESERVED', 'EXTENDED', 'DISPUTED'] } },
         },
         sellerOrders: {
           select: { id: true, subtotal: true, status: true },
@@ -507,7 +507,7 @@ export class SellerFinancialRiskService {
 
     // 5. Outstanding Debt Signal
     const confirmedDebt = seller.outstandings.reduce(
-      (sum: number, o: any) => sum + (o.remainingAmount || 0),
+      (sum: number, o: any) => TaxMath.add(sum, o.remainingAmount || 0),
       0
     );
     let debtScore = 0;
@@ -545,7 +545,7 @@ export class SellerFinancialRiskService {
 
     // Sum active reserves
     const totalReservedBalance = seller.reserveAllocations.reduce(
-      (sum: number, r: any) => sum + (r.amount || 0),
+      (sum: number, r: any) => TaxMath.add(sum, r.amount || 0),
       0
     );
 
@@ -553,8 +553,11 @@ export class SellerFinancialRiskService {
     const pendingRefunds = seller.refundRequests.filter(
       (r: any) => r.status === 'SUBMITTED' || r.status === 'UNDER_SELLER_REVIEW' || r.status === 'ADMIN_REVIEW'
     );
-    const pendingExposure = pendingRefunds.reduce((sum: number, r: any) => sum + (r.requestedAmount || 0), 0);
-    const totalUnsecuredExposure = Math.max(0, confirmedDebt + pendingExposure - totalReservedBalance);
+    const pendingExposure = pendingRefunds.reduce((sum: number, r: any) => TaxMath.add(sum, r.requestedAmount || 0), 0);
+    const totalUnsecuredExposure = Math.max(
+      0,
+      TaxMath.subtract(TaxMath.add(confirmedDebt, pendingExposure), totalReservedBalance)
+    );
 
     const shouldPauseOrders =
       (confirmedDebt >= thresholds.blockThreshold || totalUnsecuredExposure >= thresholds.maxExposureLimit) &&
@@ -610,6 +613,66 @@ export class SellerFinancialRiskService {
   }
 
   /**
+   * Rechecks every seller in a multi-seller checkout inside the order-write
+   * transaction. The wallet row lock serializes this decision with financial
+   * workflows that also lock the seller balance before changing liabilities.
+   */
+  public static async assertCheckoutEligibleForSellers(tx: any, sellerIds: string[]): Promise<void> {
+    const thresholds = await this.getRiskThresholds();
+    const orderedSellerIds = [...new Set(sellerIds)].sort();
+
+    for (const sellerId of orderedSellerIds) {
+      const lockedBalance = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "SellerBalance" WHERE "sellerId" = ${sellerId} FOR UPDATE
+      `;
+      if (!lockedBalance?.length) {
+        throw new AppError(
+          'تعذر إتمام الطلب لعدم وجود سجل مالي مكتمل لأحد المتاجر المشاركة.',
+          409,
+          'SELLER_FINANCIAL_RECORD_MISSING'
+        );
+      }
+
+      const [seller, risk] = await Promise.all([
+        tx.seller.findUnique({
+          where: { id: sellerId },
+          select: {
+            id: true,
+            isFinanciallyRestricted: true,
+            riskProfile: { select: { newOrdersPaused: true } },
+            financialRestrictions: {
+              where: { status: 'ACTIVE' },
+              select: { restrictionType: true },
+            },
+          },
+        }),
+        this.calculateSellerRiskProfile(sellerId, tx),
+      ]);
+
+      if (!seller) {
+        throw new AppError('أحد المتاجر المشاركة غير متاح حالياً.', 409, 'SELLER_FINANCIAL_RECORD_MISSING');
+      }
+
+      const hasActiveOrderRestriction = seller.financialRestrictions.some(
+        (restriction: { restrictionType: string }) => restriction.restrictionType === 'NEW_ORDERS_PAUSED'
+      );
+      const freshlyRestricted = thresholds.blockingEnabled && risk.shouldPauseOrders;
+      if (
+        seller.isFinanciallyRestricted ||
+        seller.riskProfile?.newOrdersPaused ||
+        hasActiveOrderRestriction ||
+        freshlyRestricted
+      ) {
+        throw new AppError(
+          'أحد المتاجر المشاركة متوقف مالياً عن استقبال طلبات جديدة.',
+          400,
+          'SELLER_NEW_ORDERS_PAUSED'
+        );
+      }
+    }
+  }
+
+  /**
    * Atomic evaluation and application of financial restrictions on a seller.
    */
   public static async evaluateAndApplyRestrictions(
@@ -645,6 +708,8 @@ export class SellerFinancialRiskService {
     const riskData = await this.calculateSellerRiskProfile(sellerId, tx);
 
     let isRestricted = false;
+    let newOrdersPaused = riskData.shouldPauseOrders;
+    let withdrawalsRestricted = riskData.shouldRestrictWithdrawals;
     let restrictionLevel: 'NORMAL' | 'WARNING' | 'CRITICAL' | 'RESTRICTED' = 'NORMAL';
 
     if (
@@ -652,6 +717,8 @@ export class SellerFinancialRiskService {
       thresholds.blockingEnabled
     ) {
       isRestricted = true;
+      newOrdersPaused = true;
+      withdrawalsRestricted = true;
       restrictionLevel = 'RESTRICTED';
 
       await tx.seller.update({
@@ -698,32 +765,51 @@ export class SellerFinancialRiskService {
           metadata: JSON.stringify({ totalRemaining, blockThreshold: thresholds.blockThreshold }),
         },
       });
-    } else if (totalRemaining <= thresholds.unblockThreshold && thresholds.autoUnblockEnabled) {
-      // Auto-unblock if below unblock threshold and no other restriction applies
-      await tx.seller.update({
-        where: { id: sellerId },
-        data: {
-          isFinanciallyRestricted: false,
-          financialRestrictionLevel: totalRemaining >= thresholds.warningThreshold ? 'WARNING' : 'NORMAL',
-          financialRestrictionReason: null,
-          financialRestrictedAt: null,
-        },
-      });
-
+    } else if (
+      totalRemaining < thresholds.unblockThreshold &&
+      thresholds.autoUnblockEnabled &&
+      !riskData.shouldPauseOrders &&
+      !riskData.shouldRestrictWithdrawals
+    ) {
+      // Clear only the automatic debt restrictions. Manual/compliance holds must survive repayment.
       await tx.financialRestriction.updateMany({
-        where: { sellerId, status: 'ACTIVE' },
+        where: {
+          sellerId,
+          status: 'ACTIVE',
+          reasonCode: 'OUTSTANDING_REFUND_DEBT',
+          id: { in: [`RES-ORD-${sellerId}`, `RES-WTH-${sellerId}`] },
+        },
         data: {
           status: 'RELEASED',
           releasedAt: new Date(),
-          releaseReason: `سداد المديونية تلقائياً إلى ما دون حد فك التقييد (${totalRemaining} <= ${thresholds.unblockThreshold} ر.ي)`,
+          releaseReason: `سداد المديونية إلى ما دون حد فك التقييد (${totalRemaining} < ${thresholds.unblockThreshold} ر.ي)`,
+        },
+      });
+
+      const remainingRestrictions = await tx.financialRestriction.findMany({
+        where: { sellerId, status: 'ACTIVE' },
+        select: { restrictionType: true },
+      });
+      isRestricted = remainingRestrictions.length > 0;
+      newOrdersPaused = riskData.shouldPauseOrders || remainingRestrictions.some((r: any) => r.restrictionType === 'NEW_ORDERS_PAUSED');
+      withdrawalsRestricted = riskData.shouldRestrictWithdrawals || remainingRestrictions.some((r: any) => r.restrictionType === 'WITHDRAWAL_PAUSED');
+      restrictionLevel = isRestricted ? 'RESTRICTED' : (totalRemaining >= thresholds.warningThreshold ? 'WARNING' : 'NORMAL');
+
+      await tx.seller.update({
+        where: { id: sellerId },
+        data: {
+          isFinanciallyRestricted: isRestricted,
+          financialRestrictionLevel: restrictionLevel,
+          financialRestrictionReason: isRestricted ? (currentSeller?.financialRestrictionReason || 'تقييد مالي إداري ما زال سارياً') : null,
+          financialRestrictedAt: isRestricted ? new Date() : null,
         },
       });
 
       await tx.sellerRiskProfile.updateMany({
         where: { sellerId },
         data: {
-          newOrdersPaused: false,
-          withdrawalsRestricted: false,
+          newOrdersPaused,
+          withdrawalsRestricted,
         },
       });
 
@@ -734,7 +820,7 @@ export class SellerFinancialRiskService {
       });
 
       // If seller was restricted, trigger automatic unblock events and notifications
-      if (wasRestricted && currentSeller?.userId) {
+      if (wasRestricted && !isRestricted && currentSeller?.userId) {
         try {
           SocketService.get()?.emitToUser(currentSeller.userId, 'seller:account_unblocked', {
             sellerId,
@@ -778,8 +864,8 @@ export class SellerFinancialRiskService {
 
     return {
       isRestricted,
-      newOrdersPaused: riskData.shouldPauseOrders || isRestricted,
-      withdrawalsRestricted: riskData.shouldRestrictWithdrawals || isRestricted,
+      newOrdersPaused: newOrdersPaused || isRestricted,
+      withdrawalsRestricted: withdrawalsRestricted || isRestricted,
       restrictionLevel,
       totalRemainingDebt: totalRemaining,
     };
@@ -897,7 +983,9 @@ export class SellerFinancialRiskService {
     const currency = seller.balance?.currency || 'YER';
 
     // Calculate total reserved balance from active allocations
-    const activeReserves = (seller.reserveAllocations || []).filter((r: any) => r.status === 'RESERVED');
+    const activeReserves = (seller.reserveAllocations || []).filter(
+      (r: any) => ['RESERVED', 'EXTENDED', 'DISPUTED'].includes(r.status)
+    );
     const totalReservedBalance = activeReserves.reduce((sum: number, r: any) => TaxMath.add(sum, r.amount || 0), 0);
 
     // Withdrawable balance is available balance (which is already net of withheld reserve allocations)
@@ -1941,6 +2029,7 @@ export class SellerFinancialRiskService {
     inFlightOrdersCount: number;
     pendingWithdrawalsCount: number;
     pendingSettlementsCount: number;
+    pendingBalance: number;
   }> {
     const standing = await this.getSellerFinancialStanding(sellerId);
 
@@ -1948,7 +2037,12 @@ export class SellerFinancialRiskService {
       prisma.refundRequest.count({
         where: {
           sellerId,
-          status: { in: ['SUBMITTED', 'UNDER_SELLER_REVIEW', 'ADMIN_REVIEW', 'REFUND_PROCESSING'] },
+          status: {
+            notIn: [
+              'REFUND_COMPLETED', 'REFUNDED', 'SELLER_REJECTED', 'ADMIN_REJECTED',
+              'REJECTED', 'EXPIRED', 'CANCELLED', 'CLOSED',
+            ],
+          },
         },
       }),
       prisma.dispute.count({
@@ -1960,7 +2054,13 @@ export class SellerFinancialRiskService {
       prisma.sellerOrder.count({
         where: {
           sellerId,
-          status: { in: ['PENDING', 'CONFIRMED', 'PROCESSING', 'READY_TO_SHIP', 'SHIPPED'] },
+          status: {
+            in: [
+              'PENDING', 'CONFIRMED', 'PROCESSING', 'READY_TO_SHIP', 'SHIPPED',
+              'CANCELLATION_REQUESTED', 'RETURN_REQUESTED', 'RETURN_APPROVED',
+              'REFUND_PENDING',
+            ],
+          },
         },
       }),
       prisma.withdrawal.count({
@@ -1989,8 +2089,8 @@ export class SellerFinancialRiskService {
       reasons.push(`يوجد ${openCodObligations} التزامات دفع عند الاستلام (COD) معلقة يجب تسويتها بالكامل قبل إغلاق الحساب`);
     }
 
-    if (standing.outstandingCommission > 0.01) {
-      reasons.push(`يوجد مديونية مستحقة معلقة بقيمة ${standing.outstandingCommission} ${standing.currency} يجب سدادها أولاً`);
+    if (standing.totalOutstandingLiabilities > 0.01) {
+      reasons.push(`يوجد مديونية مستحقة معلقة بقيمة ${standing.totalOutstandingLiabilities} ${standing.currency} يجب سدادها أولاً`);
     }
 
     if (standing.totalReservedBalance > 0.01) {
@@ -2021,10 +2121,14 @@ export class SellerFinancialRiskService {
       reasons.push(`يوجد رصيد متاح في المحفظة بقيمة ${standing.availableBalance} ${standing.currency} يتطلب التصفية والسحب النهائي قبل إغلاق الحساب`);
     }
 
+    if (standing.pendingBalance > 0.01) {
+      reasons.push(`يوجد رصيد قيد التسوية بقيمة ${standing.pendingBalance} ${standing.currency} يجب تصفيته قبل إغلاق الحساب`);
+    }
+
     return {
       eligible: reasons.length === 0,
       reasons,
-      outstandingDebt: standing.outstandingCommission,
+      outstandingDebt: standing.totalOutstandingLiabilities,
       reservedBalance: standing.totalReservedBalance,
       availableBalance: standing.availableBalance,
       openRefundsCount: openRefunds,
@@ -2032,6 +2136,7 @@ export class SellerFinancialRiskService {
       inFlightOrdersCount: inFlightOrders,
       pendingWithdrawalsCount: pendingWithdrawals,
       pendingSettlementsCount: pendingSettlements,
+      pendingBalance: standing.pendingBalance,
     };
   }
 
@@ -2058,7 +2163,7 @@ export class SellerFinancialRiskService {
         _sum: { outstandingCommission: true },
       }),
       prisma.sellerReserveAllocation.aggregate({
-        where: { status: 'RESERVED' },
+        where: { status: { in: ['RESERVED', 'EXTENDED', 'DISPUTED'] } },
         _sum: { amount: true },
       }),
       prisma.seller.count({
@@ -2167,7 +2272,7 @@ export class SellerFinancialRiskService {
       }),
       // 3. Total active seller reserves
       prisma.sellerReserveAllocation.aggregate({
-        where: { status: 'RESERVED' },
+        where: { status: { in: ['RESERVED', 'EXTENDED', 'DISPUTED'] } },
         _sum: { amount: true },
       }),
       // 4. Active refund execution locks
@@ -2203,7 +2308,7 @@ export class SellerFinancialRiskService {
             select: { remainingAmount: true },
           },
           reserveAllocations: {
-            where: { status: 'RESERVED' },
+            where: { status: { in: ['RESERVED', 'EXTENDED', 'DISPUTED'] } },
             select: { amount: true },
           },
         },

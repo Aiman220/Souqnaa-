@@ -31,9 +31,10 @@ BEGIN
     WHERE "code" = 'SMALL_VEHICLE';
 
     -- 3. Check target UUID status
-    SELECT TRUE, "code" INTO v_target_exists, v_target_code
-    FROM "public"."HeavyVehicleClass"
-    WHERE "id" = v_target_id;
+    SELECT EXISTS(SELECT 1 FROM "public"."HeavyVehicleClass" WHERE "id" = v_target_id) INTO v_target_exists;
+    IF v_target_exists THEN
+        SELECT "code" INTO v_target_code FROM "public"."HeavyVehicleClass" WHERE "id" = v_target_id;
+    END IF;
 
     -- Safety Check E: Multiple corrupted records found
     IF v_corrupt_count > 1 THEN

@@ -1,0 +1,138 @@
+-- Initialize DDL for real PostgreSQL concurrency testing
+
+CREATE TABLE IF NOT EXISTS "SellerOrder" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "orderId" TEXT NOT NULL,
+    "sellerId" TEXT NOT NULL,
+    "sellerOrderNumber" TEXT,
+    "status" TEXT NOT NULL DEFAULT 'DELIVERED',
+    "subtotal" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "deliveryFee" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "commissionAmount" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "sellerPayout" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS "Settlement" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "settlementNumber" TEXT NOT NULL UNIQUE,
+    "sellerId" TEXT NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'PENDING',
+    "netSettlementAmount" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "debtRecoveredAmount" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "payableSettlementAmount" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS "SettlementItem" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "settlementId" TEXT NOT NULL REFERENCES "Settlement"("id") ON DELETE CASCADE,
+    "sellerOrderId" TEXT UNIQUE REFERENCES "SellerOrder"("id") ON DELETE SET NULL,
+    "orderId" TEXT,
+    "orderNumber" TEXT,
+    "orderDate" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "grossSales" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "netSellerAmount" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS "RefundRequest" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "refundNumber" TEXT NOT NULL UNIQUE,
+    "orderId" TEXT NOT NULL,
+    "sellerOrderId" TEXT REFERENCES "SellerOrder"("id") ON DELETE SET NULL,
+    "customerId" TEXT NOT NULL,
+    "sellerId" TEXT NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'SUBMITTED',
+    "requestedAmount" DOUBLE PRECISION NOT NULL,
+    "approvedAmount" DOUBLE PRECISION,
+    "currency" TEXT NOT NULL DEFAULT 'YER',
+    "destination" TEXT DEFAULT 'CUSTOMER_WALLET',
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "resolvedAt" TIMESTAMP(3)
+);
+
+CREATE TABLE IF NOT EXISTS "RefundExecutionLock" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "refundId" TEXT NOT NULL UNIQUE REFERENCES "RefundRequest"("id") ON DELETE CASCADE,
+    "destination" TEXT NOT NULL DEFAULT 'CUSTOMER_WALLET',
+    "status" TEXT NOT NULL DEFAULT 'LOCKED',
+    "lockedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "completedAt" TIMESTAMP(3)
+);
+
+CREATE TABLE IF NOT EXISTS "SellerBalance" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "sellerId" TEXT NOT NULL UNIQUE,
+    "availableBalance" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "pendingBalance" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "withdrawnBalance" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "currency" TEXT NOT NULL DEFAULT 'YER',
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS "SellerTransaction" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "sellerBalanceId" TEXT NOT NULL REFERENCES "SellerBalance"("id") ON DELETE CASCADE,
+    "amount" DOUBLE PRECISION NOT NULL,
+    "type" TEXT NOT NULL,
+    "referenceId" TEXT,
+    "description" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS "SellerOutstanding" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "sellerId" TEXT NOT NULL,
+    "sourceType" TEXT NOT NULL DEFAULT 'REFUND_LIABILITY',
+    "sourceReference" TEXT,
+    "amount" DOUBLE PRECISION NOT NULL,
+    "paidAmount" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "remainingAmount" DOUBLE PRECISION NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'OPEN',
+    "currency" TEXT NOT NULL DEFAULT 'YER',
+    "metadata" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS "CustomerWalletAccount" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "userId" TEXT NOT NULL UNIQUE,
+    "currency" TEXT NOT NULL DEFAULT 'YER',
+    "availableBalance" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "pendingBalance" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS "WalletLedgerEntry" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "walletAccountId" TEXT NOT NULL REFERENCES "CustomerWalletAccount"("id") ON DELETE CASCADE,
+    "type" TEXT NOT NULL DEFAULT 'REFUND',
+    "direction" TEXT NOT NULL DEFAULT 'CREDIT',
+    "amount" DOUBLE PRECISION NOT NULL,
+    "currency" TEXT NOT NULL DEFAULT 'YER',
+    "balanceBefore" DOUBLE PRECISION NOT NULL,
+    "balanceAfter" DOUBLE PRECISION NOT NULL,
+    "referenceId" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS "Notification" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "userId" TEXT NOT NULL,
+    "recipientType" TEXT DEFAULT 'CUSTOMER',
+    "category" TEXT DEFAULT 'REFUND',
+    "priority" TEXT DEFAULT 'HIGH',
+    "titleAr" TEXT NOT NULL,
+    "titleEn" TEXT NOT NULL,
+    "bodyAr" TEXT NOT NULL,
+    "bodyEn" TEXT NOT NULL,
+    "type" TEXT DEFAULT 'SYSTEM',
+    "status" TEXT DEFAULT 'QUEUED',
+    "idempotencyKey" TEXT UNIQUE,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
