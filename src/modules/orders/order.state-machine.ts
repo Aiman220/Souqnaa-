@@ -446,9 +446,9 @@ export class OrderStateMachine {
             },
             select: { amount: true },
           });
-          const priorRefundTotal = priorRefundLedgers.reduce((sum: number, l: any) => sum + (l.amount || 0), 0);
-          const fullOrderPayment = Number(sellerOrder.order.total || 0);
-          const maxRemainingToRefund = Math.max(0, parseFloat((fullOrderPayment - priorRefundTotal).toFixed(2)));
+          const priorRefundTotal = TaxMath.sumExact(priorRefundLedgers.map((l: any) => l.amount || 0)).toNumber();
+          const fullOrderPayment = TaxMath.round(Number(sellerOrder.order.total || 0));
+          const maxRemainingToRefund = Math.max(0, TaxMath.subtract(fullOrderPayment, priorRefundTotal));
 
           let refundAmount = 0;
           if (isSingleSubOrder || allOthersTerminated) {
@@ -462,7 +462,7 @@ export class OrderStateMachine {
             const custDiscount = sellerOrder.voucherDiscountAmount ?? 0;
             const subOrderFullAmount = Math.max(
               0,
-              parseFloat((sellerOrder.subtotal + custDelivery + custTax - custDiscount).toFixed(2))
+              TaxMath.subtract(TaxMath.add(TaxMath.add(sellerOrder.subtotal, custDelivery), custTax), custDiscount)
             );
             refundAmount = Math.min(subOrderFullAmount, maxRemainingToRefund);
           }
@@ -557,7 +557,7 @@ export class OrderStateMachine {
           // Prepaid: Platform holds customer funds, holds 10% reserve for 30 days, moves 90% payout atomically to availableBalance
           const reservePercentage = 0.10;
           const holdingDays = 30;
-          const reserveAmount = payout > 0 ? parseFloat((payout * reservePercentage).toFixed(2)) : 0;
+          const reserveAmount = payout > 0 ? TaxMath.multiply(payout, reservePercentage) : 0;
           const liquidPayout = TaxMath.subtract(payout, reserveAmount);
 
           const bal = await tx.sellerBalance.upsert({
@@ -689,7 +689,7 @@ export class OrderStateMachine {
             if (currentAvailable >= deduction) {
               await tx.sellerBalance.update({
                 where: { sellerId: sellerOrder.sellerId },
-                data: { availableBalance: parseFloat((currentAvailable - deduction).toFixed(2)) },
+                data: { availableBalance: TaxMath.subtract(currentAvailable, deduction) },
               });
               await tx.sellerTransaction.create({
                 data: {
@@ -702,7 +702,7 @@ export class OrderStateMachine {
               });
             } else {
               const availableDeduction = Math.max(0, currentAvailable);
-              const outstandingDebt = parseFloat((deduction - availableDeduction).toFixed(2));
+              const outstandingDebt = TaxMath.subtract(deduction, availableDeduction);
               await tx.sellerBalance.update({
                 where: { sellerId: sellerOrder.sellerId },
                 data: {
@@ -814,9 +814,9 @@ export class OrderStateMachine {
               },
               select: { amount: true },
             });
-            const priorRefundTotal = priorRefundLedgers.reduce((sum: number, l: any) => sum + (l.amount || 0), 0);
-            const fullOrderPayment = Number(sellerOrder.order.total || 0);
-            const maxRemainingToRefund = Math.max(0, parseFloat((fullOrderPayment - priorRefundTotal).toFixed(2)));
+            const priorRefundTotal = TaxMath.sumExact(priorRefundLedgers.map((l: any) => l.amount || 0)).toNumber();
+            const fullOrderPayment = TaxMath.round(Number(sellerOrder.order.total || 0));
+            const maxRemainingToRefund = Math.max(0, TaxMath.subtract(fullOrderPayment, priorRefundTotal));
 
             let retRefundAmt = 0;
             if (isSingleSubOrder || allOthersTerminated) {
@@ -827,7 +827,7 @@ export class OrderStateMachine {
               const custDiscount = sellerOrder.voucherDiscountAmount ?? 0;
               const subOrderFullAmount = Math.max(
                 0,
-                parseFloat((sellerOrder.subtotal + custDelivery + custTax - custDiscount).toFixed(2))
+                TaxMath.subtract(TaxMath.add(TaxMath.add(sellerOrder.subtotal, custDelivery), custTax), custDiscount)
               );
               retRefundAmt = Math.min(subOrderFullAmount, maxRemainingToRefund);
             }
@@ -1428,7 +1428,7 @@ export class OrderStateMachine {
             // Prepaid: Platform holds customer funds, holds 10% reserve for 30 days, move 90% payout atomically to availableBalance
             const reservePercentage = 0.10;
             const holdingDays = 30;
-            const reserveAmount = payout > 0 ? parseFloat((payout * reservePercentage).toFixed(2)) : 0;
+            const reserveAmount = payout > 0 ? TaxMath.multiply(payout, reservePercentage) : 0;
             const liquidPayout = TaxMath.subtract(payout, reserveAmount);
 
             const bal = await tx.sellerBalance.upsert({
@@ -1506,9 +1506,9 @@ export class OrderStateMachine {
             },
             select: { amount: true },
           });
-          const priorRefundTotal = priorRefundLedgers.reduce((sum: number, l: any) => sum + (l.amount || 0), 0);
-          const fullOrderPayment = Number(order.total || 0);
-          const remainingToRefund = Math.max(0, parseFloat((fullOrderPayment - priorRefundTotal).toFixed(2)));
+          const priorRefundTotal = TaxMath.sumExact(priorRefundLedgers.map((l: any) => l.amount || 0)).toNumber();
+          const fullOrderPayment = TaxMath.round(Number(order.total || 0));
+          const remainingToRefund = Math.max(0, TaxMath.subtract(fullOrderPayment, priorRefundTotal));
 
           if (remainingToRefund > 0) {
             await CustomerWalletService.creditForOrderRefund(

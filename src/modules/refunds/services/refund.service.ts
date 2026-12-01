@@ -906,10 +906,11 @@ export class RefundService {
    */
   static async customerAcceptDecision(refundId: string, customerId: string) {
     const updated = await prisma.$transaction(async (tx) => {
-      // Concurrency control: acquire database row lock on the refund record
-      try {
-        await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refundId);
-      } catch (_) {}
+      // A lock failure must abort the decision; it must never degrade to an
+      // unlocked financial execution path.
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "RefundRequest" WHERE "id" = ${refundId} FOR UPDATE
+      `;
 
       const refund = await tx.refundRequest.findUnique({
         where: { id: refundId },
@@ -1217,10 +1218,11 @@ export class RefundService {
     }
 
     const updated = await prisma.$transaction(async (tx) => {
-      // Concurrency control: acquire database row lock on the refund record
-      try {
-        await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refundId);
-      } catch (_) {}
+      // A lock failure must abort the decision; it must never degrade to an
+      // unlocked financial execution path.
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "RefundRequest" WHERE "id" = ${refundId} FOR UPDATE
+      `;
 
       const refund = await tx.refundRequest.findUnique({
         where: { id: refundId },
@@ -1316,7 +1318,7 @@ export class RefundService {
             adminId: adminUserId,
             originalRequestedAmount: refund.requestedAmount,
             approvedAmount: finalApprovedAmount,
-            difference: parseFloat((refund.requestedAmount - finalApprovedAmount).toFixed(2)),
+            difference: TaxMath.subtract(refund.requestedAmount, finalApprovedAmount),
             reason: decisionReason,
           },
         });
@@ -1483,6 +1485,201 @@ export class RefundService {
   }
 
   /**
+   * Synchronizes Payment, SellerOrder, Order, and COD eligibility statuses after refund completion.
+   */
+  private static async syncPostRefundCompletionStatuses(params: {
+    tx: any;
+    refund: any;
+    payment: any;
+    approvedAmount: number;
+    adminUserId?: string;
+    logOrderRefundHistory?: boolean;
+  }): Promise<void> {
+    const { tx, refund, payment, approvedAmount, adminUserId, logOrderRefundHistory } = params;
+
+    const completedRefunds = await tx.refundRequest.findMany({
+      where: {
+        orderId: refund.orderId,
+        status: RefundStatus.REFUND_COMPLETED,
+      },
+      select: { approvedAmount: true },
+    });
+    const totalRefunded = completedRefunds.reduce(
+      (sum: number, r: { approvedAmount: number | null }) => sum + (r.approvedAmount || 0),
+      0
+    );
+    const newPaymentStatus =
+      totalRefunded >= payment.amount - 0.01
+        ? PaymentStatus.REFUNDED
+        : PaymentStatus.PARTIALLY_REFUNDED;
+
+    await tx.payment.update({
+      where: { id: payment.id },
+      data: { status: newPaymentStatus },
+    });
+
+    await CustomerCodEligibilityService.handleRefundCompleted({
+      orderId: refund.orderId,
+      refundApprovedAmount: approvedAmount,
+      totalOrderAmount: payment.amount,
+      isFraudOrDisputed: false,
+      tx,
+    });
+
+    const openStatuses = [
+      RefundStatus.SUBMITTED,
+      RefundStatus.UNDER_SELLER_REVIEW,
+      RefundStatus.REQUESTED,
+      RefundStatus.SELLER_REVIEW,
+      RefundStatus.SELLER_ACCEPTED,
+      RefundStatus.ADMIN_REVIEW,
+      RefundStatus.ADMIN_APPROVED,
+      RefundStatus.REFUND_PENDING,
+      RefundStatus.REFUND_PROCESSING,
+    ];
+
+    if (refund.sellerOrderId) {
+      const suborderItems = await tx.orderItem.findMany({
+        where: { sellerOrderId: refund.sellerOrderId },
+        select: { id: true, quantity: true },
+      });
+
+      const completedItemRefunds = await tx.refundRequestItem.findMany({
+        where: {
+          orderItemId: { in: suborderItems.map((i: any) => i.id) },
+          refundRequest: { status: RefundStatus.REFUND_COMPLETED },
+        },
+        select: { orderItemId: true, quantity: true },
+      });
+
+      const refundedQtyByItem = new Map<string, number>();
+      for (const cir of completedItemRefunds) {
+        refundedQtyByItem.set(cir.orderItemId, (refundedQtyByItem.get(cir.orderItemId) || 0) + cir.quantity);
+      }
+
+      const isFullyRefunded =
+        suborderItems.length > 0 &&
+        suborderItems.every((item: any) => (refundedQtyByItem.get(item.id) || 0) >= item.quantity);
+
+      const targetSuborder = await tx.sellerOrder.findUnique({
+        where: { id: refund.sellerOrderId },
+        select: { id: true, status: true, sellerPayout: true },
+      });
+      const remainingAuthoritativePayout = Math.max(0, Number(targetSuborder?.sellerPayout || 0));
+
+      if (isFullyRefunded && remainingAuthoritativePayout <= 0) {
+        await tx.sellerOrder.update({
+          where: { id: refund.sellerOrderId },
+          data: {
+            status: SellerOrderStatus.REFUNDED,
+            sellerPayout: 0,
+          },
+        });
+      } else if (
+        targetSuborder &&
+        [
+          SellerOrderStatus.RETURN_REQUESTED,
+          SellerOrderStatus.RETURN_APPROVED,
+          SellerOrderStatus.RETURNED,
+          SellerOrderStatus.REFUND_PENDING,
+        ].includes(targetSuborder.status)
+      ) {
+        // Partial refund or unrefunded delivery compensation: restore DELIVERED status
+        // if no other refund request on this suborder remains open, so SettlementEngine
+        // and subsequent partial refunds continue to recognize it as delivered.
+        const remainingOpenForSuborder = await tx.refundRequest.count({
+          where: {
+            sellerOrderId: refund.sellerOrderId,
+            id: { not: refund.id },
+            status: { in: openStatuses },
+          },
+        });
+        if (remainingOpenForSuborder === 0) {
+          await tx.sellerOrder.update({
+            where: { id: refund.sellerOrderId },
+            data: { status: SellerOrderStatus.DELIVERED },
+          });
+        }
+      }
+    }
+
+    const remainingSuborders = await tx.sellerOrder.findMany({
+      where: { orderId: refund.orderId },
+      select: { id: true, status: true },
+    });
+    const allFullyRefunded = remainingSuborders.every((so: any) =>
+      [
+        SellerOrderStatus.REFUNDED,
+        SellerOrderStatus.CANCELLED_BY_CUSTOMER,
+        SellerOrderStatus.CANCELLED_BY_SELLER,
+        SellerOrderStatus.REJECTED_BY_SELLER,
+        SellerOrderStatus.CANCELLED_BY_ADMIN,
+      ].includes(so.status)
+    );
+
+    if (allFullyRefunded || newPaymentStatus === PaymentStatus.REFUNDED) {
+      await tx.order.update({
+        where: { id: refund.orderId },
+        data: { status: OrderStatus.REFUNDED },
+      });
+
+      if (logOrderRefundHistory) {
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId: refund.orderId,
+            sellerOrderId: refund.sellerOrderId || null,
+            fromStatus: 'RETURN_APPROVED',
+            toStatus: 'REFUNDED',
+            status: OrderStatus.REFUNDED,
+            changedBy: adminUserId || refund.customerId,
+            changedByRole: adminUserId ? 'ADMIN' : 'SYSTEM',
+            reason: 'اكتمال الاسترداد المالي وإيداع كامل المبلغ في محفظة العميل',
+            note: `تم استرداد كامل المبلغ إلى محفظة العميل الداخلية وإغلاق دورة الطلب والمرتجع بنجاح`,
+          },
+        });
+      }
+    } else {
+      const parentOrder = await tx.order.findUnique({
+        where: { id: refund.orderId },
+        select: { status: true },
+      });
+      if (
+        parentOrder &&
+        [OrderStatus.RETURN_REQUESTED, OrderStatus.RETURN_APPROVED].includes(parentOrder.status as any)
+      ) {
+        const remainingOpenForOrder = await tx.refundRequest.count({
+          where: {
+            orderId: refund.orderId,
+            id: { not: refund.id },
+            status: { in: openStatuses },
+          },
+        });
+        const anyDelivered = remainingSuborders.some((so: any) => so.status === SellerOrderStatus.DELIVERED);
+        if (remainingOpenForOrder === 0 && anyDelivered) {
+          await tx.order.update({
+            where: { id: refund.orderId },
+            data: { status: OrderStatus.DELIVERED },
+          });
+        }
+      }
+    }
+
+    if (logOrderRefundHistory) {
+      await tx.returnRequest.updateMany({
+        where: {
+          orderId: refund.orderId,
+          status: ReturnRequestStatus.PENDING,
+        },
+        data: {
+          status: ReturnRequestStatus.APPROVED,
+          refundAmount: approvedAmount,
+          resolvedAt: new Date(),
+        },
+      });
+    }
+  }
+
+  /**
    * Internal Execution Coordinator with Concurrency & Double-Execution Lock
    */
   private static async executeFinancialRefundInternal(refund: any, tx: any, adminUserId?: string) {
@@ -1493,13 +1690,12 @@ export class RefundService {
     // Acquired on both RefundRequest and RefundExecutionLock to serialize concurrent executions.
     // In PostgreSQL, any concurrent transaction attempting execution is blocked at the database engine
     // level for the entire duration of the active transaction, preventing dual execution even if long-running.
-    try {
-      await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refund.id);
-    } catch (_) {}
-
-    try {
-      await tx.$executeRawUnsafe(`SELECT id FROM "RefundExecutionLock" WHERE "refundId" = $1 FOR UPDATE`, refund.id);
-    } catch (_) {}
+    await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT "id" FROM "RefundRequest" WHERE "id" = ${refund.id} FOR UPDATE
+    `;
+    await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT "id" FROM "RefundExecutionLock" WHERE "refundId" = ${refund.id} FOR UPDATE
+    `;
 
     // 1. Re-check current status under row lock
     const currentRefund = await tx.refundRequest.findUnique({
@@ -1566,6 +1762,43 @@ export class RefundService {
           lockedAt: new Date(),
         },
       });
+    }
+
+    // 0.5 Authoritative Execution-Time Order Refundable Cap Guard (§2)
+    // Ensures concurrent or direct approvals/executions can never refund more than customer paid.
+    if (refund.orderId) {
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "Order" WHERE "id" = ${refund.orderId} FOR UPDATE
+      `;
+      const orderForCap = await tx.order.findUnique({
+        where: { id: refund.orderId },
+        select: { id: true, total: true, payment: { select: { amount: true } } },
+      });
+      if (orderForCap) {
+        const orderCollectedCap = Number(orderForCap.payment?.amount ?? orderForCap.total ?? 0);
+        const priorCompletedRefunds = await tx.refundRequest.findMany({
+          where: {
+            orderId: refund.orderId,
+            id: { not: refund.id },
+            status: { in: [RefundStatus.REFUND_COMPLETED, RefundStatus.REFUNDED] },
+          },
+          select: { approvedAmount: true, requestedAmount: true },
+        });
+        const totalPriorCompleted = priorCompletedRefunds.reduce(
+          (sum: number, r: { approvedAmount: number | null; requestedAmount: number }) =>
+            TaxMath.add(sum, Number(r.approvedAmount ?? r.requestedAmount ?? 0)),
+          0
+        );
+        const cumulativeTotal = TaxMath.add(totalPriorCompleted, approvedAmount);
+        if (approvedAmount <= 0 || cumulativeTotal > orderCollectedCap + 0.01) {
+          const remainingCap = Math.max(0, TaxMath.subtract(orderCollectedCap, totalPriorCompleted));
+          throw new AppError(
+            `إجمالي مبلغ الاسترداد (${cumulativeTotal}) يتجاوز الحد المتبقي القابل للاسترجاع في هذا الطلب (${remainingCap})`,
+            400,
+            'REFUND_EXCEEDS_ORDER_CAP'
+          );
+        }
+      }
     }
 
     // 1. Authoritative Refund Funding Waterfall Allocation (Priority 1-6)
@@ -1684,138 +1917,22 @@ export class RefundService {
         },
       });
 
-      // 4. Update Payment status with partial vs full refund accuracy
+      // 4. Update Payment, SellerOrder, Order & COD eligibility with partial vs full refund accuracy
       if (refund.orderId) {
         const payment = await tx.payment.findUnique({
           where: { orderId: refund.orderId },
         });
         if (payment) {
-          const completedRefunds = await tx.refundRequest.findMany({
-            where: {
-              orderId: refund.orderId,
-              status: RefundStatus.REFUND_COMPLETED,
-            },
-            select: { approvedAmount: true },
-          });
-          const totalRefunded = completedRefunds.reduce((sum: number, r: { approvedAmount: number | null }) => sum + (r.approvedAmount || 0), 0);
-          const newStatus = totalRefunded >= (payment.amount - 0.01)
-            ? PaymentStatus.REFUNDED
-            : PaymentStatus.PARTIALLY_REFUNDED;
-
-          await tx.payment.update({
-            where: { id: payment.id },
-            data: { status: newStatus },
-          });
-
-          // Recalculate customer COD eligibility on refund completion
-          await CustomerCodEligibilityService.handleRefundCompleted({
-            orderId: refund.orderId,
-            refundApprovedAmount: approvedAmount,
-            totalOrderAmount: payment.amount,
-            isFraudOrDisputed: false,
+          await this.syncPostRefundCompletionStatuses({
             tx,
+            refund,
+            payment,
+            approvedAmount,
+            adminUserId,
+            logOrderRefundHistory: true,
           });
-
-          // Synchronize target sellerOrder with partial vs full refund accuracy
-          if (refund.sellerOrderId) {
-            const suborderItems = await tx.orderItem.findMany({
-              where: { sellerOrderId: refund.sellerOrderId },
-              select: { id: true, quantity: true },
-            });
-
-            const completedItemRefunds = await tx.refundRequestItem.findMany({
-              where: {
-                orderItemId: { in: suborderItems.map((i: any) => i.id) },
-                refundRequest: {
-                  status: RefundStatus.REFUND_COMPLETED,
-                },
-              },
-              select: { orderItemId: true, quantity: true },
-            });
-
-            const refundedQtyByItem = new Map<string, number>();
-            for (const cir of completedItemRefunds) {
-              refundedQtyByItem.set(cir.orderItemId, (refundedQtyByItem.get(cir.orderItemId) || 0) + cir.quantity);
-            }
-
-            const isFullyRefunded =
-              suborderItems.length > 0 &&
-              suborderItems.every((item: any) => (refundedQtyByItem.get(item.id) || 0) >= item.quantity);
-
-            const targetSuborder = await tx.sellerOrder.findUnique({
-              where: { id: refund.sellerOrderId },
-              select: { id: true, sellerPayout: true },
-            });
-            const remainingAuthoritativePayout = Math.max(0, Number(targetSuborder?.sellerPayout || 0));
-
-            // Set status: REFUNDED and zero sellerPayout ONLY when:
-            // 1. All physical cargo items are fully refunded (isFullyRefunded === true), AND
-            // 2. Authoritative remaining seller liability/payout is zero (remainingAuthoritativePayout <= 0).
-            // If the seller is still owed unrefunded delivery compensation or handling fees,
-            // the suborder retains status: DELIVERED and its remaining sellerPayout so SettlementEngine can settle it.
-            if (isFullyRefunded && remainingAuthoritativePayout <= 0) {
-              await tx.sellerOrder.update({
-                where: { id: refund.sellerOrderId },
-                data: {
-                  status: SellerOrderStatus.REFUNDED,
-                  sellerPayout: 0,
-                },
-              });
-            }
-            // Note: On partial refunds (isFullyRefunded === false), sellerOrder retains its current status (e.g. DELIVERED)
-            // and sellerPayout was ALREADY authoritatively deducted by RefundFundingWaterfallService.allocateRefundFunding
-            // under Priority 1. Do NOT perform duplicate subtraction here.
-          }
-
-          // Check if ALL active seller orders of this order are now refunded or terminal
-          const remainingSuborders = await tx.sellerOrder.findMany({
-            where: { orderId: refund.orderId },
-            select: { id: true, status: true },
-          });
-          const allFullyRefunded = remainingSuborders.every((so: any) =>
-            [
-              SellerOrderStatus.REFUNDED,
-              SellerOrderStatus.CANCELLED_BY_CUSTOMER,
-              SellerOrderStatus.CANCELLED_BY_SELLER,
-              SellerOrderStatus.REJECTED_BY_SELLER,
-              SellerOrderStatus.CANCELLED_BY_ADMIN,
-            ].includes(so.status)
-          );
-
-          if (allFullyRefunded || newStatus === PaymentStatus.REFUNDED) {
-            await tx.order.update({
-              where: { id: refund.orderId },
-              data: { status: OrderStatus.REFUNDED },
-            });
-          }
-
-            await tx.returnRequest.updateMany({
-              where: {
-                orderId: refund.orderId,
-                status: ReturnRequestStatus.PENDING,
-              },
-              data: {
-                status: ReturnRequestStatus.APPROVED,
-                refundAmount: approvedAmount,
-                resolvedAt: new Date(),
-              },
-            });
-
-            await tx.orderStatusHistory.create({
-              data: {
-                orderId: refund.orderId,
-                sellerOrderId: refund.sellerOrderId || null,
-                fromStatus: 'RETURN_APPROVED',
-                toStatus: 'REFUNDED',
-                status: OrderStatus.REFUNDED,
-                changedBy: adminUserId || refund.customerId,
-                changedByRole: adminUserId ? 'ADMIN' : 'SYSTEM',
-                reason: 'اكتمال الاسترداد المالي وإيداع كامل المبلغ في محفظة العميل',
-                note: `تم استرداد كامل المبلغ إلى محفظة العميل الداخلية وإغلاق دورة الطلب والمرتجع بنجاح`,
-              },
-            });
-          }
         }
+      }
 
       // 5. Durable outbox notification created inside transaction (§4)
       const notifKey1 = `REFUND_NOTIF_${refund.id}_${refund.customerId}`;
@@ -1967,103 +2084,14 @@ export class RefundService {
 
       // 3. Update payment and order statuses accurately (partial vs full)
       if (refund.orderId && orderPayment) {
-        const completedRefunds = await tx.refundRequest.findMany({
-          where: {
-            orderId: refund.orderId,
-            status: RefundStatus.REFUND_COMPLETED,
-          },
-          select: { approvedAmount: true },
-        });
-        const totalRefunded = completedRefunds.reduce((sum: number, r: { approvedAmount: number | null }) => sum + (r.approvedAmount || 0), 0);
-        const newPaymentStatus = totalRefunded >= (orderPayment.amount - 0.01)
-          ? PaymentStatus.REFUNDED
-          : PaymentStatus.PARTIALLY_REFUNDED;
-
-        await tx.payment.update({
-          where: { id: orderPayment.id },
-          data: { status: newPaymentStatus },
-        });
-
-        // Recalculate customer COD eligibility on refund completion
-        await CustomerCodEligibilityService.handleRefundCompleted({
-          orderId: refund.orderId,
-          refundApprovedAmount: approvedAmount,
-          totalOrderAmount: orderPayment.amount,
-          isFraudOrDisputed: false,
+        await this.syncPostRefundCompletionStatuses({
           tx,
+          refund,
+          payment: orderPayment,
+          approvedAmount,
+          adminUserId,
+          logOrderRefundHistory: false,
         });
-
-        // Synchronize target sellerOrder with partial vs full refund accuracy
-        if (refund.sellerOrderId) {
-          const suborderItems = await tx.orderItem.findMany({
-            where: { sellerOrderId: refund.sellerOrderId },
-            select: { id: true, quantity: true },
-          });
-
-          const completedItemRefunds = await tx.refundRequestItem.findMany({
-            where: {
-              orderItemId: { in: suborderItems.map((i: any) => i.id) },
-              refundRequest: {
-                status: RefundStatus.REFUND_COMPLETED,
-              },
-            },
-            select: { orderItemId: true, quantity: true },
-          });
-
-          const refundedQtyByItem = new Map<string, number>();
-          for (const cir of completedItemRefunds) {
-            refundedQtyByItem.set(cir.orderItemId, (refundedQtyByItem.get(cir.orderItemId) || 0) + cir.quantity);
-          }
-
-          const isFullyRefunded =
-            suborderItems.length > 0 &&
-            suborderItems.every((item: any) => (refundedQtyByItem.get(item.id) || 0) >= item.quantity);
-
-          const targetSuborder = await tx.sellerOrder.findUnique({
-            where: { id: refund.sellerOrderId },
-            select: { id: true, sellerPayout: true },
-          });
-          const remainingAuthoritativePayout = Math.max(0, Number(targetSuborder?.sellerPayout || 0));
-
-          // Set status: REFUNDED and zero sellerPayout ONLY when:
-          // 1. All physical cargo items are fully refunded (isFullyRefunded === true), AND
-          // 2. Authoritative remaining seller liability/payout is zero (remainingAuthoritativePayout <= 0).
-          // If the seller is still owed unrefunded delivery compensation or handling fees,
-          // the suborder retains status: DELIVERED and its remaining sellerPayout so SettlementEngine can settle it.
-          if (isFullyRefunded && remainingAuthoritativePayout <= 0) {
-            await tx.sellerOrder.update({
-              where: { id: refund.sellerOrderId },
-              data: {
-                status: SellerOrderStatus.REFUNDED,
-                sellerPayout: 0,
-              },
-            });
-          }
-          // Note: On partial refunds (isFullyRefunded === false), sellerOrder retains its current status (e.g. DELIVERED)
-          // and sellerPayout was ALREADY authoritatively deducted by RefundFundingWaterfallService.allocateRefundFunding
-          // under Priority 1. Do NOT perform duplicate subtraction here.
-        }
-
-        const remainingSuborders = await tx.sellerOrder.findMany({
-          where: { orderId: refund.orderId },
-          select: { id: true, status: true },
-        });
-        const allFullyRefunded = remainingSuborders.every((so: any) =>
-          [
-            SellerOrderStatus.REFUNDED,
-            SellerOrderStatus.CANCELLED_BY_CUSTOMER,
-            SellerOrderStatus.CANCELLED_BY_SELLER,
-            SellerOrderStatus.REJECTED_BY_SELLER,
-            SellerOrderStatus.CANCELLED_BY_ADMIN,
-          ].includes(so.status)
-        );
-
-        if (allFullyRefunded || newPaymentStatus === PaymentStatus.REFUNDED) {
-          await tx.order.update({
-            where: { id: refund.orderId },
-            data: { status: OrderStatus.REFUNDED },
-          });
-        }
       }
     }
 
@@ -2168,8 +2196,8 @@ export class RefundService {
         })
       : null;
     const commissionRate = seller?.commissionRate ?? 0.10;
-    const commissionReversal = parseFloat((approvedAmount * commissionRate).toFixed(2));
-    const sellerNetDebit = parseFloat((approvedAmount - commissionReversal).toFixed(2));
+    const commissionReversal = TaxMath.multiply(approvedAmount, commissionRate);
+    const sellerNetDebit = TaxMath.subtract(approvedAmount, commissionReversal);
 
     const orderRecord = await tx.order.findUnique({
       where: { id: refund.orderId },
@@ -2189,7 +2217,7 @@ export class RefundService {
 
     if (currentAvailable >= sellerNetDebit) {
       // 1. Seller has sufficient balance -> Deduct in full
-      const newAvailable = parseFloat((currentAvailable - sellerNetDebit).toFixed(2));
+      const newAvailable = TaxMath.subtract(currentAvailable, sellerNetDebit);
       await tx.sellerBalance.update({
         where: { sellerId: refund.sellerId },
         data: {
@@ -2209,7 +2237,7 @@ export class RefundService {
     } else {
       // 2. Seller has insufficient or zero balance -> Deduct available portion down to 0 & Record Outstanding Payment
       const availableDeduction = Math.max(0, currentAvailable);
-      const outstandingDebt = parseFloat((sellerNetDebit - availableDeduction).toFixed(2));
+      const outstandingDebt = TaxMath.subtract(sellerNetDebit, availableDeduction);
 
       await tx.sellerBalance.update({
         where: { sellerId: refund.sellerId },
@@ -2290,15 +2318,5 @@ export class RefundService {
       },
     });
 
-    // Authoritatively re-evaluate seller financial restrictions & risk tiers post-transaction
-    if (refund.sellerId) {
-      setImmediate(async () => {
-        try {
-          await SellerFinancialRiskService.evaluateAndApplyRestrictions(prisma, refund.sellerId);
-        } catch (err) {
-          console.error('[Refund] Error evaluating seller financial restrictions post-refund:', err);
-        }
-      });
-    }
   }
 }

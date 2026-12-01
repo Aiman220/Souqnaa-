@@ -50,6 +50,14 @@ export interface StoreAvailabilityStatus {
 
 export interface QuoteRequest {
   customerAddressId?: string;
+  customerLocation?: {
+    latitude?: number;
+    longitude?: number;
+    areaId?: string;
+    governorate?: string;
+    city?: string;
+    street?: string;
+  };
   isDigitalOnly?: boolean;
   sellerOrders: SellerOrderInput[];
   deliveryMethod?: string;
@@ -92,6 +100,7 @@ export interface FullQuoteResponse {
   storeWarning?: string;
   // Inter-Governorate top-level metadata
   isInterGovernorate?: boolean;
+  destinationAreaId?: string;
   routeKey?: string;
   routeNameAr?: string;
   shippingProvider?: string;
@@ -357,11 +366,26 @@ export class DeliveryQuoteService {
       }
     }
 
-    // 1. Validate customer address
-    const address = await prisma.address.findUnique({
-      where: { id: customerAddressId },
-      include: { city: true },
-    });
+    // 1. Validate customer address or inline guest customerLocation
+    const address = customerAddressId
+      ? await prisma.address.findUnique({
+          where: { id: customerAddressId },
+          include: { city: true },
+        })
+      : request.customerLocation
+        ? ({
+            id: 'guest_location',
+            latitude: request.customerLocation.latitude ?? null,
+            longitude: request.customerLocation.longitude ?? null,
+            street: request.customerLocation.street || '',
+            city: {
+              nameAr: request.customerLocation.city || request.customerLocation.governorate || '',
+              nameEn: request.customerLocation.city || request.customerLocation.governorate || '',
+              latitude: request.customerLocation.latitude ?? null,
+              longitude: request.customerLocation.longitude ?? null,
+            },
+          } as any)
+        : null;
 
     if (!address) {
       throw Object.assign(new Error('Customer address not found'), { statusCode: 404 });
@@ -370,7 +394,7 @@ export class DeliveryQuoteService {
     const isCityDiscoveryEnabled = await RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery');
 
     const customerAreaMatch = supportedAreasService.isAddressSupported(address);
-    let destinationAreaId = requestedDestAreaId || customerAreaMatch.area?.canonicalId;
+    let destinationAreaId = requestedDestAreaId || request.customerLocation?.areaId || customerAreaMatch.area?.canonicalId;
 
     if (!destinationAreaId) {
       if (address.latitude && address.longitude) {
@@ -461,6 +485,16 @@ export class DeliveryQuoteService {
 
     const storesStatusList: StoreAvailabilityStatus[] = [];
 
+    const isSellerOrderDigital = (so: SellerOrderInput) => Boolean(
+      so.isDigital ||
+      (so.heavyItems &&
+        so.heavyItems.length > 0 &&
+        so.heavyItems.every(
+          (it) => it.isDigital || it.fulfillmentType === 'DIGITAL' || it.fulfillmentType === 'NO_PHYSICAL_DELIVERY',
+        ))
+    );
+    const firstPhysicalIndex = sellerOrders.findIndex((so) => !isSellerOrderDigital(so));
+
     const sellerQuotePromises = sellerOrders.map(async (soInput, index) => {
       const {
         sellerId,
@@ -478,10 +512,7 @@ export class DeliveryQuoteService {
 
       // Authoritative Digital Seller Check (§1, §2):
       // If this seller sub-order only contains digital products, delivery fee is strictly zero.
-      const isSellerDigitalOnly = Boolean(
-        soInput.isDigital ||
-        (soInput.heavyItems && soInput.heavyItems.length > 0 && soInput.heavyItems.every((it) => it.isDigital))
-      );
+      const isSellerDigitalOnly = isSellerOrderDigital(soInput);
 
       if (isSellerDigitalOnly) {
         return {
@@ -526,11 +557,13 @@ export class DeliveryQuoteService {
 
       const sellerIsExpress = typeof itemExpress === 'boolean'
         ? itemExpress
-        : (itemDeliveryMethod?.toLowerCase() === 'express' || isExpress);
+        : (Boolean(itemDeliveryMethod?.toLowerCase().includes('express')) || isExpress);
 
       // In mixed orders, filter out digital items so only physical items contribute weight and volume
       const physicalHeavyItems = soInput.heavyItems
-        ? soInput.heavyItems.filter((it) => !it.isDigital)
+        ? soInput.heavyItems.filter(
+            (it) => !it.isDigital && it.fulfillmentType !== 'DIGITAL' && it.fulfillmentType !== 'NO_PHYSICAL_DELIVERY',
+          )
         : undefined;
 
       let effectiveWeightKg = weightKg;
@@ -542,8 +575,8 @@ export class DeliveryQuoteService {
         effectiveWeightKg = physicalWeight;
       }
 
-      // Slot fee applies once per order when scheduling scope is ORDER (prevent multi-seller duplicate charges)
-      const sellerSlotFee = index === 0 ? slotFee : 0;
+      // Slot fee applies once per order to the first physical seller (so mixed digital+physical orders never drop slotFee)
+      const sellerSlotFee = index === firstPhysicalIndex ? slotFee : 0;
 
       const options: DeliveryFeeOptions = {
         isExpress: sellerIsExpress,
@@ -608,7 +641,20 @@ export class DeliveryQuoteService {
     const firstInterQuote = sellerQuotes.find((q) => q.isInterGovernorate);
     const isInterGov = Boolean(firstInterQuote);
 
-    const heavyQuotes = sellerQuotes.filter((q) => q.deliveryMode && q.deliveryMode !== 'STANDARD_PARCEL');
+    const HEAVY_ONLY_MODES = new Set([
+      'HEAVY_LOCAL',
+      'HEAVY_INTER_GOVERNORATE',
+      'OVERSIZED_SPECIAL',
+      'MANUAL_QUOTE',
+    ]);
+    const heavyQuotes = sellerQuotes.filter(
+      (q) =>
+        Boolean(q.isHeavyDelivery) ||
+        (q.deliveryMode != null && HEAVY_ONLY_MODES.has(q.deliveryMode)),
+    );
+    const mediumQuote = sellerQuotes.find(
+      (q) => q.deliveryMode === 'SMALL_VEHICLE_LOCAL' || q.deliveryMode === 'MEDIUM_INTER_GOVERNORATE',
+    );
     const isHeavyDelivery = heavyQuotes.length > 0;
     const firstHeavyQuote = heavyQuotes[0];
     const requiresManualQuote = sellerQuotes.some((q) => q.requiresManualQuote === true || q.deliveryMode === 'MANUAL_QUOTE');
@@ -678,7 +724,7 @@ export class DeliveryQuoteService {
       scheduledAvailable: isScheduledMethodAvailable,
       // Heavy & Bulky Delivery top-level metadata
       isHeavyDelivery,
-      deliveryMode: firstHeavyQuote?.deliveryMode || 'STANDARD_PARCEL',
+      deliveryMode: firstHeavyQuote?.deliveryMode || mediumQuote?.deliveryMode || 'STANDARD_PARCEL',
       quoteType: firstHeavyQuote?.quoteType || (isHeavyDelivery ? 'AUTOMATIC_QUOTE' : undefined),
       quoteReason: firstHeavyQuote?.quoteReason,
       requiresManualQuote,
@@ -705,6 +751,7 @@ export class DeliveryQuoteService {
       digitalShipmentFee: 0,
       // Inter-Governorate top-level metadata
       isInterGovernorate: isInterGov,
+      destinationAreaId: destinationAreaId || undefined,
       routeKey: firstInterQuote?.routeKey,
       routeNameAr: firstInterQuote?.zoneName,
       shippingProvider: firstInterQuote?.shippingProviderName || firstInterQuote?.shippingProviderId,
@@ -718,7 +765,9 @@ export class DeliveryQuoteService {
               isAvailable: !requiresManualQuote,
             },
           ]
-        : (firstInterQuote?.allowedDeliveryMethods || []),
+        : (firstInterQuote?.allowedDeliveryMethods?.length
+            ? firstInterQuote.allowedDeliveryMethods
+            : (mediumQuote?.allowedDeliveryMethods || [])),
       expressSupported: isPureHeavy ? false : (firstInterQuote?.expressSupported ?? false),
       expressSurcharge: firstInterQuote?.expressSurcharge ?? 0,
       carrierCost: firstInterQuote?.carrierCost,

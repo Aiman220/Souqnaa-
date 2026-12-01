@@ -8,7 +8,7 @@
 
 import { prisma } from '../../database/prisma';
 import { AppError } from '../../middleware/error.middleware';
-import { SettlementStatus, SellerOrderStatus, Prisma } from '@prisma/client';
+import { SettlementStatus, SellerOrderStatus, Prisma, WithdrawalStatus } from '@prisma/client';
 import { TaxMath } from '../tax/tax.math';
 import { config } from '../../config';
 import { SellerFinancialRiskService } from '../commission/seller-financial-risk.service';
@@ -225,8 +225,8 @@ export class SettlementEngine {
       ? (riskProfile?.reservePercentage ?? thresholds.baseReservePercentage)
       : 0;
 
-    const reserveAmount = parseFloat((netSettlementAmount * reserveRate).toFixed(2));
-    const availableForDebtRecovery = Math.max(0, netSettlementAmount - reserveAmount);
+    const reserveAmount = TaxMath.multiply(netSettlementAmount, reserveRate);
+    const availableForDebtRecovery = Math.max(0, TaxMath.subtract(netSettlementAmount, reserveAmount));
 
     // 3. Collectible Debt Recovery Calculation
     let debtRecoveredAmount = 0;
@@ -266,11 +266,9 @@ export class SettlementEngine {
             const candidateOrderIds = itemsData.map((item) => item.sellerOrderId);
 
             // Acquire row-level locks on candidate SellerOrders to serialize concurrent settlement/refund executions (§1)
-            try {
-              for (const soId of candidateOrderIds) {
-                await tx.$executeRawUnsafe(`SELECT id FROM "SellerOrder" WHERE id = $1 FOR UPDATE`, soId);
-              }
-            } catch (_) {}
+            for (const soId of candidateOrderIds) {
+              await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "SellerOrder" WHERE "id" = ${soId} FOR UPDATE`;
+            }
 
             const alreadySettledItem = await tx.settlementItem.findFirst({
               where: {
@@ -829,6 +827,35 @@ export class SettlementEngine {
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       });
       const payoutTransactions = sourceTransactions.filter((entry) => entry.type === 'CREDIT');
+      if (payoutTransactions.length > 0) {
+        const payoutPostedAt = payoutTransactions.reduce(
+          (earliest, entry) => entry.createdAt < earliest ? entry.createdAt : earliest,
+          payoutTransactions[0].createdAt,
+        );
+        // Withdrawal rows are not linked directly to settlement payouts. Until
+        // the ledger can prove source-lot attribution, any active or completed
+        // withdrawal created after this payout makes the funds ambiguous. Fail
+        // closed instead of using later credits to reverse an already consumed
+        // payout or creating an unsupported liability.
+        const withdrawalsAfterPayout = await tx.withdrawal.findMany({
+          where: {
+            sellerId: settlement.sellerId,
+            createdAt: { gte: payoutPostedAt },
+            status: {
+              in: [WithdrawalStatus.PENDING, WithdrawalStatus.PROCESSING, WithdrawalStatus.APPROVED, WithdrawalStatus.COMPLETED],
+            },
+          },
+          select: { id: true },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
+        if (withdrawalsAfterPayout.length > 0) {
+          throw new AppError(
+            'توجد حركة سحب نشطة أو مكتملة بعد دفع التسوية؛ أوقف العكس للمطابقة المالية اليدوية.',
+            409,
+            'SETTLEMENT_REVERSAL_WITHDRAWAL_ACTIVITY',
+          );
+        }
+      }
       const debtTransactions = sourceTransactions.filter((entry) => entry.type === 'OUTSTANDING_PAYMENT');
       const debtAllocations = await tx.debtRecoveryAllocation.findMany({
         where: { settlementId: settlement.id, recoveredFrom: 'SETTLEMENT' },

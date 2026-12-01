@@ -15,6 +15,7 @@ import { RefundStateMachine } from '../refund.state-machine';
 import { RefundActorType, RefundStatus, UserRoleType, RefundDestination, ManualTransferStatus, NotificationType } from '@prisma/client';
 import { notificationDispatcher } from '../../notifications/services/notification-dispatcher';
 import { NotificationEventFactory } from '../../notifications/events/domain-events';
+import { parseYERAmount } from '../../../utils/non-negative-money.util';
 
 const router = Router();
 router.use(authenticate);
@@ -484,8 +485,8 @@ router.post(['/:id/admin/adjust', '/:id/partial-approve'], requirePermission('di
     const id = String(req.params.id);
     const { approvedAmount, destination = RefundDestination.CUSTOMER_WALLET, decisionReason, internalNote } = req.body;
 
-    const parsedAmount = parseFloat(approvedAmount);
-    if (isNaN(parsedAmount) || parsedAmount <= 0) {
+    const parsedAmount = parseYERAmount(approvedAmount, 'مبلغ الاسترجاع الجزئي');
+    if (parsedAmount <= 0) {
       throw new AppError('مبلغ الاسترجاع الجزئي غير صالح', 400);
     }
     if (!decisionReason) throw new AppError('سبب وتبرير التعديل أو الموافقة الجزئية مطلوب', 400);
@@ -597,7 +598,7 @@ router.post('/wallet/adjust', requirePermission('finance:payments'), async (req:
     const result = await CustomerWalletService.manualAdjustment({
       adminUserId,
       targetUserId,
-      amount: parseFloat(amount),
+      amount,
       direction,
       reason,
       reference,

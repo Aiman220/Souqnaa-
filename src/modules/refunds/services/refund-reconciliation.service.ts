@@ -1,5 +1,6 @@
 import { prisma } from '../../../database/prisma';
 import { RefundStatus, ManualTransferStatus, WalletTxStatus, WalletTxType } from '@prisma/client';
+import { TaxMath } from '../../tax/tax.math';
 
 export interface ReconciliationAnomaly {
   type:
@@ -186,8 +187,8 @@ export class RefundReconciliationService {
     });
 
     for (const out of allOutstandings) {
-      const expectedRemaining = Math.max(0, parseFloat((out.amount - out.paidAmount).toFixed(2)));
-      const actualRemaining = parseFloat(out.remainingAmount.toFixed(2));
+      const expectedRemaining = Math.max(0, TaxMath.subtract(out.amount, out.paidAmount));
+      const actualRemaining = TaxMath.round(out.remainingAmount);
       if (Math.abs(expectedRemaining - actualRemaining) > 0.05) {
         anomalies.push({
           type: 'SELLER_DEBT_INVARIANT_VIOLATION',

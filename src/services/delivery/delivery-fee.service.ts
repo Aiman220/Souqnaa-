@@ -6,6 +6,7 @@
  *       All authoritative values come from this service.
  */
 
+import crypto from 'crypto';
 import { prisma } from '../../database/prisma';
 import { config } from '../../config';
 import { geoService } from '../geo/geo.service';
@@ -228,13 +229,82 @@ export function allocateShipmentFeeProportionally(
   return allocations;
 }
 
+/**
+ * Multi-Seller Delivery Fee Reconciliation Helper.
+ * Allocates parent Order totalDeliveryFee across participating physical SellerOrders
+ * under policies like COMBINED, MAXIMUM_FEE, or FREE_ABOVE_ORDER_VALUE using integer
+ * largest-remainder units so sum(sellerOrder.deliveryFee) === totalDeliveryFee.
+ */
+export function allocateMultiSellerDeliveryFees(
+  sellerQuotes: Array<{ sellerId: string; deliveryFee: number; isDigital?: boolean }>,
+  totalDeliveryFee: number,
+  policy?: string,
+): Map<string, number> {
+  const result = new Map<string, number>();
+  if (!sellerQuotes || sellerQuotes.length === 0) return result;
+
+  const integerTotal = Math.max(0, Math.round(totalDeliveryFee));
+  const physicalQuotes = sellerQuotes.filter((q) => !q.isDigital);
+
+  for (const q of sellerQuotes) {
+    if (q.isDigital) {
+      result.set(q.sellerId, 0);
+    }
+  }
+
+  if (physicalQuotes.length === 0 || integerTotal === 0) {
+    for (const q of physicalQuotes) {
+      result.set(q.sellerId, 0);
+    }
+    return result;
+  }
+
+  const rawPhysicalSum = physicalQuotes.reduce((sum, q) => sum + Math.max(0, Math.round(q.deliveryFee)), 0);
+  if (policy === 'PER_SELLER' || rawPhysicalSum === integerTotal) {
+    for (const q of physicalQuotes) {
+      result.set(q.sellerId, Math.max(0, Math.round(q.deliveryFee)));
+    }
+    return result;
+  }
+
+  const weights = physicalQuotes.map((q) => Math.max(1, Math.round(q.deliveryFee)));
+  const weightSum = weights.reduce((a, b) => a + b, 0);
+
+  let allocatedSum = 0;
+  const allocated: number[] = weights.map((w) => {
+    const share = Math.floor((w / weightSum) * integerTotal);
+    allocatedSum += share;
+    return share;
+  });
+
+  const remainder = integerTotal - allocatedSum;
+  if (remainder > 0) {
+    const remainders = weights.map((w, idx) => ({
+      idx,
+      frac: ((w / weightSum) * integerTotal) - allocated[idx],
+    }));
+    remainders.sort((a, b) => b.frac - a.frac);
+    for (let i = 0; i < remainder; i++) {
+      allocated[remainders[i % remainders.length].idx] += 1;
+    }
+  }
+
+  physicalQuotes.forEach((q, idx) => {
+    result.set(q.sellerId, allocated[idx]);
+  });
+
+  return result;
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Pricing version — updated whenever admin changes zone prices
 // ──────────────────────────────────────────────────────────────────────────────
 
+let _pricingVersionRevision = 0;
+
 function getPricingVersion(): string {
   const today = new Date().toISOString().slice(0, 10);
-  return `${today}-v1`;
+  return `${today}-v1-${_pricingVersionRevision}`;
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -270,8 +340,9 @@ export function buildCacheKey(
   discountAmount: number = 0,
   originAreaId: string = '',
   itemsFingerprint: string = '',
+  extraFingerprint: string = '',
 ): string {
-  return `${sellerLat.toFixed(4)},${sellerLng.toFixed(4)}|${customerLat.toFixed(4)},${customerLng.toFixed(4)}|orig=${originAreaId}|dest=${destAreaId}|m=${methodCode}|express=${isExpress}|slotFee=${slotFee}|extraSellerFee=${extraSellerFee}|w=${weightKg}|disc=${discountAmount}|items=${itemsFingerprint}|v=${pricingVersion}`;
+  return `${sellerLat.toFixed(4)},${sellerLng.toFixed(4)}|${customerLat.toFixed(4)},${customerLng.toFixed(4)}|orig=${originAreaId}|dest=${destAreaId}|m=${methodCode}|express=${isExpress}|slotFee=${slotFee}|extraSellerFee=${extraSellerFee}|w=${weightKg}|disc=${discountAmount}|items=${itemsFingerprint}|ext=${extraFingerprint}|v=${pricingVersion}`;
 }
 
 function getCached(key: string): DeliveryQuoteResult | null {
@@ -403,7 +474,11 @@ export class DeliveryFeeService {
     // Digital products must NEVER incur shipping or delivery fees, regardless of weight, express, or distance.
     const isDigitalOrder = Boolean(
       options.isDigital ||
-      (options.heavyItems && options.heavyItems.length > 0 && options.heavyItems.every((it) => it.isDigital))
+      (options.heavyItems &&
+        options.heavyItems.length > 0 &&
+        options.heavyItems.every(
+          (it) => it.isDigital || it.fulfillmentType === 'DIGITAL' || it.fulfillmentType === 'NO_PHYSICAL_DELIVERY',
+        ))
     );
 
     if (isDigitalOrder) {
@@ -427,8 +502,11 @@ export class DeliveryFeeService {
       };
     }
 
+    const effectiveRequestedExpress = Boolean(
+      options.isExpress || options.deliveryMethodCode?.toLowerCase().includes('express'),
+    );
     const {
-      isExpress = false,
+      isExpress: _rawIsExpress = false,
       extraSellerFee = 0,
       weightKg = 0,
       weightFeePerKg = 0,
@@ -436,6 +514,7 @@ export class DeliveryFeeService {
       discountAmount = 0,
       discountFundedBy,
     } = options;
+    const isExpress = effectiveRequestedExpress;
 
     // 1.1 Inter-Governorate Route Check
     let originAreaId = options.originAreaId;
@@ -451,8 +530,64 @@ export class DeliveryFeeService {
     }
 
     const itemsFingerprint = options.heavyItems && options.heavyItems.length > 0
-      ? options.heavyItems.map((it) => `${it.productId || ''}:${it.quantity || 1}:${it.weightKg || ''}:${it.lengthCm || ''}x${it.widthCm || ''}x${it.heightCm || ''}:${it.sellingUnit || ''}`).join(';')
+      ? crypto
+          .createHash('sha256')
+          .update(
+            JSON.stringify(
+              options.heavyItems.map((it) => ({
+                id: it.productId || '',
+                qty: it.quantity || 1,
+                w: it.weightKg ?? it.packageWeightKg ?? 0,
+                wu: it.weightUnit || '',
+                l: it.lengthCm ?? it.packageLengthCm ?? 0,
+                wd: it.widthCm ?? it.packageWidthCm ?? 0,
+                h: it.heightCm ?? it.packageHeightCm ?? 0,
+                du: it.dimensionUnit || '',
+                vol: it.volumeCbm ?? 0,
+                u: it.sellingUnit || '',
+                ud: it.unitDimensionsJson || '',
+                pc: it.palletCount ?? 0,
+                pt: it.packagingType || '',
+                dig: Boolean(it.isDigital || it.fulfillmentType === 'DIGITAL' || it.fulfillmentType === 'NO_PHYSICAL_DELIVERY'),
+                ft: it.fulfillmentType || '',
+                fr: Boolean(it.isFragile),
+                ov: Boolean(it.isOversized),
+                fk: Boolean(it.requiresForklift),
+                cr: Boolean(it.requiresCrane),
+                sv: Boolean(it.requiresSpecialVehicle),
+                svt: it.specialVehicleType || '',
+                sh: Boolean(it.isSpecialHandling),
+                hz: Boolean(it.isHazardous),
+                sr: Boolean(it.stackingRestricted || it.doNotStack),
+                tc: it.transportClass || '',
+                srv: it.sellerRequiresVehicle || '',
+                cat: it.categorySlug || '',
+              })),
+            ),
+          )
+          .digest('hex')
+          .slice(0, 16)
       : '';
+
+    const extraFingerprint = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          wfp: weightFeePerKg || 0,
+          l: options.lengthCm || 0,
+          w: options.widthCm || 0,
+          h: options.heightCm || 0,
+          rem: Boolean(options.isRemoteArea),
+          sh: Boolean(options.isSpecialHandling),
+          acc: options.accessSurcharge || 0,
+          dfb: discountFundedBy || '',
+          dig: Boolean(options.isDigital),
+          fbu: options.freightBillingUnit || '',
+          frpu: options.freightRatePerUnit || 0,
+        }),
+      )
+      .digest('hex')
+      .slice(0, 12);
 
     const pricingVersion = getPricingVersion();
     const cacheKey = buildCacheKey(
@@ -470,6 +605,7 @@ export class DeliveryFeeService {
       discountAmount,
       originAreaId || '',
       itemsFingerprint,
+      extraFingerprint,
     );
 
     // Check cache (§30)
@@ -517,15 +653,20 @@ export class DeliveryFeeService {
     // 1.2 Product-Driven Shipment Partitioning & Heavy Cargo Logistics Evaluation (§2 - §6)
     // Filter out any digital items from heavy cargo and weight evaluation
     const physicalHeavyItems = options.heavyItems && options.heavyItems.length > 0
-      ? options.heavyItems.filter((it) => !it.isDigital)
+      ? options.heavyItems.filter(
+          (it) => !it.isDigital && it.fulfillmentType !== 'DIGITAL' && it.fulfillmentType !== 'NO_PHYSICAL_DELIVERY',
+        )
       : undefined;
 
     // Check if shipment has mixed products requiring independent calculation (§14, §15 Scenario D)
+    // Standard + Heavy cargo must always split into independent sub-shipments so standard parcel pricing
+    // and heavy vehicle hire never collapse or duplicate each other. Normal + Medium consolidate safely
+    // into SMALL_VEHICLE unless safety compatibility rules forbid sharing.
     if (physicalHeavyItems && physicalHeavyItems.length > 1) {
       const partition = heavyDeliveryService.partitionShipment(physicalHeavyItems);
-      if (partition.hasMixedShipments && !partition.canConsolidate) {
-        // Incompatible products cannot safely share a vehicle -> split into independent sub-shipments!
-        if (partition.heavyItems.length > 0 && partition.standardItems.length > 0) {
+      const hasStandardAndHeavy = partition.heavyItems.length > 0 && partition.standardItems.length > 0;
+      if (hasStandardAndHeavy || (partition.hasMixedShipments && !partition.canConsolidate)) {
+        if (hasStandardAndHeavy) {
         // 1. Heavy sub-shipment
         let mixedRouteObj: any = null;
         let mixedDistanceKm = distanceKm;
@@ -627,7 +768,7 @@ export class DeliveryFeeService {
         const totalMixedFee = standardResult.deliveryFee + heavyPricing.finalDeliveryFee;
 
         const mixedResult: DeliveryQuoteResult = {
-          deliveryAvailable: standardResult.deliveryAvailable && (heavyPricing.requiresManualQuote || heavyPricing.finalDeliveryFee >= 0),
+          deliveryAvailable: standardResult.deliveryAvailable && !heavyPricing.requiresManualQuote,
           reason: heavyPricing.requiresManualQuote ? (heavyPricing.quoteReason || 'MANUAL_QUOTE_REQUIRED') : standardResult.reason,
           distanceKm,
           durationMinutes: Math.max(standardResult.durationMinutes, isDifferentAreas ? Math.round((distanceKm / 45) * 60) + 15 : durationMinutes),
@@ -645,7 +786,8 @@ export class DeliveryFeeService {
           deliveryFee: totalMixedFee,
           currency,
           pricingVersion,
-          isExpress: false,
+          isExpress: standardResult.isExpress,
+          isHeavyDelivery: true,
           isInterGovernorate: isDifferentAreas,
           deliveryMode: heavyPricing.deliveryMode,
           quoteType: heavyPricing.quoteType,
@@ -839,11 +981,90 @@ export class DeliveryFeeService {
         freightRatePerUnit: options.freightRatePerUnit,
       });
 
+      const isActuallyHeavy = Boolean(
+        cargo.isHeavyOrBulky ||
+        heavyPricing.requiresManualQuote ||
+        (heavyPricing.deliveryMode !== 'SMALL_VEHICLE_LOCAL' && heavyPricing.deliveryMode !== 'MEDIUM_INTER_GOVERNORATE')
+      );
+
+      let mediumSlotFee = 0;
+      let mediumExpressFee = 0;
+      let effectiveMediumIsExpress = false;
+      let resolvedAllowedMethods: Array<{
+        code: string;
+        nameAr: string;
+        nameEn: string;
+        surcharge: number;
+        isAvailable?: boolean;
+      }> = [
+        { code: 'heavy_transport', nameAr: heavyPricing.vehicleNameAr, nameEn: heavyPricing.vehicleNameEn, surcharge: 0, isAvailable: !heavyPricing.requiresManualQuote },
+      ];
+
+      if (!isActuallyHeavy) {
+        const requestedExpress = Boolean(
+          isExpress || options.deliveryMethodCode?.toLowerCase().includes('express'),
+        );
+        mediumSlotFee = slotFee || 0;
+
+        if (isDifferentAreas) {
+          const expressSupported = routeObj?.expressSupported ?? true;
+          effectiveMediumIsExpress = requestedExpress && expressSupported;
+          mediumExpressFee = effectiveMediumIsExpress ? (routeObj?.expressSurcharge ?? 0) : 0;
+          resolvedAllowedMethods = [
+            {
+              code: 'intercity_transport',
+              nameAr: `نقل بين المحافظات (${heavyPricing.vehicleNameAr})`,
+              nameEn: `Inter-Governorate (${heavyPricing.vehicleNameEn})`,
+              surcharge: 0,
+              isAvailable: true,
+            },
+            {
+              code: 'scheduled',
+              nameAr: 'توصيل مجدول',
+              nameEn: 'Scheduled Delivery',
+              surcharge: mediumSlotFee,
+              isAvailable: true,
+            },
+            ...(expressSupported
+              ? [
+                  {
+                    code: 'express',
+                    nameAr: 'توصيل سريع بين المحافظات',
+                    nameEn: 'Inter-Governorate Express',
+                    surcharge: routeObj?.expressSurcharge ?? 0,
+                    isAvailable: true,
+                  },
+                ]
+              : []),
+          ];
+        } else {
+          const settings = await this._getSettings();
+          const expressSupported = Boolean(settings.expressEnabled);
+          effectiveMediumIsExpress = requestedExpress && expressSupported;
+          mediumExpressFee = effectiveMediumIsExpress ? (settings.expressFeeFixed ?? 0) : 0;
+          resolvedAllowedMethods = [
+            { code: 'standard', nameAr: 'توصيل عادي', nameEn: 'Standard Delivery', surcharge: 0, isAvailable: true },
+            { code: 'scheduled', nameAr: 'توصيل مجدول', nameEn: 'Scheduled Delivery', surcharge: mediumSlotFee, isAvailable: true },
+            ...(expressSupported
+              ? [{ code: 'express', nameAr: 'توصيل سريع', nameEn: 'Express Delivery', surcharge: settings.expressFeeFixed ?? 0, isAvailable: true }]
+              : []),
+          ];
+        }
+      }
+
+      const finalVehicleDeliveryFee = isActuallyHeavy
+        ? heavyPricing.finalDeliveryFee
+        : Math.max(0, Math.round(heavyPricing.finalDeliveryFee + mediumSlotFee + mediumExpressFee));
+
       const heavySubShipment: DeliverySubShipment = {
-        id: `sub_hvy_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        shipmentType: 'HEAVY',
-        titleAr: `شحنة النقل الثقيل والخاص (${heavyPricing.vehicleNameAr})`,
-        titleEn: `Heavy & Special Freight (${heavyPricing.vehicleNameEn})`,
+        id: `sub_${isActuallyHeavy ? 'hvy' : 'std'}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        shipmentType: isActuallyHeavy ? 'HEAVY' : 'STANDARD',
+        titleAr: isActuallyHeavy
+          ? `شحنة النقل الثقيل والخاص (${heavyPricing.vehicleNameAr})`
+          : `شحنة متوسطة (${heavyPricing.vehicleNameAr})`,
+        titleEn: isActuallyHeavy
+          ? `Heavy & Special Freight (${heavyPricing.vehicleNameEn})`
+          : `Medium Cargo (${heavyPricing.vehicleNameEn})`,
         items: itemsToAnalyze.map((it) => ({
           productId: it.productId,
           name: it.name,
@@ -853,7 +1074,7 @@ export class DeliveryFeeService {
           isDigital: false,
         })),
         totalWeightKg: cargo.totalActualWeightKg,
-        deliveryFee: heavyPricing.finalDeliveryFee,
+        deliveryFee: finalVehicleDeliveryFee,
         baseFee: heavyPricing.baseFee,
         distanceCharge: heavyPricing.distanceCharge,
         handlingFee: heavyPricing.loadingFee + heavyPricing.unloadingFee + heavyPricing.forkliftFee + heavyPricing.craneFee + heavyPricing.specialHandlingFee,
@@ -870,9 +1091,7 @@ export class DeliveryFeeService {
         utilizationPercent: heavyPricing.utilizationPercent || 0,
         requiresForklift: cargo.requiresForklift,
         requiresCrane: cargo.requiresCrane,
-        allowedDeliveryMethods: [
-          { code: 'heavy_transport', nameAr: heavyPricing.vehicleNameAr, nameEn: heavyPricing.vehicleNameEn, surcharge: 0, isAvailable: !heavyPricing.requiresManualQuote },
-        ],
+        allowedDeliveryMethods: resolvedAllowedMethods,
       };
 
       const heavyResult: DeliveryQuoteResult = {
@@ -888,14 +1107,14 @@ export class DeliveryFeeService {
         distanceCharge: heavyPricing.distanceCharge,
         extraSellerFee: extraSellerFee || 0,
         weightFee: heavyPricing.specialHandlingFee,
-        slotFee,
-        expressFee: 0,
+        slotFee: isActuallyHeavy ? slotFee : mediumSlotFee,
+        expressFee: isActuallyHeavy ? 0 : mediumExpressFee,
         deliveryDiscount: heavyPricing.deliveryDiscount,
         discountFundedBy,
-        deliveryFee: heavyPricing.finalDeliveryFee,
+        deliveryFee: finalVehicleDeliveryFee,
         currency,
         pricingVersion,
-        isExpress: false,
+        isExpress: isActuallyHeavy ? false : effectiveMediumIsExpress,
         isInterGovernorate: isDifferentAreas,
         routeId: isDifferentAreas ? (heavyPricing.routeId || routeObj?.id) : undefined,
         routeKey: isDifferentAreas && originAreaId && destAreaId ? `${originAreaId}:${destAreaId}` : undefined,
@@ -912,8 +1131,8 @@ export class DeliveryFeeService {
         utilizationPercent: heavyPricing.utilizationPercent || 0,
         fixedHireCost: heavyPricing.fixedHireCost,
         productHandlingCost: heavyPricing.productHandlingCost,
-        originalDeliveryFee: heavyPricing.finalDeliveryFee,
-        adjustedDeliveryFee: heavyPricing.finalDeliveryFee,
+        originalDeliveryFee: finalVehicleDeliveryFee,
+        adjustedDeliveryFee: finalVehicleDeliveryFee,
         deliveryFeeRefundAmount: 0,
         loadingFee: heavyPricing.loadingFee,
         unloadingFee: heavyPricing.unloadingFee,
@@ -923,16 +1142,8 @@ export class DeliveryFeeService {
         mandatorySpecialHandlingFee: heavyPricing.mandatorySpecialHandlingFee,
         cargoClassification: cargo.classification,
         cargoDescriptionAr: cargo.cargoDescriptionAr,
-        isHeavyDelivery: cargo.isHeavyOrBulky,
-        allowedDeliveryMethods: [
-          {
-            code: 'heavy_transport',
-            nameAr: heavyPricing.vehicleNameAr,
-            nameEn: heavyPricing.vehicleNameEn,
-            surcharge: 0,
-            isAvailable: !heavyPricing.requiresManualQuote,
-          },
-        ],
+        isHeavyDelivery: isActuallyHeavy,
+        allowedDeliveryMethods: resolvedAllowedMethods,
         hasMixedShipments: false,
         subShipments: [heavySubShipment],
         freightBillingUnit: heavyPricing.freightBillingUnit,
@@ -986,6 +1197,7 @@ export class DeliveryFeeService {
           discountFundedBy,
         });
 
+        const interTotalFee = interPricing.finalDeliveryFee + (slotFee || 0);
         const stdSubShipment: DeliverySubShipment = {
           id: `sub_std_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           shipmentType: 'STANDARD',
@@ -1000,7 +1212,7 @@ export class DeliveryFeeService {
             isDigital: false,
           })),
           totalWeightKg: interPricing.actualWeightKg,
-          deliveryFee: interPricing.finalDeliveryFee,
+          deliveryFee: interTotalFee,
           baseFee: interPricing.routeBaseFee,
           distanceCharge: interPricing.distanceCharge,
           handlingFee: interPricing.weightSurcharge + interPricing.oversizedSurcharge + interPricing.specialHandlingCharge,
@@ -1027,7 +1239,7 @@ export class DeliveryFeeService {
           expressFee: interPricing.expressCharge,
           deliveryDiscount: interPricing.deliveryDiscount,
           discountFundedBy,
-          deliveryFee: interPricing.finalDeliveryFee,
+          deliveryFee: interTotalFee,
           currency,
           pricingVersion: interPricing.pricingVersion,
           isExpress,
@@ -1063,8 +1275,8 @@ export class DeliveryFeeService {
           utilizationPercent: Math.min(100, Math.round(((interPricing.actualWeightKg || 1) / 30.0) * 1000) / 10),
           fixedHireCost: interPricing.routeBaseFee,
           productHandlingCost: (interPricing.weightSurcharge || 0) + (interPricing.oversizedSurcharge || 0) + (interPricing.specialHandlingCharge || 0),
-          originalDeliveryFee: interPricing.finalDeliveryFee,
-          adjustedDeliveryFee: interPricing.finalDeliveryFee,
+          originalDeliveryFee: interTotalFee,
+          adjustedDeliveryFee: interTotalFee,
           deliveryFeeRefundAmount: 0,
           hasMixedShipments: false,
           subShipments: [stdSubShipment],
@@ -1332,6 +1544,7 @@ export class DeliveryFeeService {
   }
 
   clearCache(): void {
+    _pricingVersionRevision += 1;
     _quoteCache.clear();
     _distanceCache.clear();
     this._zonesCache = null;

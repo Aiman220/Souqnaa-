@@ -1,4 +1,5 @@
 import { Response } from 'express';
+import { serializeFinancialPayload } from './exact-money-response.util';
 
 export interface ApiResponse<T = any> {
   success: boolean;
@@ -38,10 +39,14 @@ export class ResponseUtil {
   ): Response {
     const req = (res as any).req;
     const requestId = req?.requestId || req?.headers?.['x-request-id'];
+    const preferExactStrings =
+      req?.headers?.['x-exact-money'] === 'string' ||
+      req?.query?.exactMoney === 'string';
+    const serializedData = serializeFinancialPayload(data, { preferExactStrings });
     const payload: ApiResponse<T> = {
       success: true,
       message,
-      data,
+      data: serializedData,
       meta,
       requestId,
     };

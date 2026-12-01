@@ -196,6 +196,8 @@ export const createApp = (): Application => {
     'If-Modified-Since',
     'Accept-Language',
     'Range',
+    'X-Exact-Money',
+    'x-exact-money',
     // Lowercase variants for strict proxies/browsers
     'cache-control',
     'pragma',

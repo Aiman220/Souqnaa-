@@ -322,9 +322,9 @@ async function runTestSuite() {
     );
 
     // -------------------------------------------------------------------------
-    // TEST 12: Mixed normal + heavy products in single city order
+    // TEST 12: Mixed normal + heavy products split into independent sub-shipments
     // -------------------------------------------------------------------------
-    console.log('\n--- 12. Testing Mixed Normal + Heavy City Delivery Consolidation ---');
+    console.log('\n--- 12. Testing Mixed Normal + Heavy City Delivery Partitioning ---');
     const mixedNormalHeavyOrder = await deliveryFeeService.calculateFee(
       15.3694, 44.1910,
       15.3500, 44.2000,
@@ -335,18 +335,23 @@ async function runTestSuite() {
         ],
       }
     );
+    const mixed12Std = mixedNormalHeavyOrder.subShipments?.find((s) => s.shipmentType === 'STANDARD');
+    const mixed12Hvy = mixedNormalHeavyOrder.subShipments?.find((s) => s.shipmentType === 'HEAVY');
     assert(
       mixedNormalHeavyOrder.deliveryAvailable &&
-      mixedNormalHeavyOrder.transportClass === 'HEAVY' &&
-      mixedNormalHeavyOrder.hasMixedShipments === false,
-      'Compatible normal product safely shares heavy transport vehicle without charging separate motorcycle hire',
-      `Vehicle: ${mixedNormalHeavyOrder.vehicleClass}, Subtotal: ${mixedNormalHeavyOrder.deliveryFee} YER`
+      mixedNormalHeavyOrder.hasMixedShipments === true &&
+      (mixedNormalHeavyOrder.subShipments?.length || 0) === 2 &&
+      Boolean(mixed12Std) &&
+      Boolean(mixed12Hvy) &&
+      mixedNormalHeavyOrder.deliveryFee === (mixed12Std!.deliveryFee + mixed12Hvy!.deliveryFee),
+      'Mixed normal + heavy items partition into separate STANDARD and HEAVY sub-shipments without duplicate fees',
+      `SubShipments: ${mixedNormalHeavyOrder.subShipments?.length}, Total: ${mixedNormalHeavyOrder.deliveryFee} YER`
     );
 
     // -------------------------------------------------------------------------
-    // TEST 13: Mixed medium + heavy products in single city order
+    // TEST 13: Mixed medium + heavy products split into independent sub-shipments
     // -------------------------------------------------------------------------
-    console.log('\n--- 13. Testing Mixed Medium + Heavy City Delivery Consolidation ---');
+    console.log('\n--- 13. Testing Mixed Medium + Heavy City Delivery Partitioning ---');
     const mixedMediumHeavyOrder = await deliveryFeeService.calculateFee(
       15.3694, 44.1910,
       15.3500, 44.2000,
@@ -357,12 +362,17 @@ async function runTestSuite() {
         ],
       }
     );
+    const mixed13Std = mixedMediumHeavyOrder.subShipments?.find((s) => s.shipmentType === 'STANDARD');
+    const mixed13Hvy = mixedMediumHeavyOrder.subShipments?.find((s) => s.shipmentType === 'HEAVY');
     assert(
       mixedMediumHeavyOrder.deliveryAvailable &&
-      mixedMediumHeavyOrder.transportClass === 'HEAVY' &&
-      mixedMediumHeavyOrder.hasMixedShipments === false,
-      'Compatible medium product shares heavy truck payload without duplicate vehicle hire fees',
-      `Vehicle: ${mixedMediumHeavyOrder.vehicleClass}, Trips: ${mixedMediumHeavyOrder.tripsCount}`
+      mixedMediumHeavyOrder.hasMixedShipments === true &&
+      (mixedMediumHeavyOrder.subShipments?.length || 0) === 2 &&
+      Boolean(mixed13Std) &&
+      Boolean(mixed13Hvy) &&
+      mixedMediumHeavyOrder.deliveryFee === (mixed13Std!.deliveryFee + mixed13Hvy!.deliveryFee),
+      'Mixed medium + heavy items partition cleanly into independent sub-shipments with exact total reconciliation',
+      `SubShipments: ${mixedMediumHeavyOrder.subShipments?.length}, Total: ${mixedMediumHeavyOrder.deliveryFee} YER`
     );
 
     // -------------------------------------------------------------------------

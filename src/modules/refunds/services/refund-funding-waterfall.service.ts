@@ -199,14 +199,12 @@ export class RefundFundingWaterfallService {
     }
 
     // Row-level lock on SellerBalance table
-    try {
-      await tx.$executeRaw`
-        SELECT "id", "availableBalance"
-        FROM "SellerBalance"
-        WHERE "id" = ${sellerBalance.id}
-        FOR UPDATE
-      `;
-    } catch (_) {}
+    await tx.$queryRaw<Array<{ id: string; availableBalance: number }>>`
+      SELECT "id", "availableBalance"
+      FROM "SellerBalance"
+      WHERE "id" = ${sellerBalance.id}
+      FOR UPDATE
+    `;
 
     // Re-read authoritative locked balance
     const lockedBalanceRecord = await tx.sellerBalance.findUnique({
@@ -219,12 +217,20 @@ export class RefundFundingWaterfallService {
     let sellerFundedAmount = 0;
     const fundingSources: FundingAllocationItem[] = [];
 
-    // Priority 1: Seller's Unsettled Delivered Proceeds (delivered orders pending settlement)
+    // Priority 1: Seller's Unsettled Delivered Proceeds (delivered orders pending settlement, including active return/refund flow)
     const unsettledSuborder = await tx.sellerOrder.findFirst({
       where: {
         orderId,
         sellerId,
-        status: SellerOrderStatus.DELIVERED,
+        status: {
+          in: [
+            SellerOrderStatus.DELIVERED,
+            SellerOrderStatus.RETURN_REQUESTED,
+            SellerOrderStatus.RETURN_APPROVED,
+            SellerOrderStatus.RETURNED,
+            SellerOrderStatus.REFUND_PENDING,
+          ],
+        },
         settlementItems: { none: {} },
       },
     });
@@ -468,6 +474,46 @@ export class RefundFundingWaterfallService {
       where: { refundRequestId: refundId },
     });
 
+    const snapshotContext = await tx.order.findUnique({
+      where: { id: orderId },
+      select: {
+        total: true,
+        status: true,
+        payment: { select: { method: true, status: true } },
+        sellerOrders: {
+          where: { sellerId },
+          select: {
+            subtotal: true,
+            customerDeliveryCharge: true,
+            deliveryFee: true,
+            taxAmount: true,
+            voucherDiscountAmount: true,
+            status: true,
+          },
+        },
+      },
+    });
+    if (!snapshotContext) throw new AppError('الطلب غير موجود', 404);
+    const sourceSellerOrder = snapshotContext.sellerOrders[0];
+    if (!sourceSellerOrder) throw new AppError('لا يوجد طلب فرعي للبائع المرتبط بالاسترجاع', 409);
+
+    const storedCustomerDeliveryCharge = new Prisma.Decimal(String(sourceSellerOrder.customerDeliveryCharge || 0));
+    const legacyDeliveryFee = new Prisma.Decimal(String(sourceSellerOrder.deliveryFee || 0));
+    const sellerDeliveryCharge = storedCustomerDeliveryCharge.greaterThan(0) || legacyDeliveryFee.lessThanOrEqualTo(0)
+      ? storedCustomerDeliveryCharge
+      : legacyDeliveryFee;
+    const sellerCollected = new Prisma.Decimal(String(sourceSellerOrder.subtotal || 0))
+      .plus(sellerDeliveryCharge)
+      .plus(new Prisma.Decimal(String(sourceSellerOrder.taxAmount || 0)))
+      .minus(new Prisma.Decimal(String(sourceSellerOrder.voucherDiscountAmount || 0)))
+      .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+    const collectedForSeller = sellerCollected.greaterThan(0) && (
+      (snapshotContext.payment?.method === 'CASH_ON_DELIVERY' &&
+        (sourceSellerOrder.status === SellerOrderStatus.DELIVERED || snapshotContext.status === 'DELIVERED')) ||
+      (snapshotContext.payment?.method !== 'CASH_ON_DELIVERY' &&
+        (snapshotContext.payment?.status === 'PAID' || snapshotContext.payment?.status === 'PARTIALLY_REFUNDED'))
+    ) ? sellerCollected : new Prisma.Decimal(0);
+
     const waterfallData = {
       sellerFundedAmount,
       marketplaceFundedAmount,
@@ -508,8 +554,8 @@ export class RefundFundingWaterfallService {
       await tx.refundSnapshot.create({
         data: {
           refundRequestId: refundId,
-          originalOrderAmount: approvedAmount,
-          originalPaidAmount: approvedAmount,
+          originalOrderAmount: snapshotContext.total,
+          originalPaidAmount: collectedForSeller.toNumber(),
           requestedAmount: approvedAmount,
           approvedAmount,
           commissionAmount: commissionReversalAmount,
@@ -522,14 +568,10 @@ export class RefundFundingWaterfallService {
       });
     }
 
-    // Authoritative re-evaluation of seller risk status and restrictions
-    setImmediate(async () => {
-      try {
-        await SellerFinancialRiskService.evaluateAndApplyRestrictions(prisma, sellerId);
-      } catch (err) {
-        console.error('[RefundFundingWaterfall] Error re-evaluating seller restrictions:', err);
-      }
-    });
+    // Reconcile risk and outstanding-balance snapshots in the same transaction
+    // as the refund liability. Deferring this write can race the caller's commit
+    // and overwrite a newly created liability with a stale zero total.
+    await SellerFinancialRiskService.evaluateAndApplyRestrictions(tx, sellerId);
 
     return {
       refundId,

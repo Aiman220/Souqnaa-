@@ -130,7 +130,7 @@ export class SellerReconciliationService {
           severity: driftOutstanding > 1000 ? 'HIGH' : 'MEDIUM',
           expectedAmount: sumOutstandings,
           actualAmount: balanceOutstanding,
-          discrepancy: parseFloat((balanceOutstanding - sumOutstandings).toFixed(2)),
+          discrepancy: TaxMath.subtract(balanceOutstanding, sumOutstandings),
           description: `عدم تطابق بين مجموع مطالبات المديونية المفتوحة (${sumOutstandings} ر.ي) ورصيد المديونية المسجل بالمحفظة (${balanceOutstanding} ر.ي)`,
         });
       }
@@ -155,7 +155,7 @@ export class SellerReconciliationService {
           severity: driftReserves > 1000 ? 'HIGH' : 'LOW',
           expectedAmount: sumReserves,
           actualAmount: profileReserved,
-          discrepancy: parseFloat((profileReserved - sumReserves).toFixed(2)),
+          discrepancy: TaxMath.subtract(profileReserved, sumReserves),
           description: `عدم تطابق بين مجموع الاحتياطيات المحجوزة (${sumReserves} ر.ي) ومسجل ملف المخاطر (${profileReserved} ر.ي)`,
         });
       }
@@ -193,9 +193,9 @@ export class SellerReconciliationService {
             entityType: 'WALLET_LEDGER',
             entityId: seller.balance.id,
             severity: driftLedger > 1000 ? 'HIGH' : 'MEDIUM',
-            expectedAmount: parseFloat(ledgerNet.toFixed(2)),
-            actualAmount: parseFloat(available.toFixed(2)),
-            discrepancy: parseFloat((available - ledgerNet).toFixed(2)),
+            expectedAmount: TaxMath.round(ledgerNet),
+            actualAmount: TaxMath.round(available),
+            discrepancy: TaxMath.subtract(available, ledgerNet),
             description: `انحراف بين رصيد المحفظة المسجل (${available} ر.ي) وصافي حركة قيود الأستاذ العام (${ledgerNet.toFixed(2)} ر.ي)`,
           });
         }
@@ -330,10 +330,10 @@ export class SellerReconciliationService {
           if (cod.status !== 'REVERSED') {
             const expectedOutstanding = Math.max(
               0,
-              parseFloat((cod.obligationAmount - cod.walletDeduction - cod.verifiedPaymentAmount).toFixed(2))
+              TaxMath.subtract(TaxMath.subtract(cod.obligationAmount, cod.walletDeduction), cod.verifiedPaymentAmount)
             );
-            const actualOutstanding = parseFloat((cod.outstandingAmount || 0).toFixed(2));
-            const driftCod = Math.abs(expectedOutstanding - actualOutstanding);
+            const actualOutstanding = TaxMath.round(cod.outstandingAmount || 0);
+            const driftCod = Math.abs(TaxMath.subtract(expectedOutstanding, actualOutstanding));
 
             if (driftCod > 0.05) {
               exceptions.push({
@@ -343,7 +343,7 @@ export class SellerReconciliationService {
                 severity: driftCod > 1000 ? 'HIGH' : 'MEDIUM',
                 expectedAmount: expectedOutstanding,
                 actualAmount: actualOutstanding,
-                discrepancy: parseFloat((actualOutstanding - expectedOutstanding).toFixed(2)),
+                discrepancy: TaxMath.subtract(actualOutstanding, expectedOutstanding),
                 description: `عدم تطابق في معادلة رصيد التزام COD [${cod.obligationNumber}]: المتوقع (${expectedOutstanding} ر.ي) والمسجل (${actualOutstanding} ر.ي)`,
               });
             }

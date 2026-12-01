@@ -232,7 +232,47 @@ router.post('/quote', authenticate, async (req: Request, res: Response, next: Ne
       ? req.body.sellerDeliveryMethods
       : {};
 
-    const userCart = req.user?.userId
+    // Collect explicit product IDs from sellerOrders and buyNowItem BEFORE digital check
+    // so BUY_NOW / explicit item quotes are completely isolated from the persistent cart!
+    const explicitProductIds: string[] = [];
+    for (const so of sellerOrders) {
+      if (Array.isArray(so.items)) {
+        for (const it of so.items) {
+          if (it.productId) explicitProductIds.push(String(it.productId));
+        }
+      }
+      if (Array.isArray(so.heavyItems)) {
+        for (const it of so.heavyItems) {
+          if (it.productId) explicitProductIds.push(String(it.productId));
+        }
+      }
+    }
+    if (req.body.buyNowItem?.productId) {
+      explicitProductIds.push(String(req.body.buyNowItem.productId));
+    }
+    if (req.body.productId) {
+      explicitProductIds.push(String(req.body.productId));
+    }
+
+    const hasExplicitItemsRequest = Boolean(
+      req.body.buyNowItem?.productId ||
+      req.body.productId ||
+      sellerOrders.some(
+        (so: any) =>
+          (Array.isArray(so.items) && so.items.length > 0) ||
+          (Array.isArray(so.heavyItems) && so.heavyItems.length > 0),
+      ),
+    );
+
+    const fetchedProducts = explicitProductIds.length > 0
+      ? await prisma.product.findMany({
+          where: { id: { in: Array.from(new Set(explicitProductIds)) } },
+          include: { category: true, store: true },
+        })
+      : [];
+    const productMap = new Map(fetchedProducts.map((p) => [p.id, p]));
+
+    const userCart = (!hasExplicitItemsRequest && req.user?.userId)
       ? await prisma.cart.findUnique({
           where: { userId: req.user.userId },
           include: {
@@ -245,22 +285,38 @@ router.post('/quote', authenticate, async (req: Request, res: Response, next: Ne
         })
       : null;
 
+    const isDigitalFulfillment = (ft?: string | null) =>
+      ft === 'DIGITAL' || ft === 'NO_PHYSICAL_DELIVERY';
+
     // Authoritative Server-Side Digital Classification (§4)
-    if (userCart && userCart.items.length > 0) {
+    if (hasExplicitItemsRequest) {
+      // Strictly evaluate BUY_NOW / explicit items without reading userCart
+      if (req.body.buyNowItem?.productId) {
+        const prod = productMap.get(String(req.body.buyNowItem.productId));
+        isDigitalOnly = prod ? isDigitalFulfillment(prod.fulfillmentType) : isDigitalFulfillment(req.body.buyNowItem.fulfillmentType);
+      } else if (req.body.productId) {
+        const prod = productMap.get(String(req.body.productId));
+        isDigitalOnly = prod ? isDigitalFulfillment(prod.fulfillmentType) : isDigitalOnly;
+      } else {
+        const allExplicitDigital = sellerOrders.every((so: any) => {
+          if (so.isDigital) return true;
+          const itemsList = Array.isArray(so.items) && so.items.length > 0
+            ? so.items
+            : (Array.isArray(so.heavyItems) ? so.heavyItems : []);
+          if (itemsList.length === 0) return false;
+          return itemsList.every((it: any) => {
+            if (it.isDigital || isDigitalFulfillment(it.fulfillmentType)) return true;
+            const prod = it.productId ? productMap.get(String(it.productId)) : undefined;
+            return prod ? isDigitalFulfillment(prod.fulfillmentType) : false;
+          });
+        });
+        isDigitalOnly = allExplicitDigital;
+      }
+    } else if (userCart && userCart.items.length > 0) {
       const hasPhysicalInCart = userCart.items.some(
-        (it) => it.product?.fulfillmentType !== 'DIGITAL'
+        (it) => !isDigitalFulfillment(it.product?.fulfillmentType),
       );
       if (!hasPhysicalInCart) {
-        isDigitalOnly = true;
-      }
-    }
-
-    if (req.body.productId) {
-      const prod = await prisma.product.findUnique({
-        where: { id: String(req.body.productId) },
-        select: { fulfillmentType: true },
-      });
-      if (prod?.fulfillmentType === 'DIGITAL') {
         isDigitalOnly = true;
       }
     }
@@ -275,35 +331,11 @@ router.post('/quote', authenticate, async (req: Request, res: Response, next: Ne
       if (!address) throw new AppError('Address not found or does not belong to you', 404);
     }
 
-    // Collect explicit product IDs from sellerOrders and buyNowItem
-    const explicitProductIds: string[] = [];
-    for (const so of sellerOrders) {
-      if (Array.isArray(so.items)) {
-        for (const it of so.items) {
-          if (it.productId) explicitProductIds.push(String(it.productId));
-        }
-      }
-    }
-    if (req.body.buyNowItem?.productId) {
-      explicitProductIds.push(String(req.body.buyNowItem.productId));
-    }
-    if (req.body.productId) {
-      explicitProductIds.push(String(req.body.productId));
-    }
-
-    const fetchedProducts = explicitProductIds.length > 0
-      ? await prisma.product.findMany({
-          where: { id: { in: Array.from(new Set(explicitProductIds)) } },
-          include: { category: true, store: true },
-        })
-      : [];
-    const productMap = new Map(fetchedProducts.map((p) => [p.id, p]));
-
     const enrichedSellerOrders = sellerOrders.map((so: any) => {
       const customMethod = so.deliveryMethod || rawSellerMethodOverrides[so.sellerId] || (so.storeId ? rawSellerMethodOverrides[so.storeId] : undefined);
       const isSellerExpress = typeof so.isExpress === 'boolean'
         ? so.isExpress
-        : (customMethod?.toLowerCase() === 'express' || customMethod?.toLowerCase() === 'inter_governorate_express' || isExpress);
+        : (Boolean(customMethod?.toLowerCase().includes('express')) || isExpress);
 
       let isSellerDigital = Boolean(so.isDigital);
       let heavyItems = so.heavyItems;
@@ -337,7 +369,7 @@ router.post('/quote', authenticate, async (req: Request, res: Response, next: Ne
             categorySlug: prod?.category?.slug ?? null,
             categoryNameAr: prod?.category?.nameAr ?? null,
             categoryNameEn: prod?.category?.nameEn ?? null,
-            isDigital: prod?.fulfillmentType === 'DIGITAL' || it.fulfillmentType === 'DIGITAL',
+            isDigital: isDigitalFulfillment(prod?.fulfillmentType) || isDigitalFulfillment(it.fulfillmentType) || Boolean(it.isDigital),
           };
         });
       }
@@ -370,10 +402,10 @@ router.post('/quote', authenticate, async (req: Request, res: Response, next: Ne
             specialVehicleType: prod.specialVehicleType ?? null,
             loadingRequirements: prod.loadingRequirements ?? null,
             unloadingRequirements: prod.unloadingRequirements ?? null,
-            categorySlug: prod.category?.slug ?? null,
-            categoryNameAr: prod.category?.nameAr ?? null,
-            categoryNameEn: prod.category?.nameEn ?? null,
-            isDigital: prod.fulfillmentType === 'DIGITAL',
+            categorySlug: prod?.category?.slug ?? null,
+            categoryNameAr: prod?.category?.nameAr ?? null,
+            categoryNameEn: prod?.category?.nameEn ?? null,
+            isDigital: isDigitalFulfillment(prod.fulfillmentType),
           }];
         }
       }
@@ -388,7 +420,7 @@ router.post('/quote', authenticate, async (req: Request, res: Response, next: Ne
         }
         if (storeCartItems.length > 0) {
           const sellerHasPhysical = storeCartItems.some(
-            (it) => it.product?.fulfillmentType !== 'DIGITAL'
+            (it) => !isDigitalFulfillment(it.product?.fulfillmentType)
           );
           if (!sellerHasPhysical) {
             isSellerDigital = true;
@@ -420,7 +452,7 @@ router.post('/quote', authenticate, async (req: Request, res: Response, next: Ne
             categorySlug: it.product?.category?.slug ?? null,
             categoryNameAr: it.product?.category?.nameAr ?? null,
             categoryNameEn: it.product?.category?.nameEn ?? null,
-            isDigital: it.product?.fulfillmentType === 'DIGITAL',
+            isDigital: isDigitalFulfillment(it.product?.fulfillmentType),
           }));
         }
       }

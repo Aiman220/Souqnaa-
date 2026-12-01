@@ -9,6 +9,7 @@ import { SocketService } from '../../services/websocket/socket.service';
 import { remoteConfigService } from '../remote-config/remote-config.service';
 import { financialLimiter } from '../../middleware/rate-limiter.middleware';
 import { requireIntegrity } from '../integrity/integrity.middleware'; // AR-2.5
+import { parseYERAmount } from '../../utils/non-negative-money.util';
 
 const router = Router();
 router.use(authenticate);
@@ -240,9 +241,9 @@ router.post('/withdraw', financialLimiter, requireIntegrity('WALLET_WITHDRAWAL')
     const userId = req.user!.userId;
     const { savedWalletId, amount } = req.body;
     if (!savedWalletId) throw new AppError('يرجى تحديد المحفظة الرقمية المراد السحب إليها', 400);
-    if (!amount || isNaN(Number(amount))) throw new AppError('يرجى إدخال مبلغ صحيح', 400);
+    const parsedAmount = parseYERAmount(amount, 'مبلغ السحب');
     const result = await CustomerWalletService.requestWithdrawal({
-      userId, savedWalletId, amount: parseFloat(String(amount)),
+      userId, savedWalletId, amount: parsedAmount,
     });
 
     SocketService.get()?.emitToUser(userId, 'customer:withdrawal_created', result);
@@ -305,8 +306,8 @@ router.post('/deposits', financialLimiter, async (req: Request, res: Response, n
     const userId = req.user!.userId;
     const { amount, walletProvider, transferReference, proofImageUrl, senderName, senderPhone } = req.body;
 
-    const parsedAmount = parseFloat(String(amount));
-    if (!parsedAmount || isNaN(parsedAmount) || parsedAmount < 500) {
+    const parsedAmount = parseYERAmount(amount, 'مبلغ الشحن');
+    if (parsedAmount < 500) {
       throw new AppError('الحد الأدنى لطلب الشحن هو 500 ريال يمني', 400);
     }
     if (!walletProvider || typeof walletProvider !== 'string') {

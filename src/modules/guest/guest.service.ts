@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import { prisma } from '../../database/prisma';
 import { config } from '../../config';
 import { AppError } from '../../middleware/error.middleware';
+import { deliveryQuoteService } from '../../services/delivery/delivery-quote.service';
+import { supportedAreasService } from '../locations/supported-areas.service';
 import {
   GuestSessionInfo,
   GuestCartValidationRequest,
@@ -347,27 +349,122 @@ export class GuestService {
       throw new AppError('سلة المشتريات فارغة أو تحتوي على منتجات غير متاحة', 400);
     }
 
-    // 4. Delivery Calculation via SOUQNAA delivery rules
-    const baseDeliveryPerStore = config.marketplace.baseDeliveryFee;
-    const expressSurcharge = isExpress ? config.marketplace.expressFeeFixed : 0;
-    let totalCalculatedFee = (baseDeliveryPerStore * cartValidation.stores.length) + expressSurcharge;
+    // 4. Authoritative Delivery Calculation via centralized SOUQNAA deliveryQuoteService
+    const productIds = Array.from(
+      new Set(cartValidation.stores.flatMap((sg) => sg.items.map((it) => it.productId))),
+    );
+    const productRecords = productIds.length > 0
+      ? await prisma.product.findMany({
+          where: { id: { in: productIds } },
+          include: { category: true, store: true },
+        })
+      : [];
+    const prodMap = new Map(productRecords.map((p) => [p.id, p]));
 
-    // Slot fee if scheduled
-    let slotFee = 0;
-    if (deliveryScheduleType === 'SCHEDULED' && deliveryTimeSlotId) {
-      const slot = await prisma.deliveryTimeSlot.findUnique({
-        where: { id: deliveryTimeSlotId },
+    const isDigitalFulfillment = (ft?: string | null) =>
+      ft === 'DIGITAL' || ft === 'NO_PHYSICAL_DELIVERY';
+
+    const resolvedDestAreaId =
+      request.destinationAreaId ||
+      address.cityId ||
+      supportedAreasService.matchSupportedArea(`${address.governorate || ''} ${address.city || ''}`).area?.canonicalId;
+
+    const sellerOrders = cartValidation.stores.map((sg) => {
+      const heavyItems = sg.items.map((it) => {
+        const prod = prodMap.get(it.productId);
+        return {
+          productId: it.productId,
+          name: it.productNameAr || it.productName,
+          quantity: it.quantity || 1,
+          weightKg: prod?.weight ?? null,
+          lengthCm: prod?.lengthCm ?? null,
+          widthCm: prod?.widthCm ?? null,
+          heightCm: prod?.heightCm ?? null,
+          packageWeightKg: prod?.packageWeightKg ?? null,
+          packageLengthCm: prod?.packageLengthCm ?? null,
+          packageWidthCm: prod?.packageWidthCm ?? null,
+          packageHeightCm: prod?.packageHeightCm ?? null,
+          sellingUnit: prod?.sellingUnit ?? null,
+          unitDimensionsJson: prod?.unitDimensionsJson ?? null,
+          palletCount: prod?.palletCount ?? null,
+          packagingType: prod?.packagingType ?? null,
+          isFragile: prod?.isFragile ?? false,
+          isOversized: prod?.isOversized ?? false,
+          requiresForklift: prod?.requiresForklift ?? false,
+          requiresCrane: prod?.requiresCrane ?? false,
+          requiresSpecialVehicle: prod?.requiresSpecialVehicle ?? false,
+          specialVehicleType: prod?.specialVehicleType ?? null,
+          loadingRequirements: prod?.loadingRequirements ?? null,
+          unloadingRequirements: prod?.unloadingRequirements ?? null,
+          categorySlug: prod?.category?.slug ?? null,
+          categoryNameAr: prod?.category?.nameAr ?? null,
+          categoryNameEn: prod?.category?.nameEn ?? null,
+          isDigital: isDigitalFulfillment(prod?.fulfillmentType),
+          fulfillmentType: prod?.fulfillmentType ?? null,
+        };
       });
-      if (slot) slotFee = slot.slotFee;
+
+      const isSellerDigital = heavyItems.every((hi) => hi.isDigital);
+      return {
+        sellerId: sg.store.sellerId || sg.store.id,
+        storeId: sg.store.id,
+        deliveryMethod: deliveryMethodCode,
+        isExpress: Boolean(
+          isExpress ||
+          deliveryMethodCode.toLowerCase().includes('express') ||
+          deliveryScheduleType === 'EXPRESS',
+        ),
+        isDigital: isSellerDigital,
+        heavyItems,
+      };
+    });
+
+    const isDigitalOnly = sellerOrders.length > 0 && sellerOrders.every((so) => so.isDigital);
+
+    const deliveryQuote = await deliveryQuoteService.createQuote({
+      customerLocation: {
+        latitude: address.latitude,
+        longitude: address.longitude,
+        areaId: resolvedDestAreaId,
+        governorate: address.governorate,
+        city: address.city,
+        street: address.street,
+      },
+      destinationAreaId: resolvedDestAreaId,
+      isDigitalOnly,
+      sellerOrders,
+      deliveryMethod: deliveryMethodCode,
+      isExpress: Boolean(
+        isExpress ||
+        deliveryMethodCode.toLowerCase().includes('express') ||
+        deliveryScheduleType === 'EXPRESS',
+      ),
+      deliveryScheduleType,
+      deliveryDate,
+      deliveryTimeSlotId,
+    });
+
+    if (!isDigitalOnly && !deliveryQuote.deliveryAvailable) {
+      warnings.push(
+        deliveryQuote.storeWarning ||
+        deliveryQuote.reason ||
+        'التوصيل غير متاح للعنوان أو المسار المحدد حالياً',
+      );
     }
-    totalCalculatedFee += slotFee;
+
+    const totalCalculatedFee = isDigitalOnly ? 0 : (deliveryQuote.totalDeliveryFee ?? 0);
 
     // Check Mega Campaign / Free Delivery threshold & platform subsidy (§18)
     let deliverySubsidy = 0;
     let deliveryDiscount = 0;
     let fundingSource: 'PLATFORM' | 'SELLER' | 'CUSTOMER' = 'CUSTOMER';
 
-    if (cartValidation.subtotal >= config.marketplace.freeDeliveryThreshold) {
+    if (
+      !isDigitalOnly &&
+      !deliveryQuote.isHeavyDelivery &&
+      totalCalculatedFee > 0 &&
+      cartValidation.subtotal >= config.marketplace.freeDeliveryThreshold
+    ) {
       deliverySubsidy = totalCalculatedFee;
       deliveryDiscount = totalCalculatedFee;
       fundingSource = 'PLATFORM';
@@ -427,6 +524,7 @@ export class GuestService {
       },
       warnings,
       requiresAuthToFinalize: true, // Final order placement requires registered account
+      deliveryQuote,
       availablePaymentMethods,
     };
   }

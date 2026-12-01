@@ -5,7 +5,7 @@ import {
   NotificationPriority,
   AppType,
 } from '../notification.types';
-import { notificationDispatcher } from './notification-dispatcher';
+import { notificationDispatcher, OutboxProcessingOptions } from './notification-dispatcher';
 import { randomUUID } from 'crypto';
 
 import { notificationDigestService } from './notification-digest.service';
@@ -14,6 +14,7 @@ export class NotificationScheduler {
   private static instance: NotificationScheduler;
   private intervalTimer: NodeJS.Timeout | null = null;
   private isProcessing = false;
+  private isOutboxProcessing = false;
 
   static get(): NotificationScheduler {
     if (!NotificationScheduler.instance) {
@@ -32,7 +33,7 @@ export class NotificationScheduler {
         console.error('[NotificationScheduler] Worker execution error:', err);
       });
       // Durable transactional outbox processor for queued notifications (§4)
-      notificationDispatcher.processAllQueued().catch((err) => {
+      this.processOutboxQueue().catch((err) => {
         console.error('[NotificationScheduler] Outbox queue processing error:', err);
       });
       // Routine P2 admin digest aggregation (§3, §5, §6)
@@ -61,6 +62,20 @@ export class NotificationScheduler {
     if (this.intervalTimer) {
       clearInterval(this.intervalTimer);
       this.intervalTimer = null;
+    }
+  }
+
+  /**
+   * Process outbox queue safely with single-instance overlap guard.
+   * Concurrent external scheduler instances remain serialized via atomic PostgreSQL fencing tokens.
+   */
+  async processOutboxQueue(limit = 25, options?: OutboxProcessingOptions): Promise<number> {
+    if (this.isOutboxProcessing) return 0;
+    this.isOutboxProcessing = true;
+    try {
+      return await notificationDispatcher.processAllQueued(limit, options);
+    } finally {
+      this.isOutboxProcessing = false;
     }
   }
 

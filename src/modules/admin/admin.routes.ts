@@ -43,6 +43,7 @@ import { SellerFinancialRiskService } from '../commission/seller-financial-risk.
 import { AdminRbacService, SYSTEM_PERMISSIONS } from './admin-rbac.service';
 import { resolveRefundAmount } from './refund-amount.policy';
 import { resolveCustomerDepositApprovalAmount } from './deposit-approval.policy';
+import { SellerWithdrawalService } from '../withdrawals/seller-withdrawal.service';
 import { recommendationService } from '../recommendations/services/recommendation.service';
 import { CustomerCodEligibilityService } from '../payments/customer-cod-eligibility.service';
 import { broadcastCategoryUpdate } from '../categories/category.routes';
@@ -4296,103 +4297,68 @@ router.post('/withdrawals/:id/complete', requirePermission('finance:withdrawals'
     const { referenceId, externalRef, proofImageUrl, adminNote } = req.body;
     const finalRef = externalRef || referenceId || null;
 
-    const result = await prisma.$transaction(async (tx) => {
-      const existing = await tx.withdrawal.findUnique({ where: { id } });
-      if (!existing) throw new AppError('طلب السحب غير موجود', 404);
-      if (existing.status === WithdrawalStatus.COMPLETED) {
-        throw new AppError('طلب السحب مكتمل بالفعل', 400);
-      }
-
-      const claim = await tx.withdrawal.updateMany({
-        where: { id, status: { in: [WithdrawalStatus.PENDING, WithdrawalStatus.APPROVED] } },
-        data: {
-          status: WithdrawalStatus.COMPLETED,
-          adminNote: adminNote || null,
-          proofImageUrl: proofImageUrl || null,
-          externalRef: finalRef,
-          completedAt: new Date(),
-        },
-      });
-      if (claim.count !== 1) {
-        throw new AppError('تمت معالجة طلب السحب مسبقاً أو تم تحديث حالته بالتزامن.', 409, 'WITHDRAWAL_ALREADY_PROCESSED');
-      }
-      const w = await tx.withdrawal.findUnique({ where: { id } });
-      if (!w) throw new AppError('طلب السحب غير موجود', 404);
-
-      // Update seller balance: increment withdrawnBalance (pendingBalance was not incremented upon withdrawal request)
-      const balance = await tx.sellerBalance.findUnique({ where: { sellerId: w.sellerId } });
-      if (!balance) {
-        throw new AppError('لا يمكن إكمال السحب لعدم وجود محفظة مالية للبائع.', 409, 'SELLER_BALANCE_MISSING');
-      }
-      if (balance) {
-        await tx.sellerBalance.update({
-          where: { sellerId: w.sellerId },
-          data: {
-            withdrawnBalance: { increment: w.amount },
-          },
-        });
-      }
-
-      // Notify seller via centralized notification platform
-      const seller = await tx.seller.findUnique({ where: { id: w.sellerId }, select: { userId: true } });
-      if (seller?.userId) {
-        try {
-          notificationEventBus.publish(
-            NotificationEventFactory.walletEvent({
-              eventType: 'WALLET_TRANSFER_COMPLETED',
-              recipientId: seller.userId,
-              amount: w.amount,
-              currency: w.currency,
-              referenceId: w.id,
-              description: `تحويل إلى ${w.walletProvider || w.bankName || 'حسابك'}`,
-            })
-          );
-        } catch (_) {}
-      }
-
-      return { w, sellerUserId: seller?.userId };
+    const result = await SellerWithdrawalService.complete({
+      withdrawalId: id,
+      adminNote,
+      proofImageUrl,
+      externalRef: finalRef,
     });
+
+    if (result.sellerUserId) {
+      try {
+        notificationEventBus.publish(
+          NotificationEventFactory.walletEvent({
+            eventType: 'WALLET_TRANSFER_COMPLETED',
+            recipientId: result.sellerUserId,
+            amount: result.withdrawal.amount,
+            currency: result.withdrawal.currency,
+            referenceId: result.withdrawal.id,
+            description: `تحويل إلى ${result.withdrawal.walletProvider || result.withdrawal.bankName || 'حسابك'}`,
+          })
+        );
+      } catch (_) {}
+    }
 
     // Real-time WebSocket event emission
     if (result.sellerUserId) {
       SocketService.get()?.emitToUser(result.sellerUserId, 'withdrawal:updated', {
-        withdrawalId: result.w.id,
-        sellerId: result.w.sellerId,
+        withdrawalId: result.withdrawal.id,
+        sellerId: result.withdrawal.sellerId,
         status: 'COMPLETED',
         rawStatus: 'COMPLETED',
-        amount: result.w.amount,
-        currency: result.w.currency,
+        amount: result.withdrawal.amount,
+        currency: result.withdrawal.currency,
         proofImageUrl,
         externalRef: finalRef,
         adminNote,
-        completedAt: result.w.completedAt,
+        completedAt: result.withdrawal.completedAt,
       });
 
       SocketService.get()?.emitToUser(result.sellerUserId, 'withdrawal:completed', {
-        withdrawalId: result.w.id,
-        sellerId: result.w.sellerId,
+        withdrawalId: result.withdrawal.id,
+        sellerId: result.withdrawal.sellerId,
         status: 'COMPLETED',
-        amount: result.w.amount,
-        currency: result.w.currency,
+        amount: result.withdrawal.amount,
+        currency: result.withdrawal.currency,
         proofImageUrl,
         externalRef: finalRef,
       });
 
       SocketService.get()?.emitToUser(result.sellerUserId, 'seller:finance_updated', {
-        withdrawalId: result.w.id,
-        sellerId: result.w.sellerId,
+        withdrawalId: result.withdrawal.id,
+        sellerId: result.withdrawal.sellerId,
         status: 'COMPLETED',
       });
     }
 
     void SocketService.get()?.emitToAdminsWithPermission('finance:withdrawals', 'admin:withdrawal_updated', {
-      withdrawalId: result.w.id,
-      sellerId: result.w.sellerId,
+      withdrawalId: result.withdrawal.id,
+      sellerId: result.withdrawal.sellerId,
       status: 'COMPLETED',
     });
 
     await logAdminAction(req.user?.userId, 'WITHDRAWAL_COMPLETED', 'withdrawals', { id, referenceId: finalRef }, req);
-    ResponseUtil.success(res, result.w, 'تم تأكيد تحويل الأرباح بنجاح');
+    ResponseUtil.success(res, result.withdrawal, 'تم تأكيد تحويل الأرباح بنجاح');
   } catch (error) {
     next(error);
   }

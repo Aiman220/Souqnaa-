@@ -13,6 +13,7 @@ async function createFixture(options: {
   maxExposureLimit?: number;
   reserveStatus?: 'RESERVED' | 'RELEASED';
   includeDebt?: boolean;
+  withdrawalAmount?: number;
 } = {}) {
   const id = () => randomUUID();
   const userId = id();
@@ -78,6 +79,33 @@ async function createFixture(options: {
       description: 'Test fixture original payout',
     },
   });
+
+  if (options.withdrawalAmount !== undefined) {
+    const withdrawalId = id();
+    const createdAt = new Date(Date.now() + 1000);
+    await prisma.withdrawal.create({
+      data: {
+        id: withdrawalId,
+        sellerId,
+        amount: options.withdrawalAmount,
+        currency: 'YER',
+        status: 'COMPLETED',
+        createdAt,
+        completedAt: createdAt,
+      },
+    });
+    await prisma.sellerTransaction.create({
+      data: {
+        sellerBalanceId: balanceId,
+        amount: -options.withdrawalAmount,
+        type: 'WITHDRAWAL',
+        referenceId: withdrawalId,
+        idempotencyKey: `withdrawal:request:${withdrawalId}`,
+        description: 'Test fixture completed seller withdrawal',
+        createdAt,
+      },
+    });
+  }
 
   if (debtId) {
     await prisma.sellerOutstanding.create({
@@ -165,7 +193,7 @@ async function run(): Promise<void> {
   await assertIsolatedPostgresTarget(prisma);
   console.log('Verified dedicated local PostgreSQL 17 target before fixture writes.');
 
-  const funded = await createFixture({ availableBalance: 40, includeDebt: true, reserveStatus: 'RESERVED' });
+  const funded = await createFixture({ availableBalance: 70, includeDebt: true, reserveStatus: 'RESERVED' });
   try {
     const originalTransactions = await prisma.sellerTransaction.findMany({ where: { settlementId: funded.settlementId }, orderBy: { createdAt: 'asc' } });
     const result = await SettlementEngine.reverseCompletedSettlement({
@@ -174,10 +202,10 @@ async function run(): Promise<void> {
       reason: 'Finance correction approved',
     });
     assert(result.settlement.status === 'REVERSED', 'Settlement status and compensation commit atomically');
-    assert(result.reversal.payoutDebited === 40 && result.reversal.payoutLiability === 30, 'Available funds are debited and the withdrawn/spent remainder becomes a supported liability');
+    assert(result.reversal.payoutDebited === 70 && result.reversal.payoutLiability === 0, 'Full unwithdrawn payout is debited without creating a liability');
     assert(originalTransactions.length === 2, 'Original posted payout and debt ledger rows are preserved');
     const balance = await prisma.sellerBalance.findUniqueOrThrow({ where: { id: funded.balanceId } });
-    assert(balance.availableBalance === 0 && balance.outstandingCommission === 80, 'Wallet and seller liability balances reflect the compensating entries');
+    assert(balance.availableBalance === 0 && balance.outstandingCommission === 50, 'Wallet and restored seller liability balances reflect the compensating entries');
     const persistedLedger = await prisma.$queryRaw<Array<{
       payout_debit: number;
       payout_liability: number;
@@ -191,14 +219,14 @@ async function run(): Promise<void> {
       WHERE "sellerBalanceId" = ${funded.balanceId}
     `;
     assert(
-      persistedLedger[0].payout_debit === 40 && persistedLedger[0].payout_liability === 30 && persistedLedger[0].debt_reversal === 20,
+      persistedLedger[0].payout_debit === 70 && persistedLedger[0].payout_liability === 0 && persistedLedger[0].debt_reversal === 20,
       'Independent SQL reconciliation matches persisted wallet debits and restored liabilities'
     );
     const debt = await prisma.sellerOutstanding.findUniqueOrThrow({ where: { id: funded.debtId! } });
     assert(debt.paidAmount === 0 && debt.remainingAmount === 50 && debt.status === 'OPEN', 'Original recovered liability is restored without rewriting its amount');
     const reserve = await prisma.sellerReserveAllocation.findUniqueOrThrow({ where: { id: funded.reserveId! } });
     assert(reserve.status === 'REVERSED', 'Active reserve is reversed and its immutable compensation is linked');
-    assert(result.reversal.transactions.length === 3 && result.reversal.debtEntries.length === 1 && result.reversal.reserveEntries.length === 1, 'Compensating ledger, debt, and reserve entries persist with source links');
+    assert(result.reversal.transactions.length === 2 && result.reversal.debtEntries.length === 1 && result.reversal.reserveEntries.length === 1, 'Compensating ledger, debt, and reserve entries persist with source links');
     const replay = await SettlementEngine.reverseCompletedSettlement({ settlementId: funded.settlementId, actorId: funded.userId, reason: 'Finance correction approved' });
     assert(replay.idempotent && replay.reversal.id === result.reversal.id, 'Repeated request returns the single database-unique reversal');
   } finally {
@@ -232,16 +260,50 @@ async function run(): Promise<void> {
     await cleanupFixture(consumedReserve);
   }
 
+  for (const scenario of [
+    { name: 'partially withdrawn payout', withdrawalAmount: 10, availableBalance: 40 },
+    { name: 'fully withdrawn payout', withdrawalAmount: 50, availableBalance: 0 },
+  ]) {
+    const withdrawn = await createFixture({
+      availableBalance: scenario.availableBalance,
+      withdrawalAmount: scenario.withdrawalAmount,
+      includeDebt: false,
+    });
+    try {
+      await expectRejection(() => SettlementEngine.reverseCompletedSettlement({
+        settlementId: withdrawn.settlementId,
+        actorId: withdrawn.userId,
+        reason: `Reject ${scenario.name} reversal`,
+      }), 'SETTLEMENT_REVERSAL_WITHDRAWAL_ACTIVITY');
+      const persisted = await prisma.settlement.findUniqueOrThrow({ where: { id: withdrawn.settlementId } });
+      const withdrawal = await prisma.withdrawal.findFirstOrThrow({ where: { sellerId: withdrawn.sellerId } });
+      const balance = await prisma.sellerBalance.findUniqueOrThrow({ where: { id: withdrawn.balanceId } });
+      const reversalCount = await prisma.settlementReversal.count({ where: { settlementId: withdrawn.settlementId } });
+      assert(persisted.status === 'COMPLETED' && reversalCount === 0, `${scenario.name}: reversal and status remain untouched`);
+      assert(withdrawal.amount === scenario.withdrawalAmount && withdrawal.status === 'COMPLETED', `${scenario.name}: actual completed Withdrawal row is preserved`);
+      assert(balance.availableBalance === scenario.availableBalance, `${scenario.name}: seller balance remains unchanged`);
+    } finally {
+      await cleanupFixture(withdrawn);
+    }
+  }
+
   const concurrent = await createFixture({ availableBalance: 50, includeDebt: false });
   try {
-    const attempts = await Promise.allSettled([
-      SettlementEngine.reverseCompletedSettlement({ settlementId: concurrent.settlementId, actorId: concurrent.userId, reason: 'Concurrent reversal test' }),
-      SettlementEngine.reverseCompletedSettlement({ settlementId: concurrent.settlementId, actorId: concurrent.userId, reason: 'Concurrent reversal test' }),
-    ]);
+    const requestCount = 5;
+    let arrivals = 0;
+    let release!: () => void;
+    const startBarrier = new Promise<void>((resolve) => { release = resolve; });
+    const attempt = async () => {
+      arrivals += 1;
+      if (arrivals === requestCount) release();
+      await startBarrier;
+      return SettlementEngine.reverseCompletedSettlement({ settlementId: concurrent.settlementId, actorId: concurrent.userId, reason: 'Concurrent reversal test' });
+    };
+    const attempts = await Promise.allSettled(Array.from({ length: requestCount }, () => attempt()));
     const reversalCount = await prisma.settlementReversal.count({ where: { settlementId: concurrent.settlementId } });
     const compensations = await prisma.sellerTransaction.count({ where: { settlementReversal: { settlementId: concurrent.settlementId } } });
     assert(attempts.some((attempt) => attempt.status === 'fulfilled'), 'At least one concurrent reversal completes');
-    assert(reversalCount === 1 && compensations === 1, 'Database uniqueness and row locking prevent duplicate concurrent compensation');
+    assert(reversalCount === 1 && compensations === 1, 'Barrier-started five-way PostgreSQL contention creates one reversal and one compensation');
   } finally {
     await cleanupFixture(concurrent);
   }

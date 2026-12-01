@@ -23,6 +23,8 @@ import {
 
 export type DeliveryCalculationMode =
   | 'STANDARD_PARCEL'
+  | 'SMALL_VEHICLE_LOCAL'
+  | 'MEDIUM_INTER_GOVERNORATE'
   | 'HEAVY_LOCAL'
   | 'HEAVY_INTER_GOVERNORATE'
   | 'OVERSIZED_SPECIAL'
@@ -86,6 +88,7 @@ export interface HeavyProductShippingInput {
   categoryNameAr?: string | null;
   categoryNameEn?: string | null;
   isDigital?: boolean | null;
+  fulfillmentType?: string | null;
   // Handling, orientation, and stacking restrictions (§1 - Physical Fit)
   uprightOnly?: boolean | null;
   flatLoadingOnly?: boolean | null;
@@ -968,7 +971,11 @@ export class HeavyDeliveryService {
    */
   evaluateItemEligibility(item: HeavyProductShippingInput): ItemDeliveryEligibility {
     // 1. Digital products are strictly non-physical
-    if (item.isDigital) {
+    if (
+      item.isDigital ||
+      item.fulfillmentType === 'DIGITAL' ||
+      item.fulfillmentType === 'NO_PHYSICAL_DELIVERY'
+    ) {
       return {
         deliveryClass: 'DIGITAL',
         transportClass: 'NORMAL',
@@ -1066,7 +1073,24 @@ export class HeavyDeliveryService {
       prodName.includes('قماش');
 
     // 2. Selling Unit & Category Packaging Calculations
-    if (normalizedUnit === 'SLAB' || item.packagingType === 'SLAB_RACK_A_FRAME' || isMarbleItem) {
+    // Product-driven rule: category/name alone must NEVER force a lightweight PIECE product into heavy freight.
+    const hasMarbleSlabSpecs =
+      normalizedUnit === 'SLAB' ||
+      item.packagingType === 'SLAB_RACK_A_FRAME' ||
+      Boolean(meta.slabLengthCm || meta.slabWidthCm || meta.slabThicknessMm || meta.slabsPerRack) ||
+      (isMarbleItem && normalizedUnit === 'SQM');
+
+    const hasExplicitTilePackagingSpecs =
+      normalizedUnit === 'SQM' ||
+      normalizedUnit === 'PALLET' ||
+      item.packagingType === 'PALLET' ||
+      Boolean(meta.sqmPerBox || meta.boxesPerPallet || meta.palletWeightKg) ||
+      (normalizedUnit === 'BOX' && isTileItem);
+
+    const hasSpecificWeight = normalizedItemWeight > 0;
+    const hasSpecificDims = lengthCm > 0 || widthCm > 0 || heightCm > 0;
+
+    if (hasMarbleSlabSpecs) {
       const marbleResult = UnitConversionService.calculateMarblePackaging({
         requestedQuantity: qty,
         sellingUnit: normalizedUnit,
@@ -1087,7 +1111,7 @@ export class HeavyDeliveryService {
       requiresForklift = true;
       isOversized = true;
       isFragile = true;
-    } else if (normalizedUnit === 'SQM' || normalizedUnit === 'BOX' || isTileItem || normalizedUnit === 'PALLET') {
+    } else if (hasExplicitTilePackagingSpecs) {
       const tileResult = UnitConversionService.calculateTilePackaging({
         requestedQuantity: qty,
         sellingUnit: normalizedUnit,
@@ -1098,30 +1122,39 @@ export class HeavyDeliveryService {
 
       calculatedWeightKg = tileResult.grossWeightKg;
       calculatedVolumeCbm = tileResult.volumeCbm;
-      palletCount = Math.max(palletCount, tileResult.palletCount);
-      if (palletCount > 0 && tileResult.totalBoxes >= (meta.boxesPerPallet || 10)) {
+      const boxesPerPalletThreshold = meta.boxesPerPallet || 10;
+      const requiresPalletization =
+        normalizedUnit === 'PALLET' ||
+        item.packagingType === 'PALLET' ||
+        (item.palletCount || 0) > 0 ||
+        tileResult.totalBoxes >= boxesPerPalletThreshold ||
+        tileResult.grossWeightKg > 50.0;
+      if (requiresPalletization) {
+        palletCount = Math.max(palletCount, tileResult.palletCount);
+      }
+      if (palletCount > 0 && tileResult.totalBoxes >= boxesPerPalletThreshold) {
         lengthCm = Math.max(lengthCm, 120);
         widthCm = Math.max(widthCm, 80);
         heightCm = Math.max(heightCm, 100);
-      } else {
-        lengthCm = Math.max(lengthCm, 60);
-        widthCm = Math.max(widthCm, 60);
-        heightCm = Math.max(heightCm, Math.min(100, Math.ceil(tileResult.totalBoxes) * 8));
+      } else if (lengthCm === 0 || widthCm === 0 || heightCm === 0) {
+        lengthCm = lengthCm > 0 ? lengthCm : 60;
+        widthCm = widthCm > 0 ? widthCm : 60;
+        heightCm = heightCm > 0 ? heightCm : Math.min(100, Math.ceil(tileResult.totalBoxes) * 8);
       }
       if (tileResult.requiresForklift) {
         requiresForklift = true;
       }
-      isFragile = true;
-    } else if (isMachineryItem || normalizedUnit === 'METRIC_TON') {
-      const hasSpecificWeight = normalizedItemWeight > 0;
-      const hasSpecificDims = lengthCm > 0 || widthCm > 0 || heightCm > 0;
+      if (isTileItem) {
+        isFragile = true;
+      }
+    } else if (normalizedUnit === 'METRIC_TON' || (isMachineryItem && (hasSpecificWeight || !hasSpecificDims))) {
       if (!hasSpecificWeight && !hasSpecificDims && normalizedUnit !== 'METRIC_TON') {
         calculatedWeightKg = 0;
         calculatedVolumeCbm = 0;
       } else {
         const unitWeight = hasSpecificWeight
           ? normalizedItemWeight
-          : (normalizedUnit === 'METRIC_TON' ? 1000.0 : 500.0);
+          : 1000.0;
         const machineryResult = UnitConversionService.calculateMachineryPackaging({
           requestedQuantity: qty,
           unitWeightKg: unitWeight,
@@ -1140,7 +1173,11 @@ export class HeavyDeliveryService {
           specialVehicleType = machineryResult.totalWeightKg >= 30000 ? 'LOWBED' : 'FLATBED';
         }
       }
-    } else if (isFabricItem || normalizedUnit === 'LINEAR_METER' || normalizedUnit === 'ROLL') {
+    } else if (
+      normalizedUnit === 'LINEAR_METER' ||
+      normalizedUnit === 'ROLL' ||
+      (isFabricItem && (normalizedUnit === 'METER' || Boolean(meta.metersPerRoll || meta.fabricWidthCm || meta.rollWeightKg)))
+    ) {
       const fabricResult = UnitConversionService.calculateFabricPackaging({
         requestedQuantity: qty,
         sellingUnit: normalizedUnit,
@@ -1360,7 +1397,7 @@ export class HeavyDeliveryService {
     const unconfirmedItems: HeavyProductShippingInput[] = [];
 
     for (const item of items) {
-      if (item.isDigital) {
+      if (item.isDigital || item.fulfillmentType === 'DIGITAL' || item.fulfillmentType === 'NO_PHYSICAL_DELIVERY') {
         digitalItems.push(item);
         continue;
       }
@@ -1446,7 +1483,9 @@ export class HeavyDeliveryService {
    * NEVER classifies an item as heavy based solely on category name!
    */
   analyzeShipmentCargo(items: HeavyProductShippingInput[]): CargoAnalysisResult {
-    const physicalItems = items.filter((it) => !it.isDigital);
+    const physicalItems = items.filter(
+      (it) => !it.isDigital && it.fulfillmentType !== 'DIGITAL' && it.fulfillmentType !== 'NO_PHYSICAL_DELIVERY',
+    );
 
     if (physicalItems.length === 0) {
       return {
@@ -2630,6 +2669,8 @@ export class HeavyDeliveryService {
     let mode: DeliveryCalculationMode;
     if (cargo.requiresCrane || vehicle.code === 'FLATBED' || vehicle.code === 'LOWBED') {
       mode = 'OVERSIZED_SPECIAL';
+    } else if (cargo.transportClass === 'MEDIUM' && !cargo.isHeavyOrBulky && vehicle.code === 'SMALL_VEHICLE') {
+      mode = isInterGovernorate ? 'MEDIUM_INTER_GOVERNORATE' : 'SMALL_VEHICLE_LOCAL';
     } else if (isInterGovernorate) {
       mode = 'HEAVY_INTER_GOVERNORATE';
     } else {

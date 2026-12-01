@@ -16,7 +16,51 @@ function assert(condition: boolean, message: string) {
 }
 
 async function cleanupDb(prisma: PrismaClient) {
-  await prisma.$executeRawUnsafe(`TRUNCATE TABLE "SettlementItem", "Settlement", "WalletLedgerEntry", "WalletAccount", "SellerTransaction", "SellerOutstanding", "SellerBalance", "RefundExecutionLock", "RefundRequest", "SellerOrder", "Notification" CASCADE;`);
+  await prisma.$executeRawUnsafe(`TRUNCATE TABLE "SettlementItem", "Settlement", "WalletLedgerEntry", "WalletAccount", "SellerTransaction", "SellerOutstanding", "SellerBalance", "RefundExecutionLock", "RefundRequest", "SellerOrder", "Order", "Seller", "User", "Notification" CASCADE;`);
+}
+
+async function seedOrderAndSeller(
+  prisma: PrismaClient,
+  opts: {
+    orderId: string;
+    orderNumber: string;
+    customerId: string;
+    sellerUserId: string;
+    sellerId: string;
+    subtotal?: number;
+  }
+) {
+  const subtotal = opts.subtotal ?? 10000;
+  await prisma.$executeRawUnsafe(
+    `INSERT INTO "User" (id, email, "passwordHash", "firstName", "lastName", "updatedAt")
+     VALUES ($1, $2, 'test-hash', 'Test', 'Customer', NOW())
+     ON CONFLICT (id) DO NOTHING`,
+    opts.customerId,
+    `${opts.customerId}@test.local`
+  );
+  await prisma.$executeRawUnsafe(
+    `INSERT INTO "User" (id, email, "passwordHash", "firstName", "lastName", "updatedAt")
+     VALUES ($1, $2, 'test-hash', 'Seller', 'Owner', NOW())
+     ON CONFLICT (id) DO NOTHING`,
+    opts.sellerUserId,
+    `${opts.sellerUserId}@test.local`
+  );
+  await prisma.$executeRawUnsafe(
+    `INSERT INTO "Seller" (id, "userId", "updatedAt")
+     VALUES ($1, $2, NOW())
+     ON CONFLICT (id) DO NOTHING`,
+    opts.sellerId,
+    opts.sellerUserId
+  );
+  await prisma.$executeRawUnsafe(
+    `INSERT INTO "Order" (id, "orderNumber", "userId", subtotal, total, "updatedAt")
+     VALUES ($1, $2, $3, $4, $4, NOW())
+     ON CONFLICT (id) DO NOTHING`,
+    opts.orderId,
+    opts.orderNumber,
+    opts.customerId,
+    subtotal
+  );
 }
 
 async function runRealPgConcurrencySuite() {
@@ -50,9 +94,17 @@ async function runRealPgConcurrencySuite() {
     const soId = 'so-conc-1';
     const sellerId = 'seller-conc-1';
 
+    await seedOrderAndSeller(client1, {
+      orderId: 'order-1',
+      orderNumber: 'ORD-CONC-1',
+      customerId: 'cust-conc-1',
+      sellerUserId: 'seller-user-1',
+      sellerId,
+      subtotal: 10000,
+    });
     await client1.$executeRawUnsafe(`
-      INSERT INTO "SellerOrder" (id, "orderId", "sellerId", status, subtotal, "sellerPayout")
-      VALUES ('${soId}', 'order-1', '${sellerId}', 'DELIVERED', 10000, 9000);
+      INSERT INTO "SellerOrder" (id, "orderId", "sellerId", status, subtotal, "sellerPayout", "updatedAt")
+      VALUES ('${soId}', 'order-1', '${sellerId}', 'DELIVERED', 10000, 9000, NOW());
     `);
 
     // Worker 1 and Worker 2 attempt settlement simultaneously
@@ -77,13 +129,13 @@ async function runRealPgConcurrencySuite() {
 
         const setNumber = `SET-REAL-${workerId}`;
         await tx.$executeRawUnsafe(`
-          INSERT INTO "Settlement" (id, "settlementNumber", "sellerId", status, "netSettlementAmount")
-          VALUES ('set-${workerId}', '${setNumber}', '${sellerId}', 'COMPLETED', ${rows[0].sellerPayout});
+          INSERT INTO "Settlement" (id, "settlementNumber", "sellerId", status, "periodStart", "periodEnd", "netSettlementAmount", "updatedAt")
+          VALUES ('set-${workerId}', '${setNumber}', '${sellerId}', 'COMPLETED', NOW(), NOW(), ${rows[0].sellerPayout}, NOW());
         `);
 
         await tx.$executeRawUnsafe(`
-          INSERT INTO "SettlementItem" (id, "settlementId", "sellerOrderId", "grossSales", "netSellerAmount")
-          VALUES ('item-${workerId}', 'set-${workerId}', '${soId}', 10000, ${rows[0].sellerPayout});
+          INSERT INTO "SettlementItem" (id, "settlementId", "sellerOrderId", "orderDate", "grossSales", "netSellerAmount")
+          VALUES ('item-${workerId}', 'set-${workerId}', '${soId}', NOW(), 10000, ${rows[0].sellerPayout});
         `);
 
         return setNumber;
@@ -126,14 +178,22 @@ async function runRealPgConcurrencySuite() {
     const refundId = 'ref-conc-2';
     const customerId = 'cust-conc-2';
 
+    await seedOrderAndSeller(client1, {
+      orderId: 'order-2',
+      orderNumber: 'ORD-CONC-2',
+      customerId,
+      sellerUserId: 'seller-user-2',
+      sellerId: 'seller-2',
+      subtotal: 5000,
+    });
     await client1.$executeRawUnsafe(`
-      INSERT INTO "WalletAccount" (id, "userId", "availableBalance")
-      VALUES ('wallet-2', '${customerId}', 1000);
+      INSERT INTO "WalletAccount" (id, "userId", "availableBalance", "updatedAt")
+      VALUES ('wallet-2', '${customerId}', 1000, NOW());
     `);
 
     await client1.$executeRawUnsafe(`
-      INSERT INTO "RefundRequest" (id, "refundNumber", "orderId", "customerId", "sellerId", status, "requestedAmount", "approvedAmount")
-      VALUES ('${refundId}', 'REF-2026-002', 'order-2', '${customerId}', 'seller-2', 'ADMIN_APPROVED', 5000, 5000);
+      INSERT INTO "RefundRequest" (id, "refundNumber", "orderId", "customerId", "sellerId", status, "reasonText", "requestedAmount", "approvedAmount", "updatedAt")
+      VALUES ('${refundId}', 'REF-2026-002', 'order-2', '${customerId}', 'seller-2', 'ADMIN_APPROVED', 'Concurrency test refund', 5000, 5000, NOW());
     `);
 
     const executeRefund = async (workerClient: PrismaClient, workerTag: string) => {
@@ -162,8 +222,8 @@ async function runRealPgConcurrencySuite() {
 
         // Create immutable ledger entry
         await tx.$executeRawUnsafe(`
-          INSERT INTO "WalletLedgerEntry" (id, "walletAccountId", amount, "balanceBefore", "balanceAfter", "referenceId")
-          VALUES ('wle-${workerTag}', 'wallet-2', ${curr[0].approvedAmount}, 1000, 6000, '${refundId}');
+          INSERT INTO "WalletLedgerEntry" (id, "walletAccountId", type, direction, amount, "balanceBefore", "balanceAfter", "referenceType", "referenceId")
+          VALUES ('wle-${workerTag}', 'wallet-2', 'REFUND_CREDIT'::"WalletTxType", 'CREDIT', ${curr[0].approvedAmount}, 1000, 6000, 'REFUND', '${refundId}');
         `);
 
         // Finalize refund
@@ -204,9 +264,17 @@ async function runRealPgConcurrencySuite() {
     const soId = 'so-conc-3';
     const sellerId = 'seller-conc-3';
 
+    await seedOrderAndSeller(client1, {
+      orderId: 'order-3',
+      orderNumber: 'ORD-CONC-3',
+      customerId: 'cust-conc-3',
+      sellerUserId: 'seller-user-3',
+      sellerId,
+      subtotal: 20000,
+    });
     await client1.$executeRawUnsafe(`
-      INSERT INTO "SellerOrder" (id, "orderId", "sellerId", status, subtotal, "sellerPayout")
-      VALUES ('${soId}', 'order-3', '${sellerId}', 'DELIVERED', 20000, 18000);
+      INSERT INTO "SellerOrder" (id, "orderId", "sellerId", status, subtotal, "sellerPayout", "updatedAt")
+      VALUES ('${soId}', 'order-3', '${sellerId}', 'DELIVERED', 20000, 18000, NOW());
     `);
 
     // Worker 1: Refund deducts 8,000 YER from sellerPayout
@@ -234,8 +302,8 @@ async function runRealPgConcurrencySuite() {
         `);
         const settledAmount = rows[0].sellerPayout;
         await tx.$executeRawUnsafe(`
-          INSERT INTO "Settlement" (id, "settlementNumber", "sellerId", status, "netSettlementAmount")
-          VALUES ('set-conc-3', 'SET-3', '${sellerId}', 'COMPLETED', ${settledAmount});
+          INSERT INTO "Settlement" (id, "settlementNumber", "sellerId", status, "periodStart", "periodEnd", "netSettlementAmount", "updatedAt")
+          VALUES ('set-conc-3', 'SET-3', '${sellerId}', 'COMPLETED', NOW(), NOW(), ${settledAmount}, NOW());
         `);
         return settledAmount;
       });
@@ -255,9 +323,17 @@ async function runRealPgConcurrencySuite() {
     const sellerId = 'seller-conc-4';
     const balanceId = 'bal-conc-4';
 
+    await seedOrderAndSeller(client1, {
+      orderId: 'order-4',
+      orderNumber: 'ORD-CONC-4',
+      customerId: 'cust-conc-4',
+      sellerUserId: 'seller-user-4',
+      sellerId,
+      subtotal: 5000,
+    });
     await client1.$executeRawUnsafe(`
-      INSERT INTO "SellerBalance" (id, "sellerId", "availableBalance", "pendingBalance")
-      VALUES ('${balanceId}', '${sellerId}', 5000, 0);
+      INSERT INTO "SellerBalance" (id, "sellerId", "availableBalance", "pendingBalance", "updatedAt")
+      VALUES ('${balanceId}', '${sellerId}', 5000, 0, NOW());
     `);
 
     // Refund A requires 4,000 YER; Refund B requires 3,000 YER. Total = 7,000 > 5,000.
@@ -280,8 +356,8 @@ async function runRealPgConcurrencySuite() {
 
         if (unbacked > 0) {
           await tx.$executeRawUnsafe(`
-            INSERT INTO "SellerOutstanding" (id, "sellerId", "sourceType", amount, "remainingAmount", status)
-            VALUES ('debt-${refId}', '${sellerId}', 'REFUND_LIABILITY', ${unbacked}, ${unbacked}, 'OPEN');
+            INSERT INTO "SellerOutstanding" (id, "sellerId", "sourceType", amount, "remainingAmount", status, "updatedAt")
+            VALUES ('debt-${refId}', '${sellerId}', 'REFUND_LIABILITY', ${unbacked}, ${unbacked}, 'OPEN', NOW());
           `);
         }
 
@@ -318,9 +394,17 @@ async function runRealPgConcurrencySuite() {
     await cleanupDb(client1);
     const soId = 'so-conc-5';
 
+    await seedOrderAndSeller(client1, {
+      orderId: 'order-5',
+      orderNumber: 'ORD-CONC-5',
+      customerId: 'cust-conc-5',
+      sellerUserId: 'seller-user-5',
+      sellerId: 'seller-5',
+      subtotal: 15000,
+    });
     await client1.$executeRawUnsafe(`
-      INSERT INTO "SellerOrder" (id, "orderId", "sellerId", status, subtotal, "sellerPayout")
-      VALUES ('${soId}', 'order-5', 'seller-5', 'DELIVERED', 15000, 15000);
+      INSERT INTO "SellerOrder" (id, "orderId", "sellerId", status, subtotal, "sellerPayout", "updatedAt")
+      VALUES ('${soId}', 'order-5', 'seller-5', 'DELIVERED', 15000, 15000, NOW());
     `);
 
     // Tx 1: Locks row, mutates sellerPayout to 0, but throws an exception causing ROLLBACK
@@ -360,9 +444,17 @@ async function runRealPgConcurrencySuite() {
     await cleanupDb(client1);
     const refundId = 'ref-conc-6';
 
+    await seedOrderAndSeller(client1, {
+      orderId: 'order-6',
+      orderNumber: 'ORD-CONC-6',
+      customerId: 'cust-6',
+      sellerUserId: 'seller-user-6',
+      sellerId: 'seller-6',
+      subtotal: 7000,
+    });
     await client1.$executeRawUnsafe(`
-      INSERT INTO "RefundRequest" (id, "refundNumber", "orderId", "customerId", "sellerId", status, "requestedAmount", "approvedAmount")
-      VALUES ('${refundId}', 'REF-2026-006', 'order-6', 'cust-6', 'seller-6', 'ADMIN_APPROVED', 7000, 7000);
+      INSERT INTO "RefundRequest" (id, "refundNumber", "orderId", "customerId", "sellerId", status, "reasonText", "requestedAmount", "approvedAmount", "updatedAt")
+      VALUES ('${refundId}', 'REF-2026-006', 'order-6', 'cust-6', 'seller-6', 'ADMIN_APPROVED', 'Concurrency test recovery', 7000, 7000, NOW());
     `);
 
     // Abandoned lock created 10 minutes ago
@@ -404,20 +496,28 @@ async function runRealPgConcurrencySuite() {
     const soId = 'so-conc-7';
     const sellerId = 'seller-conc-7';
 
+    await seedOrderAndSeller(client1, {
+      orderId: 'order-7',
+      orderNumber: 'ORD-CONC-7',
+      customerId: 'cust-conc-7',
+      sellerUserId: 'seller-user-7',
+      sellerId,
+      subtotal: 8000,
+    });
     await client1.$executeRawUnsafe(`
-      INSERT INTO "SellerOrder" (id, "orderId", "sellerId", status, subtotal, "sellerPayout")
-      VALUES ('${soId}', 'order-7', '${sellerId}', 'DELIVERED', 8000, 7200);
+      INSERT INTO "SellerOrder" (id, "orderId", "sellerId", status, subtotal, "sellerPayout", "updatedAt")
+      VALUES ('${soId}', 'order-7', '${sellerId}', 'DELIVERED', 8000, 7200, NOW());
     `);
 
     // Run first settlement
     await client1.$transaction(async (tx) => {
       await tx.$executeRawUnsafe(`
-        INSERT INTO "Settlement" (id, "settlementNumber", "sellerId", status, "netSettlementAmount")
-        VALUES ('set-7', 'SET-7-FIRST', '${sellerId}', 'COMPLETED', 7200);
+        INSERT INTO "Settlement" (id, "settlementNumber", "sellerId", status, "periodStart", "periodEnd", "netSettlementAmount", "updatedAt")
+        VALUES ('set-7', 'SET-7-FIRST', '${sellerId}', 'COMPLETED', NOW(), NOW(), 7200, NOW());
       `);
       await tx.$executeRawUnsafe(`
-        INSERT INTO "SettlementItem" (id, "settlementId", "sellerOrderId", "grossSales", "netSellerAmount")
-        VALUES ('item-7', 'set-7', '${soId}', 8000, 7200);
+        INSERT INTO "SettlementItem" (id, "settlementId", "sellerOrderId", "orderDate", "grossSales", "netSellerAmount")
+        VALUES ('item-7', 'set-7', '${soId}', NOW(), 8000, 7200);
       `);
     });
 

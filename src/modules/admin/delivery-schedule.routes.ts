@@ -9,6 +9,7 @@ import { prisma } from '../../database/prisma';
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { deliverySlotService } from '../../services/delivery/delivery-slot.service';
+import { deliveryFeeService } from '../../services/delivery/delivery-fee.service';
 
 const router = Router();
 
@@ -65,6 +66,7 @@ router.post('/schedule', async (req: Request, res: Response, next: NextFunction)
       include: { rules: true },
     });
 
+    deliveryFeeService.clearCache();
     ResponseUtil.success(res, slot, 'Time slot created');
   } catch (error) {
     next(error);
@@ -114,6 +116,7 @@ router.put('/schedule/:id', async (req: Request, res: Response, next: NextFuncti
       include: { rules: true },
     });
 
+    deliveryFeeService.clearCache();
     ResponseUtil.success(res, slot, 'Time slot updated');
   } catch (error) {
     next(error);
@@ -135,6 +138,7 @@ router.delete('/schedule/:id', async (req: Request, res: Response, next: NextFun
       data: { isActive: false },
     });
 
+    deliveryFeeService.clearCache();
     ResponseUtil.success(res, { id }, 'Time slot deactivated');
   } catch (error) {
     next(error);

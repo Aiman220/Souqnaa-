@@ -21,6 +21,7 @@ import {
 import { OrderStateMachine } from './order.state-machine';
 import { SocketService } from '../../services/websocket/socket.service';
 import { deliveryQuoteService } from '../../services/delivery/delivery-quote.service';
+import { allocateMultiSellerDeliveryFees } from '../../services/delivery/delivery-fee.service';
 import { interGovernorateTrackingService } from '../../services/delivery/inter-governorate-tracking.service';
 import { supportedAreasService } from '../locations/supported-areas.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
@@ -180,6 +181,12 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       purchaseMode = 'CART_CHECKOUT',
       buyNowItem,
       selectedCartItemIds,
+      // Optional quote parity snapshot fields from client
+      expectedDeliveryFee,
+      quotedDeliveryFee,
+      quotedTotalDeliveryFee,
+      expectedDestinationAreaId,
+      expectedDeliveryMethodCode,
     } = req.body;
 
     // Check Idempotency Key (prevent duplicate orders on double taps / network retries)
@@ -576,7 +583,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       sellerGroups.set(sellerId, group);
     }
 
-    const isExpress = deliveryMethodCode === 'express' || deliveryScheduleType === 'EXPRESS';
+    const isExpress = deliveryMethodCode === 'express' || deliveryMethodCode === 'inter_governorate_express' || deliveryScheduleType === 'EXPRESS';
     const finalScheduleType = isExpress ? 'EXPRESS' : (deliveryScheduleType === 'SCHEDULED' ? 'SCHEDULED' : 'ASAP');
 
     // Authoritative resolution of active Delivery Methods
@@ -621,7 +628,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       const items = sellerGroups.get(sellerId) || [];
       const storeId = items[0]?.product?.storeId || '';
       const resolvedMethod = resolvedSellerDeliveryMethods.get(sellerId) || defaultDeliveryMethod;
-      const isSellerExpress = resolvedMethod?.code?.toLowerCase() === 'express';
+      const isSellerExpress = Boolean(resolvedMethod?.code?.toLowerCase().includes('express')) || isExpress;
 
       const heavyItems = items.map((it: any) => ({
         productId: it.product?.id,
@@ -820,6 +827,54 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       }
     }
 
+    // Verify client's quoted snapshot inputs against authoritative server quote if supplied
+    const clientExpectedFeeRaw = expectedDeliveryFee ?? quotedDeliveryFee ?? quotedTotalDeliveryFee;
+    if (!isDigitalOnly) {
+      if (
+        expectedDestinationAreaId &&
+        destinationAreaId &&
+        String(expectedDestinationAreaId) !== String(destinationAreaId)
+      ) {
+        throw new AppError(
+          'تغيرت منطقة التوصيل عن عرض السعر المحدد. يرجى تحديث عرض التوصيل قبل تأكيد الطلب.',
+          409,
+          'QUOTE_DESTINATION_MISMATCH',
+        );
+      }
+      if (
+        expectedDeliveryMethodCode &&
+        checkoutDeliveryMethodCode &&
+        String(expectedDeliveryMethodCode).toLowerCase() !== checkoutDeliveryMethodCode
+      ) {
+        throw new AppError(
+          'تغيرت طريقة التوصيل عن عرض السعر المحدد. يرجى تحديث عرض التوصيل قبل تأكيد الطلب.',
+          409,
+          'QUOTE_METHOD_MISMATCH',
+        );
+      }
+      if (
+        clientExpectedFeeRaw !== undefined &&
+        clientExpectedFeeRaw !== null &&
+        clientExpectedFeeRaw !== '' &&
+        Number.isFinite(Number(clientExpectedFeeRaw))
+      ) {
+        if (Math.abs(quote.totalDeliveryFee - Number(clientExpectedFeeRaw)) > 1) {
+          throw new AppError(
+            'تغيرت رسوم التوصيل المعتمدة عن العرض المعروض. يرجى تحديث عرض التوصيل ثم إعادة المحاولة.',
+            409,
+            'QUOTE_STALE_OR_CHANGED',
+          );
+        }
+      }
+    }
+
+    // Reconcile per-seller original delivery fees to parent quote.totalDeliveryFee (handles COMBINED, MAXIMUM_FEE, PER_SELLER)
+    const allocatedSellerDeliveryMap = allocateMultiSellerDeliveryFees(
+      quote.sellerQuotes,
+      quote.totalDeliveryFee,
+      quote.policy,
+    );
+
     // 1.1 Universal Shipping Promotions & First-Order Free Shipping Authoritative Evaluation & Reservation
     let universalCalculation: ShippingFundingBreakdown | null = null;
     let appliedUniversalPromotion: any = null;
@@ -859,7 +914,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
 
       const rawSellerDeliveries = quote.sellerQuotes.map((sq: any) => ({
         sellerId: sq.sellerId,
-        deliveryFee: sq.deliveryFee,
+        deliveryFee: allocatedSellerDeliveryMap.get(sq.sellerId) ?? sq.deliveryFee,
         deliveryZone: sq.zoneName || undefined,
       }));
 
@@ -946,7 +1001,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
             deliveryZoneName: quote.sellerQuotes[0]?.zoneName || null,
             sellerQuotes: quote.sellerQuotes.map((sq: any) => ({
               sellerId: sq.sellerId,
-              deliveryFee: sq.deliveryFee,
+              deliveryFee: allocatedSellerDeliveryMap.get(sq.sellerId) ?? sq.deliveryFee,
             })),
             idempotencyKey: idempotencyKey ? `fos_${idempotencyKey}` : undefined,
           });
@@ -1219,7 +1274,14 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         },
       });
 
-      const sellerOrdersList: Array<{ id: string; sellerId: string; sellerOrderNumber: string; sellerSubtotal: number }> = [];
+      const sellerOrdersList: Array<{
+        id: string;
+        sellerId: string;
+        sellerOrderNumber: string;
+        sellerSubtotal: number;
+        customerDeliveryCharge: number;
+        shippingPromotionDiscount: number;
+      }> = [];
 
       // 2. Create immutable Address Snapshot (only if physical delivery address exists)
       if (address) {
@@ -1297,7 +1359,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         const sellerVoucherShipDiscount = sellerBreakdown?.shippingDiscount || 0;
         const sellerVoucherShipFunding = sellerBreakdown?.shippingFundingType || 'PLATFORM';
 
-        const origSellerDelivery = sellerAlloc?.originalDeliveryFee ?? (sq?.deliveryFee ?? 0.0);
+        const origSellerDelivery = sellerAlloc?.originalDeliveryFee ?? (allocatedSellerDeliveryMap.get(sellerId) ?? (sq?.deliveryFee ?? 0.0));
         const promoShipDiscount = sellerAlloc?.shippingPromotionDiscount ?? 0.0;
         const totalSellerShipDiscount = Math.min(origSellerDelivery, promoShipDiscount + sellerVoucherShipDiscount);
         const sellerCustCharge = Math.max(0, origSellerDelivery - totalSellerShipDiscount);
@@ -1360,7 +1422,14 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           },
         });
         sellerOrderMap.set(sellerId, sellerOrder.id);
-        sellerOrdersList.push({ id: sellerOrder.id, sellerId, sellerOrderNumber, sellerSubtotal });
+        sellerOrdersList.push({
+          id: sellerOrder.id,
+          sellerId,
+          sellerOrderNumber,
+          sellerSubtotal,
+          customerDeliveryCharge: sellerCustCharge,
+          shippingPromotionDiscount: totalSellerShipDiscount,
+        });
 
         // Create Seller Order status history
         await tx.orderStatusHistory.create({
@@ -1810,8 +1879,15 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       if (sq) {
         const sellerAlloc = (universalCalculation?.sellerBreakdown?.find((b: any) => b.sellerId === so.sellerId)) ||
           (firstOrderCalculation?.sellerBreakdown?.find((b) => b.sellerId === so.sellerId));
-        const sellerCustCharge = sellerAlloc?.customerDeliveryCharge ?? (sq?.deliveryFee ?? 0.0);
-        const sellerShipDiscount = sellerAlloc?.shippingPromotionDiscount ?? 0.0;
+        const sellerCustCharge =
+          (so as any).customerDeliveryCharge ??
+          sellerAlloc?.customerDeliveryCharge ??
+          allocatedSellerDeliveryMap.get(so.sellerId) ??
+          (sq?.deliveryFee ?? 0.0);
+        const sellerShipDiscount =
+          (so as any).shippingPromotionDiscount ??
+          sellerAlloc?.shippingPromotionDiscount ??
+          0.0;
         await deliveryQuoteService.saveSnapshot(so.id, sq, {
           deliveryScheduleType: finalScheduleType,
           deliveryDate,

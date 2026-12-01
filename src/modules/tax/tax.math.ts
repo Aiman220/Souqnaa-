@@ -6,14 +6,99 @@
 
 import { Prisma, RoundingStrategy } from '@prisma/client';
 
+export type DecimalInput = Prisma.Decimal | number | string;
+
 export class TaxMath {
   private static readonly DEFAULT_DECIMALS = 2;
 
-  private static decimal(value: number): Prisma.Decimal {
-    if (typeof value !== 'number' || !Number.isFinite(value)) {
-      throw new RangeError('Financial calculations require finite numeric inputs.');
+  public static toDecimal(value: DecimalInput): Prisma.Decimal {
+    if (value instanceof Prisma.Decimal) {
+      if (!value.isFinite()) {
+        throw new RangeError('Financial calculations require finite decimal inputs.');
+      }
+      return value;
     }
-    return new Prisma.Decimal(value.toString());
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) {
+        throw new RangeError('Financial calculations require finite numeric inputs.');
+      }
+      return new Prisma.Decimal(value.toString());
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+        throw new RangeError('Financial calculations require valid decimal strings.');
+      }
+      return new Prisma.Decimal(trimmed);
+    }
+    throw new RangeError('Unsupported financial input type.');
+  }
+
+  public static addExact(
+    a: DecimalInput,
+    b: DecimalInput,
+    decimals: number = this.DEFAULT_DECIMALS,
+    strategy: RoundingStrategy = RoundingStrategy.HALF_UP
+  ): Prisma.Decimal {
+    this.validateDecimals(decimals);
+    return this.toDecimal(a)
+      .plus(this.toDecimal(b))
+      .toDecimalPlaces(decimals, this.decimalRoundingMode(strategy));
+  }
+
+  public static subtractExact(
+    a: DecimalInput,
+    b: DecimalInput,
+    decimals: number = this.DEFAULT_DECIMALS,
+    strategy: RoundingStrategy = RoundingStrategy.HALF_UP
+  ): Prisma.Decimal {
+    this.validateDecimals(decimals);
+    return this.toDecimal(a)
+      .minus(this.toDecimal(b))
+      .toDecimalPlaces(decimals, this.decimalRoundingMode(strategy));
+  }
+
+  public static multiplyExact(
+    a: DecimalInput,
+    b: DecimalInput,
+    decimals: number = this.DEFAULT_DECIMALS,
+    strategy: RoundingStrategy = RoundingStrategy.HALF_UP
+  ): Prisma.Decimal {
+    this.validateDecimals(decimals);
+    return this.toDecimal(a)
+      .mul(this.toDecimal(b))
+      .toDecimalPlaces(decimals, this.decimalRoundingMode(strategy));
+  }
+
+  public static divideExact(
+    a: DecimalInput,
+    b: DecimalInput,
+    decimals: number = this.DEFAULT_DECIMALS,
+    strategy: RoundingStrategy = RoundingStrategy.HALF_UP
+  ): Prisma.Decimal {
+    this.validateDecimals(decimals);
+    const divisor = this.toDecimal(b);
+    if (divisor.isZero()) throw new RangeError('Financial division by zero is not valid.');
+    return this.toDecimal(a)
+      .div(divisor)
+      .toDecimalPlaces(decimals, this.decimalRoundingMode(strategy));
+  }
+
+  public static sumExact(
+    values: DecimalInput[],
+    decimals: number = this.DEFAULT_DECIMALS,
+    strategy: RoundingStrategy = RoundingStrategy.HALF_UP
+  ): Prisma.Decimal {
+    this.validateDecimals(decimals);
+    let acc = new Prisma.Decimal(0);
+    for (const v of values) {
+      acc = acc.plus(this.toDecimal(v));
+    }
+    return acc.toDecimalPlaces(decimals, this.decimalRoundingMode(strategy));
+  }
+
+  private static decimal(value: number): Prisma.Decimal {
+    return this.toDecimal(value);
   }
 
   private static validateDecimals(decimals: number): void {

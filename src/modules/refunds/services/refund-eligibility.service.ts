@@ -2,6 +2,7 @@ import { prisma } from '../../../database/prisma';
 import { AppError } from '../../../middleware/error.middleware';
 import { RefundStatus, OrderStatus, PaymentStatus, DisputeStatus, ReturnRequestStatus, SellerOrderStatus } from '@prisma/client';
 import { RemoteConfigService } from '../../remote-config/remote-config.service';
+import { TaxMath } from '../../tax/tax.math';
 
 export interface RefundableItemCheck {
   orderItemId: string;
@@ -324,7 +325,7 @@ export class RefundEligibilityService {
     const capturedAmount = order.payment?.amount ?? order.total;
     const authoritativeRemaining = Math.max(
       0,
-      parseFloat((capturedAmount - totalSuccessfulRefunded - totalPendingRefund).toFixed(2))
+      TaxMath.subtract(TaxMath.subtract(capturedAmount, totalSuccessfulRefunded), totalPendingRefund)
     );
 
     const hasAnyEligibleItem = itemEligibilityList.some((i) => i.isEligible);
@@ -466,20 +467,22 @@ export class RefundEligibilityService {
         );
       }
 
-      const unitEffectivePrice = eligibleItem.effectiveItemTotal / eligibleItem.originalQuantity;
       const computedItemRefund = Math.min(
         eligibleItem.remainingRefundableAmount,
-        parseFloat((unitEffectivePrice * reqItem.quantity).toFixed(2))
+        TaxMath.divide(
+          TaxMath.multiply(eligibleItem.effectiveItemTotal, reqItem.quantity, 4),
+          eligibleItem.originalQuantity
+        )
       );
 
-      if (reqItem.requestedAmount && reqItem.requestedAmount > computedItemRefund + 0.01) {
+      if (reqItem.requestedAmount && reqItem.requestedAmount > TaxMath.add(computedItemRefund, 0.01)) {
         throw new AppError(
           `المبلغ المطلوب للمنتج [${eligibleItem.productName}] (${reqItem.requestedAmount}) يتجاوز الحد الأقصى المسموح به (${computedItemRefund})`,
           400
         );
       }
 
-      totalAmount += computedItemRefund;
+      totalAmount = TaxMath.add(totalAmount, computedItemRefund);
       validatedItems.push({
         orderItemId: dbOrderItem.id,
         productId: dbOrderItem.productId,
@@ -489,7 +492,7 @@ export class RefundEligibilityService {
       });
     }
 
-    if (totalAmount > eligibility.remainingRefundableTotal + 0.01) {
+    if (totalAmount > TaxMath.add(eligibility.remainingRefundableTotal, 0.01)) {
       throw new AppError(
         `إجمالي المبلغ المطلوب (${totalAmount}) يتجاوز الحد المتبقي القابل للاسترجاع في هذا الطلب (${eligibility.remainingRefundableTotal})`,
         400
@@ -501,7 +504,7 @@ export class RefundEligibilityService {
       sellerId: detectedSellerId!,
       sellerOrderId: detectedSellerOrderId!,
       validatedItems,
-      totalAuthoritativeAmount: parseFloat(totalAmount.toFixed(2)),
+      totalAuthoritativeAmount: TaxMath.round(totalAmount),
       remainingRefundableTotal: eligibility.remainingRefundableTotal,
     };
   }

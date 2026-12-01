@@ -108,6 +108,57 @@ class MockFinancialTx {
   public rowLockManager = globalRowLockManager;
   public simulateCodEligibilityFailure = false;
   public simulateNotificationFailure = false;
+  public simulateWalletCreditFailure = false;
+  public queryRawCalls: string[] = [];
+  private activeTxId: string | null = null;
+
+  public async runInTx<T>(fn: (tx: MockFinancialTx) => Promise<T>): Promise<T> {
+    const snapshot = {
+      walletAccounts: structuredClone(this.walletAccounts),
+      walletLedgerEntries: structuredClone(this.walletLedgerEntries),
+      walletTransactions: structuredClone(this.walletTransactions),
+      payments: structuredClone(this.payments),
+      refundRequests: structuredClone(this.refundRequests),
+      refundExecutionLocks: structuredClone(this.refundExecutionLocks),
+      refundStatusHistories: structuredClone(this.refundStatusHistories),
+      sellerOrders: structuredClone(this.sellerOrders),
+      orderItems: structuredClone(this.orderItems),
+      refundRequestItems: structuredClone(this.refundRequestItems),
+      orders: structuredClone(this.orders),
+      notifications: structuredClone(this.notifications),
+      manualWalletTransferRequests: structuredClone(this.manualWalletTransferRequests),
+      sellerBalances: structuredClone(this.sellerBalances),
+      sellerTransactions: structuredClone(this.sellerTransactions),
+      customerCodQualifyingOrders: structuredClone(this.customerCodQualifyingOrders),
+      customerCodProfiles: structuredClone(this.customerCodProfiles),
+    };
+    const prevTxId = this.activeTxId;
+    this.activeTxId = `tx-${Math.random()}`;
+    try {
+      return await fn(this);
+    } catch (err) {
+      this.walletAccounts = snapshot.walletAccounts;
+      this.walletLedgerEntries = snapshot.walletLedgerEntries;
+      this.walletTransactions = snapshot.walletTransactions;
+      this.payments = snapshot.payments;
+      this.refundRequests = snapshot.refundRequests;
+      this.refundExecutionLocks = snapshot.refundExecutionLocks;
+      this.refundStatusHistories = snapshot.refundStatusHistories;
+      this.sellerOrders = snapshot.sellerOrders;
+      this.orderItems = snapshot.orderItems;
+      this.refundRequestItems = snapshot.refundRequestItems;
+      this.orders = snapshot.orders;
+      this.notifications = snapshot.notifications;
+      this.manualWalletTransferRequests = snapshot.manualWalletTransferRequests;
+      this.sellerBalances = snapshot.sellerBalances;
+      this.sellerTransactions = snapshot.sellerTransactions;
+      this.customerCodQualifyingOrders = snapshot.customerCodQualifyingOrders;
+      this.customerCodProfiles = snapshot.customerCodProfiles;
+      throw err;
+    } finally {
+      this.activeTxId = prevTxId;
+    }
+  }
 
   public walletAccount = {
     findUnique: async (args: any) => {
@@ -132,6 +183,9 @@ class MockFinancialTx {
 
   public walletLedgerEntry = {
     create: async (args: any) => {
+      if (this.simulateWalletCreditFailure) {
+        throw new Error('Database constraint violation in wallet credit');
+      }
       const rec = { id: `wle-${Date.now()}-${Math.random()}`, createdAt: new Date(), ...args.data };
       this.walletLedgerEntries.push(rec);
       return rec;
@@ -324,6 +378,28 @@ class MockFinancialTx {
       return rec;
     },
   };
+
+  async $queryRaw<T = any>(strings: TemplateStringsArray, ...values: any[]): Promise<T> {
+    const sql = strings.join('?');
+    this.queryRawCalls.push(sql);
+    if (sql.includes('"WalletAccount"') && sql.includes('FOR UPDATE') && values[0]) {
+      const accountId = String(values[0]);
+      const lockOwner = this.activeTxId || `qraw-${Math.random()}`;
+      await this.rowLockManager.acquireRowLock(`wallet:${accountId}`, lockOwner);
+      const found = this.walletAccounts.find((a) => a.id === accountId);
+      this.rowLockManager.releaseRowLock(`wallet:${accountId}`, lockOwner);
+      return (found ? [{ id: found.id }] : []) as unknown as T;
+    }
+    return [] as unknown as T;
+  }
+
+  async $queryRawUnsafe<T = any>(_query: string, ..._values: any[]): Promise<T> {
+    return [] as unknown as T;
+  }
+
+  async $executeRaw(_strings: TemplateStringsArray, ..._values: any[]): Promise<number> {
+    return 1;
+  }
 
   async $executeRawUnsafe(query: string, ...values: any[]): Promise<any> {
     return 1;
@@ -897,23 +973,35 @@ async function runCompleteRefundAuditTests() {
   // Scenario 13: Wallet failure: all related database changes roll back
   console.log('\n--- Scenario 13: Wallet Failure: Atomic Transaction Rollback ---');
   {
+    const tx = new MockFinancialTx();
+    tx.simulateWalletCreditFailure = true;
+    tx.walletAccounts.push({ id: 'wacc-13', userId: 'cust-13', currency: 'YER', availableBalance: 500.0 });
+    tx.payments.push({ id: 'pay-13', orderId: 'order-13', method: PaymentMethodType.WALLET, amount: 5000.0, status: PaymentStatus.PAID });
+    tx.sellerOrders.push({ id: 'so-13', orderId: 'order-13', sellerId: 'seller-13', subtotal: 5000.0, deliveryFee: 0, sellerPayout: 40000.0, status: SellerOrderStatus.DELIVERED });
+    tx.refundRequests.push({
+      id: 'rf-13',
+      orderId: 'order-13',
+      sellerOrderId: 'so-13',
+      customerId: 'cust-13',
+      requestedAmount: 5000.0,
+      approvedAmount: 5000.0,
+      refundNumber: 'RF-013',
+      status: RefundStatus.REFUND_PENDING,
+      destination: RefundDestination.ORIGINAL_PAYMENT_METHOD,
+    });
+
     let rollbackOccurred = false;
-    let sellerBalance = 40000.0;
-
     try {
-      // Simulate transaction begin
-      sellerBalance -= 5000.0; // Deducted inside tx
-
-      // Simulate failure in CustomerWalletService
-      throw new Error('Database constraint violation in wallet credit');
+      await tx.runInTx((scopedTx) => executeAuditedRefundWorkflow(scopedTx.refundRequests[0], scopedTx));
     } catch (err: any) {
-      // PostgreSQL Transaction Rollback
-      sellerBalance = 40000.0; // Rollback restores pre-tx state
       rollbackOccurred = true;
     }
 
     assert(rollbackOccurred === true, 'Scenario 13: Transaction correctly aborted on wallet credit failure');
-    assert(sellerBalance === 40000.0, 'Scenario 13: Seller balance 100% restored with zero orphan debit');
+    assert(tx.sellerOrders[0].sellerPayout === 40000.0, 'Scenario 13: Seller payout 100% restored with zero orphan debit');
+    assert(tx.walletAccounts[0].availableBalance === 500.0, 'Scenario 13: Customer wallet balance restored untouched after rollback');
+    assert(tx.walletLedgerEntries.length === 0 && tx.walletTransactions.length === 0, 'Scenario 13: Zero orphan ledger or transaction rows survive rollback');
+    assert(tx.refundExecutionLocks.length === 0 && tx.refundRequests[0].status === RefundStatus.REFUND_PENDING, 'Scenario 13: Lock and refund status rolled back to pre-transaction state');
   }
 
   // Scenario 14: COD eligibility failure: atomic risk-control invariant
@@ -1064,6 +1152,57 @@ async function runCompleteRefundAuditTests() {
     // Early return: no duplicate update or profile mutation occurs
     const prof = tx.customerCodProfiles[0];
     assert(prof.qualifyingOrdersCount === 0, 'Scenario 19: Duplicate refund completion causes zero duplicate decrement or state corruption');
+  }
+
+  // Scenario 20: CustomerWalletService ledger, balance snapshots, $queryRaw row-lock, and duplicate idempotency
+  console.log('\n--- Scenario 20: CustomerWalletService Idempotency, Balance Snapshots & $queryRaw Lock Verification ---');
+  {
+    const tx = new MockFinancialTx();
+    const customerId = 'cust-20';
+    const orderId = 'order-20';
+    const refundId = 'rf-20';
+
+    tx.walletAccounts.push({ id: 'wacc-20', userId: customerId, currency: 'YER', availableBalance: 2500.0 });
+    tx.payments.push({ id: 'pay-20', orderId, method: PaymentMethodType.WALLET, amount: 7500.0, status: PaymentStatus.PAID });
+    tx.refundRequests.push({
+      id: refundId,
+      orderId,
+      customerId,
+      requestedAmount: 7500.0,
+      approvedAmount: 7500.0,
+      refundNumber: 'RF-020',
+      status: RefundStatus.REFUND_PENDING,
+      destination: RefundDestination.CUSTOMER_WALLET,
+    });
+
+    const first = await CustomerWalletService.creditRefund(
+      {
+        refundId,
+        customerId,
+        amount: 7500,
+        currency: 'YER',
+        orderNumber: 'ORD-020',
+        refundNumber: 'RF-020',
+      },
+      tx
+    );
+    const second = await CustomerWalletService.creditRefund(
+      {
+        refundId,
+        customerId,
+        amount: 7500,
+        currency: 'YER',
+        orderNumber: 'ORD-020',
+        refundNumber: 'RF-020',
+      },
+      tx
+    );
+
+    assert(first.alreadyProcessed === false && second.alreadyProcessed === true, 'Scenario 20: CustomerWalletService enforces refundId idempotency cleanly');
+    assert(tx.walletAccounts[0].availableBalance === 10000.0, 'Scenario 20: Wallet balance changed accurately (2,500 -> 10,000 YER)');
+    assert(tx.walletLedgerEntries.length === 1 && tx.walletLedgerEntries[0].balanceBefore === 2500 && tx.walletLedgerEntries[0].balanceAfter === 10000, 'Scenario 20: WalletLedgerEntry recorded exact before (2,500) and after (10,000) snapshots');
+    assert(tx.walletTransactions.length === 1 && tx.walletTransactions[0].refundId === refundId, 'Scenario 20: Exactly one WalletTransaction persisted for refundId');
+    assert(tx.queryRawCalls.some((q) => q.includes('"WalletAccount"') && q.includes('FOR UPDATE')), 'Scenario 20: Mock tx executed $queryRaw SELECT ... FOR UPDATE lock');
   }
 
   console.log('\n================================================================');

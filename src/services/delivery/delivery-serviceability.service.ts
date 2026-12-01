@@ -356,11 +356,8 @@ export class DeliveryServiceabilityService {
   public async invalidateServiceabilityCache(): Promise<void> {
     this.localServiceableStoresCache.clear();
     try {
-      // Invalidate home feed and discovery caches
       await redis.del('cache:home:feed');
-      // Scan and delete serviceability keys in Redis
-      // Invalidate home feed and memory cache
-      await redis.del('cache:home:feed');
+      await redis.delPattern('souqna:delivery:serviceable_stores:*');
     } catch (_) {}
   }
 }

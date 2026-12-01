@@ -11,6 +11,8 @@ import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { interGovernorateRouteService } from '../../services/delivery/inter-governorate-route.service';
 import { interGovernorateTrackingService } from '../../services/delivery/inter-governorate-tracking.service';
+import { deliveryFeeService } from '../../services/delivery/delivery-fee.service';
+import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
 
 const router = Router();
 
@@ -38,6 +40,8 @@ router.get('/routes', async (req: Request, res: Response, next: NextFunction) =>
 router.post('/seed-routes', async (req: Request, res: Response, next: NextFunction) => {
   try {
     await interGovernorateRouteService.seedDefaultRoutes();
+    deliveryFeeService.clearCache();
+    void deliveryServiceabilityService.invalidateServiceabilityCache();
     const routes = await interGovernorateRouteService.listRoutes();
     ResponseUtil.created(res, routes, 'تم تهيئة مسارات المحافظات الافتراضية بنجاح (المسارات معطلة افتراضياً بانتظار الاعتماد)');
   } catch (error) {
@@ -72,6 +76,8 @@ router.post('/routes', async (req: Request, res: Response, next: NextFunction) =
   try {
     const ipAddress = req.ip || req.socket.remoteAddress;
     const route = await interGovernorateRouteService.createRoute(req.body, req.user?.userId, ipAddress);
+    deliveryFeeService.clearCache();
+    void deliveryServiceabilityService.invalidateServiceabilityCache();
     ResponseUtil.created(res, route, 'تم إنشاء المسار بنجاح');
   } catch (error) {
     next(error);
@@ -84,6 +90,8 @@ router.put('/routes/:id', async (req: Request, res: Response, next: NextFunction
     const id = String(req.params.id);
     const ipAddress = req.ip || req.socket.remoteAddress;
     const updated = await interGovernorateRouteService.updateRoute(id, req.body, req.user?.userId, ipAddress);
+    deliveryFeeService.clearCache();
+    void deliveryServiceabilityService.invalidateServiceabilityCache();
     ResponseUtil.success(res, updated, 'تم تحديث تسعيرة وإعدادات المسار بنجاح');
   } catch (error) {
     next(error);
@@ -99,6 +107,8 @@ router.patch('/routes/:id/toggle', async (req: Request, res: Response, next: Nex
 
     const ipAddress = req.ip || req.socket.remoteAddress;
     const updated = await interGovernorateRouteService.toggleRouteActive(id, isActive, req.user?.userId, ipAddress);
+    deliveryFeeService.clearCache();
+    void deliveryServiceabilityService.invalidateServiceabilityCache();
     ResponseUtil.success(res, updated, `تم ${isActive ? 'تفعيل' : 'تعطيل'} المسار بنجاح`);
   } catch (error) {
     next(error);
@@ -111,6 +121,8 @@ router.delete('/routes/:id', async (req: Request, res: Response, next: NextFunct
     const id = String(req.params.id);
     const ipAddress = req.ip || req.socket.remoteAddress;
     await interGovernorateRouteService.toggleRouteActive(id, false, req.user?.userId, ipAddress);
+    deliveryFeeService.clearCache();
+    void deliveryServiceabilityService.invalidateServiceabilityCache();
     ResponseUtil.success(res, null, 'تم إيقاف تفعيل المسار بنجاح');
   } catch (error) {
     next(error);

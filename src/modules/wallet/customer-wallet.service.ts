@@ -1,9 +1,11 @@
 import { prisma } from '../../database/prisma';
 import { redisService } from '../../database/redis';
 import { AppError } from '../../middleware/error.middleware';
-import { WalletTxType, WalletTxStatus, NotificationType } from '@prisma/client';
+import { WalletTxType, WalletTxStatus, NotificationType, Prisma } from '@prisma/client';
 import { notificationEventBus } from '../notifications/services/event-bus';
 import { NotificationEventFactory } from '../notifications/events/domain-events';
+import { parseYERAmount } from '../../utils/non-negative-money.util';
+import { TaxMath } from '../tax/tax.math';
 
 export class CustomerWalletService {
   /**
@@ -36,37 +38,25 @@ export class CustomerWalletService {
     const account = await this.getOrCreateAccount(userId);
 
     // Compute balance from immutable ledger entries to ensure financial consistency
-    const ledgerAggregates = await prisma.walletLedgerEntry.groupBy({
-      by: ['direction'],
-      where: {
-        walletAccountId: account.id,
-        status: WalletTxStatus.COMPLETED,
-      },
-      _sum: {
-        amount: true,
-      },
-    });
+    const ledgerAggregates = await prisma.$queryRaw<Array<{ direction: string; totalAmount: string }>>`
+      SELECT "direction",
+             COALESCE(SUM("amount"::text::numeric), 0)::text AS "totalAmount"
+      FROM "WalletLedgerEntry"
+      WHERE "walletAccountId" = ${account.id}
+        AND "status" = ${WalletTxStatus.COMPLETED}::"WalletTxStatus"
+      GROUP BY "direction"
+    `;
 
-    let totalCredits = 0;
-    let totalDebits = 0;
+    let totalCredits = new Prisma.Decimal(0);
+    let totalDebits = new Prisma.Decimal(0);
     for (const agg of ledgerAggregates) {
-      if (agg.direction === 'CREDIT') {
-        totalCredits = agg._sum.amount || 0;
-      } else if (agg.direction === 'DEBIT') {
-        totalDebits = agg._sum.amount || 0;
-      }
+      if (agg.direction === 'CREDIT') totalCredits = new Prisma.Decimal(agg.totalAmount);
+      else if (agg.direction === 'DEBIT') totalDebits = new Prisma.Decimal(agg.totalAmount);
     }
 
-    const authoritativeBalance = parseFloat((totalCredits - totalDebits).toFixed(2));
-
-    // Auto-heal cached balance if drifted
-    if (Math.abs(account.availableBalance - authoritativeBalance) > 0.009) {
-      await prisma.walletAccount.update({
-        where: { id: account.id },
-        data: { availableBalance: authoritativeBalance },
-      });
-      account.availableBalance = authoritativeBalance;
-    }
+    const ledgerBalance = totalCredits.minus(totalDebits);
+    const cachedBalance = new Prisma.Decimal(account.availableBalance.toString());
+    const balanceDifference = cachedBalance.minus(ledgerBalance);
 
     const totalTransactions = await prisma.walletTransaction.count({
       where: { walletAccountId: account.id },
@@ -78,10 +68,12 @@ export class CustomerWalletService {
       currency: account.currency,
       availableBalance: account.availableBalance,
       pendingBalance: account.pendingBalance,
-      totalCredits,
-      totalDebits,
+      totalCredits: totalCredits.toNumber(),
+      totalDebits: totalDebits.toNumber(),
+      ledgerBalanceExact: ledgerBalance.toString(),
+      balanceDifferenceExact: balanceDifference.toString(),
       totalTransactions,
-      ledgerConsistent: true,
+      ledgerConsistent: cachedBalance.equals(ledgerBalance),
     };
   }
 
@@ -250,7 +242,7 @@ export class CustomerWalletService {
     params: {
       refundId: string;
       customerId: string;
-      amount: number;
+      amount: string | number;
       currency: string;
       orderNumber: string;
       refundNumber: string;
@@ -258,11 +250,8 @@ export class CustomerWalletService {
     },
     txClient?: any
   ) {
-    const { refundId, customerId, amount, currency, orderNumber, refundNumber, adminUserId } = params;
-
-    if (amount <= 0) {
-      throw new AppError('مبلغ الاسترجاع يجب أن يكون أكبر من الصفر', 400);
-    }
+    const { refundId, customerId, currency, orderNumber, refundNumber, adminUserId } = params;
+    const amount = parseYERAmount(params.amount, 'Refund amount', { minMinorUnits: 1n });
 
     const runner = async (tx: any) => {
       // 1. Lock/Fetch account
@@ -278,6 +267,14 @@ export class CustomerWalletService {
         },
       }));
 
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "WalletAccount" WHERE "id" = ${targetAccount.id} FOR UPDATE
+      `;
+      const lockedAccount = await tx.walletAccount.findUnique({ where: { id: targetAccount.id } });
+      if (!lockedAccount || !Number.isFinite(lockedAccount.availableBalance) || lockedAccount.availableBalance < 0) {
+        throw new AppError('رصيد محفظة العميل غير صالح؛ أوقف الاسترداد للمطابقة.', 409, 'WALLET_BALANCE_INVALID');
+      }
+
       // 2. Idempotency Check: prevent duplicate refund credit
       const existingTx = await tx.walletTransaction.findFirst({
         where: {
@@ -291,12 +288,15 @@ export class CustomerWalletService {
         return {
           alreadyProcessed: true,
           transaction: existingTx,
-          account: targetAccount,
+          account: lockedAccount,
         };
       }
 
-      const balanceBefore = targetAccount.availableBalance;
-      const balanceAfter = parseFloat((balanceBefore + amount).toFixed(2));
+      const balanceBefore = lockedAccount.availableBalance;
+      const balanceAfter = new Prisma.Decimal(balanceBefore.toString())
+        .plus(new Prisma.Decimal(amount.toString()))
+        .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+        .toNumber();
       const refNumber = `WTX-REF-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
 
       // 3. Create Immutable Ledger Entry
@@ -338,10 +338,10 @@ export class CustomerWalletService {
         },
       });
 
-      // 5. Update cached account available balance (WALL-001: atomic increment)
+      // 5. Update the balance calculated while holding the account row lock.
       const updatedAccount = await tx.walletAccount.update({
         where: { id: targetAccount.id },
-        data: { availableBalance: { increment: amount } },
+        data: { availableBalance: balanceAfter },
       });
 
       return {
@@ -365,22 +365,30 @@ export class CustomerWalletService {
   static async manualAdjustment(params: {
     adminUserId: string;
     targetUserId: string;
-    amount: number;
+    amount: string | number;
     direction: 'CREDIT' | 'DEBIT';
     reason: string;
     reference?: string;
   }) {
-    const { adminUserId, targetUserId, amount, direction, reason, reference } = params;
+    const { adminUserId, targetUserId, direction, reason, reference } = params;
+    const amount = parseYERAmount(params.amount, 'Adjustment amount', { minMinorUnits: 1n });
 
     if (!reason || reason.trim().length < 5) {
       throw new AppError('سبب التسوية الإدارية إلزامي ومطلوب للتوثيق المالي', 400);
     }
-    if (!amount || amount <= 0) {
-      throw new AppError('مبلغ التسوية يجب أن يكون أكبر من الصفر', 400);
+    if (direction !== 'CREDIT' && direction !== 'DEBIT') {
+      throw new AppError('اتجاه التسوية الإدارية غير صالح', 400, 'INVALID_ADJUSTMENT_DIRECTION');
     }
 
     return await prisma.$transaction(async (tx) => {
-      const account = await this.getOrCreateAccount(targetUserId, tx);
+      const existingAccount = await this.getOrCreateAccount(targetUserId, tx);
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "WalletAccount" WHERE "id" = ${existingAccount.id} FOR UPDATE
+      `;
+      const account = await tx.walletAccount.findUnique({ where: { id: existingAccount.id } });
+      if (!account || !Number.isFinite(account.availableBalance) || account.availableBalance < 0) {
+        throw new AppError('رصيد المحفظة غير صالح؛ أوقف التسوية للمطابقة.', 409, 'WALLET_BALANCE_INVALID');
+      }
 
       if (direction === 'DEBIT' && account.availableBalance < amount) {
         throw new AppError(
@@ -390,9 +398,11 @@ export class CustomerWalletService {
       }
 
       const balanceBefore = account.availableBalance;
-      const balanceAfter = parseFloat(
-        (direction === 'CREDIT' ? balanceBefore + amount : balanceBefore - amount).toFixed(2)
-      );
+      const currentAmount = new Prisma.Decimal(balanceBefore.toString());
+      const adjustmentAmount = new Prisma.Decimal(amount.toString());
+      const balanceAfter = (direction === 'CREDIT'
+        ? currentAmount.plus(adjustmentAmount)
+        : currentAmount.minus(adjustmentAmount)).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toNumber();
       const txType = direction === 'CREDIT' ? WalletTxType.ADJUSTMENT_CREDIT : WalletTxType.ADJUSTMENT_DEBIT;
       const refNumber = `WTX-ADJ-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
 
@@ -430,12 +440,10 @@ export class CustomerWalletService {
         },
       });
 
-      // 3. Update account balance (WALL-001: atomic increment/decrement)
+      // 3. Post the balance value derived under the account row lock.
       const updatedAccount = await tx.walletAccount.update({
         where: { id: account.id },
-        data: {
-          availableBalance: direction === 'CREDIT' ? { increment: amount } : { decrement: amount },
-        },
+        data: { availableBalance: balanceAfter },
       });
 
       // 4. Audit Log
@@ -474,7 +482,7 @@ export class CustomerWalletService {
     return await prisma.$transaction(async (tx) => {
       const account = await tx.walletAccount.findUnique({ where: { userId } });
       if (!account) throw new AppError('لم يتم العثور على حساب المحفظة', 404);
-      const effectiveAvailable = parseFloat((account.availableBalance - account.pendingBalance).toFixed(2));
+      const effectiveAvailable = TaxMath.subtract(account.availableBalance, account.pendingBalance);
       if (amount > effectiveAvailable) throw new AppError(`الرصيد المتاح للسحب (${effectiveAvailable.toFixed(0)} ر.ي) غير كافٍ`, 400);
       const savedWallet = await tx.customerSavedWallet.findFirst({ where: { id: savedWalletId, userId } });
       if (!savedWallet) throw new AppError('المحفظة الرقمية المحددة غير موجودة أو لا تخصك', 404);
@@ -561,7 +569,7 @@ export class CustomerWalletService {
       }
       const accountId = accountRows[0].id as string;
       const balanceAfter = Number(accountRows[0].availableBalance);
-      const balanceBefore = parseFloat((balanceAfter + wr.amount).toFixed(2));
+      const balanceBefore = TaxMath.add(balanceAfter, wr.amount);
       await tx.walletLedgerEntry.create({
         data: {
           walletAccountId: accountId, type: WalletTxType.WITHDRAWAL_COMPLETED, direction: 'DEBIT',
@@ -691,7 +699,7 @@ export class CustomerWalletService {
       }
 
       const balanceBefore = account.availableBalance;
-      const balanceAfter = parseFloat((balanceBefore - amount).toFixed(2));
+      const balanceAfter = TaxMath.subtract(balanceBefore, amount);
       const refNumber = `WTX-ORD-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
 
       // 1. Create Ledger Entry
@@ -828,7 +836,7 @@ export class CustomerWalletService {
       }
 
       const balanceBefore = account.availableBalance;
-      const balanceAfter = parseFloat((balanceBefore + amount).toFixed(2));
+      const balanceAfter = TaxMath.add(balanceBefore, amount);
       const refNumber = `WTX-CRD-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
 
       // 1. Create Ledger Entry

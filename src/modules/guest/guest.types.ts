@@ -120,6 +120,7 @@ export interface GuestCheckoutPrepareRequest {
   contact: GuestContactInfo;
   address: GuestAddressInfo;
   deliveryMethodCode?: string; // 'standard' | 'express' | 'scheduled'
+  destinationAreaId?: string;
   isExpress?: boolean;
   deliveryScheduleType?: 'ASAP' | 'SCHEDULED' | 'EXPRESS';
   deliveryDate?: string;
@@ -154,6 +155,7 @@ export interface GuestCheckoutPrepareResponse {
   };
   warnings: string[];
   requiresAuthToFinalize: boolean;
+  deliveryQuote?: any;
   availablePaymentMethods: Array<{
     code: string;
     nameAr: string;

@@ -14,16 +14,40 @@ try {
 
 const database = parsed.pathname.replace(/^\//, '');
 const username = decodeURIComponent(parsed.username);
+const isPhase2Test =
+  parsed.port === '55439' &&
+  database === 'souqnaa_phase2_test' &&
+  username === 'souqnaa_phase2_runner' &&
+  Boolean(parsed.password);
+
+const isLocalClusterTest =
+  parsed.port === '54333' &&
+  database === 'souqnaa_test' &&
+  username === 'souqnaa_test_runner' &&
+  Boolean(parsed.password);
+const isPhase45Test =
+  parsed.port === '55440' &&
+  database === 'souqnaa_phase4_5_test' &&
+  username === 'souqnaa_phase4_5_runner' &&
+  Boolean(parsed.password);
+const isPhase46Test =
+  parsed.port === '55441' &&
+  database === 'souqnaa_phase4_6_test' &&
+  username === 'souqnaa_phase4_6_runner' &&
+  Boolean(parsed.password);
+const isPhase47Test =
+  parsed.port === '55442' &&
+  database === 'souqnaa_phase4_7_test' &&
+  username === 'souqnaa_phase4_7_runner' &&
+  Boolean(parsed.password);
+
 if (
   !['postgres:', 'postgresql:'].includes(parsed.protocol) ||
   parsed.hostname !== '127.0.0.1' ||
-  parsed.port !== '55439' ||
-  database !== 'souqnaa_phase2_test' ||
-  username !== 'souqnaa_phase2_runner' ||
-  !parsed.password ||
+  !(isPhase2Test || isLocalClusterTest || isPhase45Test || isPhase46Test || isPhase47Test) ||
   /render\.com|production|prod/i.test(`${parsed.hostname}/${database}/${username}`)
 ) {
-  throw new Error('NOT EXECUTED: database target rejected; require 127.0.0.1:55439/souqnaa_phase2_test and the dedicated souqnaa_phase2_runner credentials.');
+  throw new Error('NOT EXECUTED: database target rejected; require dedicated local PostgreSQL test instance on 127.0.0.1.');
 }
 
 // Force the explicit test URL before the application Prisma client can read
@@ -47,14 +71,42 @@ export async function assertIsolatedPostgresTarget(client: PrismaClient): Promis
            current_setting('server_version_num') AS server_version_num
   `;
   const target = rows[0];
-  if (
-    !target ||
-    target.database_name !== 'souqnaa_phase2_test' ||
-    target.database_user !== 'souqnaa_phase2_runner' ||
-    target.server_address !== '127.0.0.1' ||
-    target.server_port !== 55439 ||
-    Number(target.server_version_num) < 170000
-  ) {
+  const validPhase2 =
+    target &&
+    target.database_name === 'souqnaa_phase2_test' &&
+    target.database_user === 'souqnaa_phase2_runner' &&
+    target.server_address === '127.0.0.1' &&
+    target.server_port === 55439;
+
+  const validLocalCluster =
+    target &&
+    target.database_name === 'souqnaa_test' &&
+    target.database_user === 'souqnaa_test_runner' &&
+    target.server_address === '127.0.0.1' &&
+    target.server_port === 54333;
+
+  const validPhase45 =
+    target &&
+    target.database_name === 'souqnaa_phase4_5_test' &&
+    target.database_user === 'souqnaa_phase4_5_runner' &&
+    target.server_address === '127.0.0.1' &&
+    target.server_port === 55440;
+
+  const validPhase46 =
+    target &&
+    target.database_name === 'souqnaa_phase4_6_test' &&
+    target.database_user === 'souqnaa_phase4_6_runner' &&
+    target.server_address === '127.0.0.1' &&
+    target.server_port === 55441;
+
+  const validPhase47 =
+    target &&
+    target.database_name === 'souqnaa_phase4_7_test' &&
+    target.database_user === 'souqnaa_phase4_7_runner' &&
+    target.server_address === '127.0.0.1' &&
+    target.server_port === 55442;
+
+  if (!target || !(validPhase2 || validLocalCluster || validPhase45 || validPhase46 || validPhase47) || Number(target.server_version_num) < 170000) {
     throw new Error(`NOT EXECUTED: connected PostgreSQL target does not match the dedicated local test instance (${JSON.stringify(target)}).`);
   }
 }

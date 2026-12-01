@@ -11,6 +11,9 @@ import { prisma } from '../../database/prisma';
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { config } from '../../config';
+import { deliveryFeeService } from '../../services/delivery/delivery-fee.service';
+import { heavyDeliveryService } from '../../services/delivery/heavy-delivery.service';
+import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
 
 const router = Router();
 // Note: authenticate + requireAdmin is applied by the parent admin.routes.ts
@@ -70,6 +73,8 @@ const createPricingZoneHandler = async (req: Request, res: Response, next: NextF
       },
     });
 
+    deliveryFeeService.clearCache();
+    void deliveryServiceabilityService.invalidateServiceabilityCache();
     ResponseUtil.created(res, zone, 'تم إنشاء المنطقة بنجاح');
   } catch (error) {
     next(error);
@@ -107,6 +112,8 @@ const updatePricingZoneHandler = async (req: Request, res: Response, next: NextF
       },
     });
 
+    deliveryFeeService.clearCache();
+    void deliveryServiceabilityService.invalidateServiceabilityCache();
     ResponseUtil.success(res, updated, 'تم تحديث المنطقة بنجاح');
   } catch (error) {
     next(error);
@@ -125,6 +132,8 @@ const deletePricingZoneHandler = async (req: Request, res: Response, next: NextF
       data: { isActive: false },
     });
 
+    deliveryFeeService.clearCache();
+    void deliveryServiceabilityService.invalidateServiceabilityCache();
     ResponseUtil.success(res, null, 'تم إلغاء تفعيل المنطقة بنجاح');
   } catch (error) {
     next(error);
@@ -211,6 +220,8 @@ router.put('/settings', async (req: Request, res: Response, next: NextFunction) 
       settings = await prisma.deliverySettings.create({ data });
     }
 
+    deliveryFeeService.clearCache();
+    void deliveryServiceabilityService.invalidateServiceabilityCache();
     ResponseUtil.success(res, settings, 'تم تحديث إعدادات التوصيل بنجاح');
   } catch (error) {
     next(error);
@@ -286,6 +297,8 @@ router.post('/heavy-vehicles', async (req: Request, res: Response, next: NextFun
       },
     });
 
+    heavyDeliveryService.invalidateVehicleCache();
+    deliveryFeeService.clearCache();
     ResponseUtil.created(res, vehicle, 'تم إضافة فئة مركبة النقل الثقيل بنجاح');
   } catch (error) {
     next(error);
@@ -325,6 +338,8 @@ router.put('/heavy-vehicles/:id', async (req: Request, res: Response, next: Next
       data: updateData,
     });
 
+    heavyDeliveryService.invalidateVehicleCache();
+    deliveryFeeService.clearCache();
     ResponseUtil.success(res, vehicle, 'تم تحديث فئة المركبة بنجاح');
   } catch (error) {
     next(error);
@@ -336,6 +351,8 @@ router.delete('/heavy-vehicles/:id', async (req: Request, res: Response, next: N
   try {
     const id = String(req.params.id);
     await prisma.heavyVehicleClass.delete({ where: { id } });
+    heavyDeliveryService.invalidateVehicleCache();
+    deliveryFeeService.clearCache();
     ResponseUtil.success(res, null, 'تم حذف فئة المركبة بنجاح');
   } catch (error) {
     next(error);

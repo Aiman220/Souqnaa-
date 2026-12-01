@@ -1,8 +1,76 @@
+import { Prisma } from '@prisma/client';
 import { AppError } from '../middleware/error.middleware';
+
+export type MoneyInput = Prisma.Decimal | number | string;
 
 /** Parse API supplied YER monetary values using exact two-decimal validation. */
 export function parseNonNegativeMoney(value: unknown, field = 'Amount'): number {
   return parseYERAmount(value, field);
+}
+
+/**
+ * Parse a monetary value into an exact Prisma.Decimal without intermediate
+ * binary float arithmetic, enforcing explicit scale and finiteness.
+ */
+export function parseExactDecimal(
+  value: unknown,
+  field = 'Amount',
+  options: { allowNegative?: boolean; decimals?: number } = {}
+): Prisma.Decimal {
+  const decimals = options.decimals ?? 2;
+  let dec: Prisma.Decimal;
+  try {
+    if (value instanceof Prisma.Decimal) {
+      dec = value;
+    } else if (typeof value === 'number') {
+      if (!Number.isFinite(value)) {
+        throw new Error('non-finite');
+      }
+      dec = new Prisma.Decimal(value.toString());
+    } else if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed || !/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+        throw new Error('invalid');
+      }
+      dec = new Prisma.Decimal(trimmed);
+    } else {
+      throw new Error('unsupported');
+    }
+  } catch {
+    throw new AppError(`${field} must be a valid finite decimal monetary value`, 400, 'INVALID_MONEY_AMOUNT');
+  }
+
+  if (!dec.isFinite()) {
+    throw new AppError(`${field} must be finite`, 400, 'INVALID_MONEY_AMOUNT');
+  }
+  if (!options.allowNegative && dec.isNegative()) {
+    throw new AppError(`${field} cannot be negative`, 400, 'NEGATIVE_MONEY_NOT_ALLOWED');
+  }
+  if ((dec.decimalPlaces() || 0) > decimals) {
+    throw new AppError(`${field} exceeds allowed ${decimals} decimal places`, 400, 'MONEY_PRECISION_EXCEEDED');
+  }
+  return dec.toDecimalPlaces(decimals, Prisma.Decimal.ROUND_HALF_UP);
+}
+
+/**
+ * Formats an exact monetary value as a canonical fixed-decimal string (e.g. "1250.00")
+ * for backward-compatible dual-field API serialization without binary float drift.
+ */
+export function toExactMoneyString(value: MoneyInput | null | undefined, decimals = 2): string | null {
+  if (value === null || value === undefined) return null;
+  const dec = value instanceof Prisma.Decimal
+    ? value
+    : typeof value === 'number'
+      ? (Number.isFinite(value) ? new Prisma.Decimal(value.toString()) : null)
+      : (() => {
+          try {
+            return new Prisma.Decimal(String(value).trim());
+          } catch {
+            return null;
+          }
+        })();
+  if (!dec || !dec.isFinite()) return null;
+  return dec.toFixed(decimals);
 }
 
 /**
