@@ -1,9 +1,11 @@
 import { Request, Response, NextFunction } from 'express';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../database/prisma';
 import { MembershipEligibilityService } from './membership-eligibility.service';
 import { MembershipCacheService } from './membership-cache.service';
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
+import { TaxMath } from '../tax/tax.math';
 
 export class AdminMembershipController {
   /**
@@ -485,7 +487,7 @@ export class AdminMembershipController {
       let activeMembers = 0;
       let vipMembers = 0;
       let vipPlusMembers = 0;
-      let totalPlatformMembershipSpend = 0;
+      let totalPlatformMembershipSpend = new Prisma.Decimal(0);
       let totalPlatformOrders = 0;
       let activeSuspensions = 0;
       const tierDistribution: Record<string, number> = {};
@@ -493,15 +495,15 @@ export class AdminMembershipController {
       const tierBreakdown = tiers.map((t) => {
         const count = t.memberships.length;
         const activeCount = t.memberships.filter((m) => m.status === 'ACTIVE').length;
-        const totalSpend = t.memberships.reduce((acc, m) => acc + (m.lifetimeSpend || 0), 0);
+        const totalSpend = TaxMath.sumExact(t.memberships.map((m) => m.lifetimeSpend));
         const totalOrders = t.memberships.reduce((acc, m) => acc + (m.completedOrders || 0), 0);
-        const averageOrderValue = totalOrders > 0 ? Math.round(totalSpend / totalOrders) : 0;
+        const averageOrderValue = totalOrders > 0 ? Math.round(TaxMath.divide(totalSpend, totalOrders)) : 0;
         const suspendedCount = t.memberships.filter((m) => m.status === 'SUSPENDED').length;
 
         totalMembers += count;
         activeMembers += activeCount;
         activeSuspensions += suspendedCount;
-        totalPlatformMembershipSpend += totalSpend;
+        totalPlatformMembershipSpend = TaxMath.addExact(totalPlatformMembershipSpend, totalSpend);
         totalPlatformOrders += totalOrders;
         tierDistribution[t.code] = count;
 
@@ -516,7 +518,7 @@ export class AdminMembershipController {
           level: t.level,
           memberCount: count,
           activeCount,
-          totalSpend: Math.round(totalSpend * 100) / 100,
+          totalSpend: TaxMath.toNumber(totalSpend),
           totalOrders,
           averageOrderValue,
         };
@@ -530,14 +532,14 @@ export class AdminMembershipController {
         where: { changeType: 'DOWNGRADE' },
       });
 
-      const averageSpend = totalMembers > 0 ? Math.round((totalPlatformMembershipSpend / totalMembers) * 100) / 100 : 0;
+      const averageSpend = totalMembers > 0 ? TaxMath.divide(totalPlatformMembershipSpend, totalMembers) : 0;
 
       const analytics = {
         totalMembers,
         activeMembers,
         vipMembers,
         vipPlusMembers,
-        totalSpend: Math.round(totalPlatformMembershipSpend * 100) / 100,
+        totalSpend: TaxMath.toNumber(totalPlatformMembershipSpend),
         averageSpend,
         totalOrders: totalPlatformOrders,
         recentUpgrades: recentUpgradesCount,
@@ -547,7 +549,7 @@ export class AdminMembershipController {
         summary: {
           totalMembers,
           activeMembers,
-          totalRevenueFromMembers: Math.round(totalPlatformMembershipSpend * 100) / 100,
+          totalRevenueFromMembers: TaxMath.toNumber(totalPlatformMembershipSpend),
           totalUpgrades: recentUpgradesCount,
           totalDowngrades: recentDowngradesCount,
         },

@@ -5,6 +5,7 @@ import {
   VOUCHER_ERROR_MESSAGES,
   CartEvaluationItem,
 } from '../voucher.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export class VoucherValidationError extends AppError {
   public code: VoucherErrorCode;
@@ -218,16 +219,20 @@ export class VoucherValidationService {
     }
 
     // 7. Calculate eligible subtotal
-    const eligibleAmount = eligibleItems.reduce((sum, item) => {
-      const price = item.unitPrice;
-      return sum + price * item.quantity;
-    }, 0);
+    const eligibleAmount = TaxMath.toNumber(
+      TaxMath.sumExact(
+        eligibleItems.map((item) => TaxMath.multiplyExact(item.unitPrice, item.quantity))
+      )
+    );
 
     // 8. Minimum Order Amount Check:
     // For seller/store-scoped vouchers, evaluate against seller's items subtotal in the cart.
     // For platform/cart-scoped vouchers, evaluate against the whole cart subtotal.
     const relevantSubtotal = isSellerScoped ? eligibleAmount : subtotal;
-    if (voucher.minimumOrderAmount && relevantSubtotal < voucher.minimumOrderAmount) {
+    if (
+      voucher.minimumOrderAmount &&
+      TaxMath.toDecimal(relevantSubtotal).lt(TaxMath.toDecimal(voucher.minimumOrderAmount))
+    ) {
       return {
         isValid: false,
         eligibleItems,
@@ -240,7 +245,10 @@ export class VoucherValidationService {
     }
 
     // 9. Minimum Eligible Amount Check
-    if (voucher.minimumEligibleAmount && eligibleAmount < voucher.minimumEligibleAmount) {
+    if (
+      voucher.minimumEligibleAmount &&
+      TaxMath.toDecimal(eligibleAmount).lt(TaxMath.toDecimal(voucher.minimumEligibleAmount))
+    ) {
       return {
         isValid: false,
         eligibleItems,

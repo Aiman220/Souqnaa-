@@ -25,7 +25,7 @@
  * 21. Checkout-to-order reconciliation (no silent recalculation drift between customer quote and order)
  */
 
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { deliveryFeeService, DeliveryFeeOptions } from '../src/services/delivery/delivery-fee.service';
 import { deliveryQuoteService } from '../src/services/delivery/delivery-quote.service';
@@ -34,8 +34,42 @@ import { interGovernorateRouteService } from '../src/services/delivery/inter-gov
 import { ShippingFundingEngine } from '../src/modules/promotions/services/shipping-funding.engine';
 import { ShippingPromotionRuleEngine } from '../src/modules/promotions/services/shipping-promotion-rule.engine';
 import { prisma } from '../src/database/prisma';
+import { redis } from '../src/database/redis';
 
 test('SOUQNA Delivery Pricing & Calculation Engine Full Audit Suite', async (t) => {
+  let createdZoneId: string | null = null;
+
+  before(async () => {
+    const existingZone = await prisma.deliveryZonePricing.findFirst({
+      where: { isActive: true, minDistanceKm: { lte: 0.3 }, maxDistanceKm: { gte: 10 } },
+    });
+    if (!existingZone) {
+      const created = await prisma.deliveryZonePricing.create({
+        data: {
+          name: `audit_zone_${Date.now()}`,
+          nameAr: 'نطاق توصيل تجريبي للتدقيق',
+          minDistanceKm: 0,
+          maxDistanceKm: 30,
+          baseFee: 600,
+          extraFeePerKm: 50,
+          currency: 'YER',
+          isActive: true,
+          priority: 1,
+        },
+      });
+      createdZoneId = created.id;
+    }
+    deliveryFeeService.clearCache();
+  });
+
+  after(async () => {
+    if (createdZoneId) {
+      await prisma.deliveryZonePricing.deleteMany({ where: { id: createdZoneId } }).catch(() => {});
+    }
+    deliveryFeeService.clearCache();
+    await prisma.$disconnect().catch(() => {});
+    await redis.disconnect().catch(() => {});
+  });
   // ── 1. Minimum-Distance Delivery ──────────────────────────────────────────
   await t.test('1. Minimum-distance delivery: Clamped to min 0.3km, valid zone base fee, non-negative', async () => {
     // Two points very close together (~100m apart in Sanaa)
@@ -117,15 +151,15 @@ test('SOUQNA Delivery Pricing & Calculation Engine Full Audit Suite', async (t) 
 
   // ── 5. Multiple Transport Trips ───────────────────────────────────────────
   await t.test('5. Multiple transport trips: Payload exceeding vehicle capacity calculates tripsCount and scales fees', async () => {
-    // 60 tons (60,000 kg) of construction blocks/cement exceeds even the 30-ton semi-trailer single trip capacity
+    // 60 tons (60,000 kg) of construction blocks/cement (120x100x80cm = 0.96 m³/ton) exceeds the 30-ton semi-trailer single trip capacity
     const massCargo = heavyDeliveryService.analyzeShipmentCargo([
       {
         name: 'أسمنت وبلك إنشائي',
         quantity: 60,
         sellingUnit: 'TON',
-        lengthCm: 200,
-        widthCm: 150,
-        heightCm: 120,
+        lengthCm: 120,
+        widthCm: 100,
+        heightCm: 80,
       }
     ]);
 

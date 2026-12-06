@@ -46,7 +46,7 @@ async function run(): Promise<void> {
     const balance = await prisma.sellerBalance.findUniqueOrThrow({ where: { sellerId } });
     assert(successes === 1, 'Five simultaneous withdrawal completion requests permit one completion');
     assert(withdrawal.status === 'COMPLETED' && withdrawal.completedAt !== null, 'One completed withdrawal status is persisted');
-    assert(balance.withdrawnBalance === 40 && balance.availableBalance === 60, 'Payout is recorded once without a second available-balance debit');
+    assert(balance.withdrawnBalance.eq(40) && balance.availableBalance.eq(60), 'Payout is recorded once without a second available-balance debit');
     console.log(`Withdrawal completion: ${successes}/5 simultaneous requests committed.`);
   } finally {
     await prisma.withdrawal.deleteMany({ where: { id: withdrawalId } });

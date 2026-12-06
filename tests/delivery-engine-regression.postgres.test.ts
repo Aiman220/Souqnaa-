@@ -85,10 +85,13 @@ async function run(): Promise<void> {
       where: { key: { in: deliveryFlagKeys } },
       select: { key: true, enabled: true },
     });
-    await prisma.featureFlag.updateMany({
-      where: { key: { in: deliveryFlagKeys } },
-      data: { enabled: true },
-    });
+    for (const key of deliveryFlagKeys) {
+      await prisma.featureFlag.upsert({
+        where: { key },
+        update: { enabled: true },
+        create: { key, enabled: true, displayNameAr: key, displayNameEn: key },
+      });
+    }
     RemoteConfigService.getInstance().invalidateCache();
 
     // Ensure baseline delivery configuration exists in souqnaa_test
@@ -573,7 +576,7 @@ async function run(): Promise<void> {
     const digSellerQ = qMixedDigPhysSlot.json.data.sellerQuotes.find((s: any) => s.sellerId === sellerAId);
     const physSellerQ = qMixedDigPhysSlot.json.data.sellerQuotes.find((s: any) => s.sellerId === sellerBId);
     assert.equal(digSellerQ.deliveryFee, 0, 'Digital seller quote remains 0');
-    assert.equal(physSellerQ.slotFee, peakSlot.slotFee, 'Scheduled slotFee applied to first physical seller');
+    assert.equal(physSellerQ.slotFee, Number(peakSlot.slotFee), 'Scheduled slotFee applied to first physical seller');
 
     // 9. BUY_NOW vs conflicting persistent cart isolation
     const cart = await prisma.cart.create({
@@ -661,15 +664,15 @@ async function run(): Promise<void> {
       const order = orderRes.json.data;
       createdOrderIds.push(order.id);
       const sellerOrdersDb = await prisma.sellerOrder.findMany({ where: { orderId: order.id } });
-      const sumSellerDelivery = sellerOrdersDb.reduce((s, so) => s + so.deliveryFee, 0);
-      const sumSellerOrig = sellerOrdersDb.reduce((s, so) => s + (so.originalDeliveryFee ?? so.deliveryFee), 0);
-      assert.equal(sumSellerDelivery, order.deliveryFee, `${policy}: sum(SellerOrder.deliveryFee) === Order.deliveryFee`);
-      assert.equal(sumSellerOrig, order.originalShippingAmount, `${policy}: sum(SellerOrder.originalDeliveryFee) === Order.originalShippingAmount`);
+      const sumSellerDelivery = sellerOrdersDb.reduce((s, so) => s + Number(so.deliveryFee), 0);
+      const sumSellerOrig = sellerOrdersDb.reduce((s, so) => s + Number(so.originalDeliveryFee ?? so.deliveryFee), 0);
+      assert.equal(sumSellerDelivery, Number(order.deliveryFee), `${policy}: sum(SellerOrder.deliveryFee) === Order.deliveryFee`);
+      assert.equal(sumSellerOrig, Number(order.originalShippingAmount), `${policy}: sum(SellerOrder.originalDeliveryFee) === Order.originalShippingAmount`);
 
       for (const so of sellerOrdersDb) {
         const snap = await prisma.deliveryQuoteSnapshot.findUnique({ where: { sellerOrderId: so.id } });
         assert.ok(snap, 'DeliveryQuoteSnapshot persisted');
-        assert.equal(snap!.deliveryFee, so.deliveryFee, `${policy}: snapshot.deliveryFee === SellerOrder.deliveryFee`);
+        assert.equal(Number(snap!.deliveryFee), Number(so.deliveryFee), `${policy}: snapshot.deliveryFee === SellerOrder.deliveryFee`);
       }
 
       // Refill persistent cart for next iteration
@@ -766,7 +769,7 @@ async function run(): Promise<void> {
     }, custHeaders);
     const feeBeforeZoneEdit = quoteBeforeZoneEdit.json.data.totalDeliveryFee;
 
-    const origZoneBase = testZone!.baseFee;
+    const origZoneBase = Number(testZone!.baseFee);
     await httpJson(baseUrl, 'PUT', `/api/v1/admin/delivery/pricing-zones/${testZone!.id}`, {
       baseFee: origZoneBase + 350,
     }, adminHeaders);
@@ -851,6 +854,7 @@ async function run(): Promise<void> {
       console.warn('Test cleanup warning:', cleanupErr);
     }
     await prisma.$disconnect();
+    await redis.disconnect().catch(() => {});
   }
 }
 

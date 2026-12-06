@@ -1,4 +1,5 @@
 import { prisma } from '../../../database/prisma';
+import { TaxMath } from '../../tax/tax.math';
 
 export class VoucherFundingService {
   /**
@@ -23,9 +24,12 @@ export class VoucherFundingService {
 
     // The seller bears their own discount.
     // The platform absorbs the platform discount, so it is reimbursed to the seller.
-    const sellerPayout = Math.max(
-      0,
-      sellerSubtotal - sellerFundedDiscount - commissionAmount
+    const sellerPayout = TaxMath.toNumber(
+      TaxMath.nonNegativeExact(
+        TaxMath.toDecimal(sellerSubtotal)
+          .minus(TaxMath.toDecimal(sellerFundedDiscount))
+          .minus(TaxMath.toDecimal(commissionAmount))
+      )
     );
 
     return {
@@ -57,29 +61,34 @@ export class VoucherFundingService {
       where: { orderItemId },
     });
 
-    const totalItemDiscount = allocations.reduce((sum, a) => sum + a.discountAmount, 0);
-    const sellerFundedTotal = allocations
-      .filter((a) => a.fundingType === 'SELLER')
-      .reduce((sum, a) => sum + a.discountAmount, 0);
-    const platformFundedTotal = allocations
-      .filter((a) => a.fundingType === 'PLATFORM')
-      .reduce((sum, a) => sum + a.discountAmount, 0);
+    const totalItemDiscountDec = TaxMath.sumExact(allocations.map((a) => a.discountAmount));
+    const sellerFundedTotalDec = TaxMath.sumExact(
+      allocations.filter((a) => a.fundingType === 'SELLER').map((a) => a.discountAmount)
+    );
+    const platformFundedTotalDec = TaxMath.sumExact(
+      allocations.filter((a) => a.fundingType === 'PLATFORM').map((a) => a.discountAmount)
+    );
 
-    const ratio = totalQuantity > 0 ? quantityToRefund / totalQuantity : 1;
+    const ratioDec =
+      totalQuantity > 0
+        ? TaxMath.toDecimal(quantityToRefund).div(totalQuantity)
+        : TaxMath.toDecimal(1);
 
-    const originalAmount = itemUnitPrice * quantityToRefund;
-    const allocatedDiscountForRefund = Math.round(totalItemDiscount * ratio * 100) / 100;
-    const actualCustomerPaid = Math.max(0, originalAmount - allocatedDiscountForRefund);
+    const originalAmountDec = TaxMath.multiplyExact(itemUnitPrice, quantityToRefund);
+    const allocatedDiscountForRefundDec = TaxMath.multiplyExact(totalItemDiscountDec, ratioDec);
+    const actualCustomerPaidDec = TaxMath.nonNegativeExact(
+      originalAmountDec.minus(allocatedDiscountForRefundDec)
+    );
 
-    const sellerFundingReversal = Math.round(sellerFundedTotal * ratio * 100) / 100;
-    const platformFundingReversal = Math.round(platformFundedTotal * ratio * 100) / 100;
+    const sellerFundingReversalDec = TaxMath.multiplyExact(sellerFundedTotalDec, ratioDec);
+    const platformFundingReversalDec = TaxMath.multiplyExact(platformFundedTotalDec, ratioDec);
 
     return {
-      originalAmount,
-      voucherDiscountOnItem: allocatedDiscountForRefund,
-      actualCustomerPaid,
-      sellerFundingReversal,
-      platformFundingReversal,
+      originalAmount: TaxMath.toNumber(originalAmountDec),
+      voucherDiscountOnItem: TaxMath.toNumber(allocatedDiscountForRefundDec),
+      actualCustomerPaid: TaxMath.toNumber(actualCustomerPaidDec),
+      sellerFundingReversal: TaxMath.toNumber(sellerFundingReversalDec),
+      platformFundingReversal: TaxMath.toNumber(platformFundingReversalDec),
     };
   }
 }

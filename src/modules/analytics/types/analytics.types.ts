@@ -45,6 +45,9 @@ export interface DateRange {
 export interface MetricComparison {
   currentValue: number;
   previousValue: number;
+  /** Exact currency values where this metric represents money. */
+  currentValueExact?: string;
+  previousValueExact?: string;
   absoluteChange: number;
   percentageChange: number;
   trend: TrendDirection;
@@ -214,7 +217,13 @@ export interface AnomalyReport {
   threshold: number;
   observedValue: number;
   comparisonValue: number;
+  /** Unit-explicit exact values; legacy numeric fields remain for API compatibility. */
+  observedValueExact: string;
+  comparisonValueExact: string;
+  valueType: 'MONEY' | 'PERCENTAGE';
+  currency?: string;
   differencePercentage: number;
+  differencePercentageExact: string;
   titleAr: string;
   titleEn: string;
   explanationAr: string;

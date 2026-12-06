@@ -1,6 +1,7 @@
 import { prisma } from '../../../database/prisma';
 import { DateRange, OrderLifecycleAnalytics } from '../types/analytics.types';
-import { SellerOrderStatus } from '@prisma/client';
+import { Prisma, SellerOrderStatus } from '@prisma/client';
+import { TaxMath } from '../../tax/tax.math';
 
 export class OrderAnalyticsService {
   /**
@@ -47,14 +48,14 @@ export class OrderAnalyticsService {
     let returnedCount = 0;
     let refundedCount = 0;
 
-    let totalGross = 0;
+    let totalGross = new Prisma.Decimal(0);
     let fulfillmentHoursSum = 0;
     let fulfillmentCount = 0;
     let deliveryHoursSum = 0;
     let deliveryCount = 0;
 
     for (const o of orders) {
-      totalGross += o.subtotal || 0;
+      totalGross = TaxMath.addExact(totalGross, o.subtotal);
       switch (o.status) {
         case SellerOrderStatus.PENDING:
           pendingCount++;
@@ -116,7 +117,7 @@ export class OrderAnalyticsService {
     const completionRate = totalOrders > 0 ? Number(((deliveredCount / totalOrders) * 100).toFixed(2)) : 0;
     const cancellationRate = totalOrders > 0 ? Number(((cancelledCount / totalOrders) * 100).toFixed(2)) : 0;
     const refundRate = totalOrders > 0 ? Number((((refundedCount + returnedCount) / totalOrders) * 100).toFixed(2)) : 0;
-    const aov = totalOrders > 0 ? Number((totalGross / totalOrders).toFixed(2)) : 0;
+    const aov = totalOrders > 0 ? TaxMath.divide(totalGross, totalOrders) : 0;
     const averageFulfillmentHours = fulfillmentCount > 0 ? Number((fulfillmentHoursSum / fulfillmentCount).toFixed(1)) : 0;
     const averageDeliveryHours = deliveryCount > 0 ? Number((deliveryHoursSum / deliveryCount).toFixed(1)) : 0;
 

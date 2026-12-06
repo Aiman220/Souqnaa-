@@ -6,12 +6,14 @@
  * and immutable pricing snapshots for Yemeni inter-governorate delivery.
  */
 
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../database/prisma';
 import { AppError } from '../../middleware/error.middleware';
 import { RemoteConfigService } from '../../modules/remote-config/remote-config.service';
 import { supportedAreasService, STRICTLY_SUPPORTED_AREAS } from '../../modules/locations/supported-areas.service';
 import { geoService } from '../geo/geo.service';
 import type { GeoCoordinates } from '../geo/providers/map.provider';
+import { TaxMath } from '../../modules/tax/tax.math';
 
 export interface RoutePricingBreakdown {
   isInterGovernorate: true;
@@ -322,18 +324,20 @@ export class InterGovernorateRouteService {
     const roadDistanceKm = roadInfo.roadDistanceKm;
 
     // 3. Base Route Charge & Distance Charge
-    let routeBaseFee = route.baseFee;
-    let distanceCharge = 0;
+    const routeBaseFeeDec = TaxMath.toDecimal(route.baseFee);
+    const routeBaseFee = TaxMath.toNumber(routeBaseFeeDec);
+    let distanceChargeDec = new Prisma.Decimal(0);
 
     if (route.pricingMode === 'DISTANCE_BASED') {
       const isDistancePricingActive = await RemoteConfigService.getInstance()
         .isFeatureActive('inter_governorate_distance_pricing')
         .catch(() => true);
 
-      if (isDistancePricingActive && route.ratePerKm > 0) {
+      const ratePerKmDec = TaxMath.toDecimal(route.ratePerKm);
+      if (isDistancePricingActive && ratePerKmDec.gt(0)) {
         if (roadDistanceKm > 0) {
-          distanceCharge = Math.round(roadDistanceKm * route.ratePerKm);
-        } else if (routeBaseFee <= 0) {
+          distanceChargeDec = TaxMath.multiplyExact(roadDistanceKm, ratePerKmDec, 0);
+        } else if (routeBaseFeeDec.lte(0)) {
           throw new AppError(
             'تعذر حساب المسافة البرية الدقيقة للمسار ولا يوجد سعر ثابت محدد',
             400,
@@ -342,6 +346,7 @@ export class InterGovernorateRouteService {
         }
       }
     }
+    const distanceCharge = TaxMath.toNumber(distanceChargeDec);
 
     // 4. Weight & Volumetric Weight Surcharges
     const isWeightPricingActive = await RemoteConfigService.getInstance()
@@ -355,26 +360,30 @@ export class InterGovernorateRouteService {
     const volumetricWeightKg = Math.round(((lengthCm * widthCm * heightCm) / volumetricDivisor) * 100) / 100;
 
     const chargeableWeightKg = Math.max(actualWeightKg, volumetricWeightKg);
-    let weightSurcharge = 0;
+    let weightSurchargeDec = new Prisma.Decimal(0);
 
-    if (isWeightPricingActive && route.extraWeightRatePerKg > 0) {
+    const extraWeightRateDec = TaxMath.toDecimal(route.extraWeightRatePerKg);
+    if (isWeightPricingActive && extraWeightRateDec.gt(0)) {
       const includedWeight = route.includedWeightKg ?? 5.0;
       if (chargeableWeightKg > includedWeight) {
         const extraWeight = chargeableWeightKg - includedWeight;
-        weightSurcharge = Math.round(extraWeight * route.extraWeightRatePerKg);
+        weightSurchargeDec = TaxMath.multiplyExact(extraWeight, extraWeightRateDec, 0);
       }
     }
+    const weightSurcharge = TaxMath.toNumber(weightSurchargeDec);
 
     // 5. Oversized Package Surcharge
-    let oversizedSurcharge = 0;
+    let oversizedSurchargeDec = new Prisma.Decimal(0);
     const maxDimension = Math.max(lengthCm, widthCm, heightCm);
     const isOversized =
       (route.oversizedMaxWeightKg && chargeableWeightKg > route.oversizedMaxWeightKg) ||
       (route.oversizedMaxDimensionCm && maxDimension > route.oversizedMaxDimensionCm);
 
-    if (isOversized && route.oversizedSurcharge > 0) {
-      oversizedSurcharge = route.oversizedSurcharge;
+    const routeOversizedSurchargeDec = TaxMath.toDecimal(route.oversizedSurcharge);
+    if (isOversized && routeOversizedSurchargeDec.gt(0)) {
+      oversizedSurchargeDec = routeOversizedSurchargeDec;
     }
+    const oversizedSurcharge = TaxMath.toNumber(oversizedSurchargeDec);
 
     // 6. Delivery Method Validation & Surcharge
     const allowedCodes: string[] = Array.isArray(route.allowedMethodCodes)
@@ -403,10 +412,11 @@ export class InterGovernorateRouteService {
     }
 
     const methodRule = route.routeMethods?.find((rm: any) => rm.methodCode === effectiveMethodCode);
-    const deliveryMethodCharge = methodRule?.methodSurcharge ?? 0;
+    const deliveryMethodChargeDec = TaxMath.toDecimal(methodRule?.methodSurcharge ?? 0);
+    const deliveryMethodCharge = TaxMath.toNumber(deliveryMethodChargeDec);
 
     // 7. Express Surcharge
-    let expressCharge = 0;
+    let expressChargeDec = new Prisma.Decimal(0);
     let effectiveHoursMin = route.estimatedHoursMin ?? 24;
     let effectiveHoursMax = route.estimatedHoursMax ?? 72;
 
@@ -419,41 +429,55 @@ export class InterGovernorateRouteService {
         throw new AppError('خدمة التوصيل السريع غير مفعلة لهذا المسار حالياً', 400, 'EXPRESS_UNAVAILABLE');
       }
 
-      expressCharge = route.expressSurcharge ?? 500;
+      expressChargeDec = TaxMath.toDecimal(route.expressSurcharge ?? 500);
       effectiveHoursMin = route.expressHoursMin ?? 12;
       effectiveHoursMax = route.expressHoursMax ?? 24;
     }
+    const expressCharge = TaxMath.toNumber(expressChargeDec);
 
     // 8. Remote Area & Special Handling Charges
-    const remoteAreaCharge = isRemoteArea ? (route.remoteAreaSurcharge ?? 0) : 0;
-    const specialHandlingCharge = isSpecialHandling ? (route.specialHandlingSurcharge ?? 0) : 0;
+    const remoteAreaChargeDec = isRemoteArea ? TaxMath.toDecimal(route.remoteAreaSurcharge ?? 0) : new Prisma.Decimal(0);
+    const specialHandlingChargeDec = isSpecialHandling ? TaxMath.toDecimal(route.specialHandlingSurcharge ?? 0) : new Prisma.Decimal(0);
+    const remoteAreaCharge = TaxMath.toNumber(remoteAreaChargeDec);
+    const specialHandlingCharge = TaxMath.toNumber(specialHandlingChargeDec);
 
     // 9. Raw Total & Cap Bounds
-    let rawTotalFee =
-      routeBaseFee +
-      distanceCharge +
-      weightSurcharge +
-      oversizedSurcharge +
-      deliveryMethodCharge +
-      expressCharge +
-      remoteAreaCharge +
-      specialHandlingCharge;
+    let rawTotalFeeDec = TaxMath.sumExact([
+      routeBaseFeeDec,
+      distanceChargeDec,
+      weightSurchargeDec,
+      oversizedSurchargeDec,
+      deliveryMethodChargeDec,
+      expressChargeDec,
+      remoteAreaChargeDec,
+      specialHandlingChargeDec,
+    ]);
 
-    if (route.minDeliveryFee != null && rawTotalFee < route.minDeliveryFee) {
-      rawTotalFee = route.minDeliveryFee;
+    if (route.minDeliveryFee != null) {
+      const minFeeDec = TaxMath.toDecimal(route.minDeliveryFee);
+      if (rawTotalFeeDec.lt(minFeeDec)) {
+        rawTotalFeeDec = minFeeDec;
+      }
     }
-    if (route.maxDeliveryFee != null && rawTotalFee > route.maxDeliveryFee) {
-      rawTotalFee = route.maxDeliveryFee;
+    if (route.maxDeliveryFee != null) {
+      const maxFeeDec = TaxMath.toDecimal(route.maxDeliveryFee);
+      if (rawTotalFeeDec.gt(maxFeeDec)) {
+        rawTotalFeeDec = maxFeeDec;
+      }
     }
+    const rawTotalFee = TaxMath.toNumber(rawTotalFeeDec);
 
     // 10. Discounts & Final Customer Delivery Fee
-    const finalDeliveryFee = Math.max(0, rawTotalFee - (discountAmount || 0));
+    const discountAmountDec = TaxMath.toDecimal(discountAmount || 0);
+    const finalDeliveryFee = TaxMath.nonNegative(TaxMath.subtractExact(rawTotalFeeDec, discountAmountDec));
 
     // 11. Carrier Cost & Separation of Financial Obligations
-    const providerBaseCost = route.providerBaseCost ?? 0;
-    const providerDistanceCost = (route.providerPerKmCost ?? 0) * roadDistanceKm;
-    const providerWeightCost = (route.providerPerKgCost ?? 0) * chargeableWeightKg;
-    const carrierCost = Math.round(providerBaseCost + providerDistanceCost + providerWeightCost);
+    const providerBaseCostDec = TaxMath.toDecimal(route.providerBaseCost ?? 0);
+    const providerDistanceCostDec = TaxMath.multiplyExact(route.providerPerKmCost ?? 0, roadDistanceKm, 4);
+    const providerWeightCostDec = TaxMath.multiplyExact(route.providerPerKgCost ?? 0, chargeableWeightKg, 4);
+    const carrierCost = TaxMath.toNumber(
+      TaxMath.sumExact([providerBaseCostDec, providerDistanceCostDec, providerWeightCostDec], 0)
+    );
 
     let sellerContribution = 0;
     let marketplaceSubsidy = 0;
@@ -492,7 +516,7 @@ export class InterGovernorateRouteService {
         descriptionAr: (m as any).descriptionAr,
         badgeAr: (m as any).badgeAr,
         pricingNoteAr: (m as any).pricingNoteAr,
-        surcharge: rm?.methodSurcharge ?? m.defaultSurcharge,
+        surcharge: rm?.methodSurcharge != null ? TaxMath.toNumber(rm.methodSurcharge) : m.defaultSurcharge,
         estimatedHoursMin: rm?.estimatedHoursMin ?? effectiveHoursMin,
         estimatedHoursMax: rm?.estimatedHoursMax ?? effectiveHoursMax,
         isAvailable: isMethodActive,
@@ -536,7 +560,7 @@ export class InterGovernorateRouteService {
       shippingProviderName: route.approvedProviderName ?? undefined,
       allowedDeliveryMethods: allowedMethodsList,
       expressSupported: Boolean(route.expressSupported),
-      expressSurcharge: route.expressSurcharge ?? 500,
+      expressSurcharge: route.expressSurcharge != null ? TaxMath.toNumber(route.expressSurcharge) : 500,
     };
   }
 
@@ -739,25 +763,25 @@ export class InterGovernorateRouteService {
         direction,
         isActive: Boolean(isActive),
         pricingMode,
-        baseFee: parseFloat(String(baseFee)),
-        ratePerKm: parseFloat(String(ratePerKm || 0)),
+        baseFee: TaxMath.toDecimal(baseFee),
+        ratePerKm: TaxMath.toDecimal(ratePerKm || 0),
         roadDistanceKm: roadDistanceKm ? parseFloat(String(roadDistanceKm)) : null,
-        minDeliveryFee: minDeliveryFee ? parseFloat(String(minDeliveryFee)) : null,
-        maxDeliveryFee: maxDeliveryFee ? parseFloat(String(maxDeliveryFee)) : null,
+        minDeliveryFee: minDeliveryFee ? TaxMath.toDecimal(minDeliveryFee) : null,
+        maxDeliveryFee: maxDeliveryFee ? TaxMath.toDecimal(maxDeliveryFee) : null,
         includedWeightKg: parseFloat(String(includedWeightKg || 5)),
-        extraWeightRatePerKg: parseFloat(String(extraWeightRatePerKg || 100)),
+        extraWeightRatePerKg: TaxMath.toDecimal(extraWeightRatePerKg || 100),
         volumetricDivisor: parseFloat(String(volumetricDivisor || 5000)),
-        oversizedSurcharge: parseFloat(String(oversizedSurcharge || 0)),
+        oversizedSurcharge: TaxMath.toDecimal(oversizedSurcharge || 0),
         expressSupported: Boolean(expressSupported),
-        expressSurcharge: parseFloat(String(expressSurcharge || 500)),
+        expressSurcharge: TaxMath.toDecimal(expressSurcharge || 500),
         allowedMethodCodes: typeof allowedMethodCodes === 'string'
           ? allowedMethodCodes
           : JSON.stringify(allowedMethodCodes || ['intercity_transport', 'seller_managed', 'third_party_courier', 'marketplace_managed']),
         approvedProviderId,
         approvedProviderName,
-        providerBaseCost: parseFloat(String(providerBaseCost || 0)),
-        providerPerKmCost: parseFloat(String(providerPerKmCost || 0)),
-        providerPerKgCost: parseFloat(String(providerPerKgCost || 0)),
+        providerBaseCost: TaxMath.toDecimal(providerBaseCost || 0),
+        providerPerKmCost: TaxMath.toDecimal(providerPerKmCost || 0),
+        providerPerKgCost: TaxMath.toDecimal(providerPerKgCost || 0),
         updatedBy: adminUserId,
       },
     });
@@ -791,17 +815,12 @@ export class InterGovernorateRouteService {
       updatedBy: adminUserId,
     };
 
-    const floatFields = [
+    const decimalFields = [
       'baseFee',
       'ratePerKm',
-      'roadDistanceKm',
       'minDeliveryFee',
       'maxDeliveryFee',
-      'includedWeightKg',
       'extraWeightRatePerKg',
-      'volumetricDivisor',
-      'oversizedMaxDimensionCm',
-      'oversizedMaxWeightKg',
       'oversizedSurcharge',
       'expressSurcharge',
       'remoteAreaSurcharge',
@@ -811,7 +830,21 @@ export class InterGovernorateRouteService {
       'providerPerKgCost',
     ];
 
-    for (const f of floatFields) {
+    for (const f of decimalFields) {
+      if (data[f] !== undefined) {
+        updatePayload[f] = data[f] === null ? null : TaxMath.toDecimal(data[f]);
+      }
+    }
+
+    const physicalFloatFields = [
+      'roadDistanceKm',
+      'includedWeightKg',
+      'volumetricDivisor',
+      'oversizedMaxDimensionCm',
+      'oversizedMaxWeightKg',
+    ];
+
+    for (const f of physicalFloatFields) {
       if (data[f] !== undefined) {
         updatePayload[f] = data[f] === null ? null : parseFloat(String(data[f]));
       }
@@ -841,7 +874,7 @@ export class InterGovernorateRouteService {
     // Validate before activating
     if (updatePayload.isActive === true) {
       const finalBaseFee = updatePayload.baseFee ?? existing.baseFee;
-      if (finalBaseFee === undefined || finalBaseFee === null || finalBaseFee < 0) {
+      if (finalBaseFee === undefined || finalBaseFee === null || TaxMath.toDecimal(finalBaseFee).lt(0)) {
         throw new AppError('لا يمكن تفعيل المسار دون تحديد سعر أساسي صحيح', 400);
       }
     }
@@ -875,7 +908,7 @@ export class InterGovernorateRouteService {
     if (!existing) throw new AppError('المسار غير موجود', 404);
 
     if (isActive) {
-      if (existing.baseFee < 0 || isNaN(existing.baseFee)) {
+      if (!existing.baseFee.isFinite() || existing.baseFee.lt(0)) {
         throw new AppError('يجب تحديد سعر أساسي معتمد للمسار قبل تفعيله', 400);
       }
     }
@@ -956,23 +989,23 @@ export class InterGovernorateRouteService {
     });
 
     const totalShipments = interSnapshots.length;
-    let totalDeliveryFeesCollected = 0;
-    let totalCarrierCosts = 0;
-    let totalSellerContributions = 0;
-    let totalMarketplaceSubsidies = 0;
+    let totalDeliveryFeesCollected = new Prisma.Decimal(0);
+    let totalCarrierCosts = new Prisma.Decimal(0);
+    let totalSellerContributions = new Prisma.Decimal(0);
+    let totalMarketplaceSubsidies = new Prisma.Decimal(0);
 
-    const routeStatsMap = new Map<string, { count: number; fees: number }>();
+    const routeStatsMap = new Map<string, { count: number; fees: Prisma.Decimal }>();
 
     for (const snap of interSnapshots) {
-      totalDeliveryFeesCollected += snap.deliveryFee || 0;
-      totalCarrierCosts += snap.carrierCost || 0;
-      totalSellerContributions += snap.sellerContribution || 0;
-      totalMarketplaceSubsidies += snap.marketplaceSubsidy || 0;
+      totalDeliveryFeesCollected = TaxMath.addExact(totalDeliveryFeesCollected, snap.deliveryFee);
+      totalCarrierCosts = TaxMath.addExact(totalCarrierCosts, snap.carrierCost);
+      totalSellerContributions = TaxMath.addExact(totalSellerContributions, snap.sellerContribution);
+      totalMarketplaceSubsidies = TaxMath.addExact(totalMarketplaceSubsidies, snap.marketplaceSubsidy);
 
       if (snap.routeKey) {
-        const curr = routeStatsMap.get(snap.routeKey) || { count: 0, fees: 0 };
+        const curr = routeStatsMap.get(snap.routeKey) || { count: 0, fees: new Prisma.Decimal(0) };
         curr.count += 1;
-        curr.fees += snap.deliveryFee || 0;
+        curr.fees = TaxMath.addExact(curr.fees, snap.deliveryFee);
         routeStatsMap.set(snap.routeKey, curr);
       }
     }
@@ -986,22 +1019,27 @@ export class InterGovernorateRouteService {
       where: { status: 'DELIVERED' },
     });
 
+    const platformMargin = TaxMath.addExact(
+      TaxMath.subtractExact(totalDeliveryFeesCollected, totalCarrierCosts),
+      totalSellerContributions
+    );
+
     return {
       totalRoutes,
       activeRoutes,
       inactiveRoutes: totalRoutes - activeRoutes,
       totalShipments,
-      totalDeliveryFeesCollected: Math.round(totalDeliveryFeesCollected),
-      totalCarrierCosts: Math.round(totalCarrierCosts),
-      totalSellerContributions: Math.round(totalSellerContributions),
-      totalMarketplaceSubsidies: Math.round(totalMarketplaceSubsidies),
-      platformMargin: Math.round(totalDeliveryFeesCollected - totalCarrierCosts + totalSellerContributions),
+      totalDeliveryFeesCollected: Math.round(TaxMath.toNumber(totalDeliveryFeesCollected)),
+      totalCarrierCosts: Math.round(TaxMath.toNumber(totalCarrierCosts)),
+      totalSellerContributions: Math.round(TaxMath.toNumber(totalSellerContributions)),
+      totalMarketplaceSubsidies: Math.round(TaxMath.toNumber(totalMarketplaceSubsidies)),
+      platformMargin: Math.round(TaxMath.toNumber(platformMargin)),
       failedDeliveries,
       deliveredCount,
       routePerformance: Array.from(routeStatsMap.entries()).map(([routeKey, data]) => ({
         routeKey,
         shipmentCount: data.count,
-        totalFees: Math.round(data.fees),
+        totalFees: Math.round(TaxMath.toNumber(data.fees)),
       })),
     };
   }

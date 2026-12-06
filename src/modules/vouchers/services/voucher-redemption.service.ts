@@ -1,6 +1,7 @@
 import { prisma } from '../../../database/prisma';
 import { ItemDiscountAllocation, VoucherErrorCode } from '../voucher.types';
 import { VoucherValidationError } from './voucher-validation.service';
+import { TaxMath } from '../../tax/tax.math';
 
 export class VoucherRedemptionService {
   /**
@@ -74,9 +75,11 @@ export class VoucherRedemptionService {
 
       // Calculate total discount from this voucher across allocations
       const voucherAllocations = allocations.filter((a) => a.voucherId === voucher.id);
-      let voucherDiscountAmount = voucherAllocations.reduce((sum, a) => sum + a.discountAmount, 0);
+      let voucherDiscountAmount = TaxMath.toNumber(
+        TaxMath.sumExact(voucherAllocations.map((a) => a.discountAmount))
+      );
       if (voucher.voucherType === 'FREE_SHIPPING' && voucherDiscountAmount === 0 && shippingDiscount > 0) {
-        voucherDiscountAmount = shippingDiscount;
+        voucherDiscountAmount = TaxMath.toNumber(shippingDiscount);
       }
 
       // 3. Atomically increment usage count

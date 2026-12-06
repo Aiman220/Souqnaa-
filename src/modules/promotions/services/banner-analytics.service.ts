@@ -1,6 +1,7 @@
 import { prisma } from '../../../database/prisma';
 import { redis } from '../../../database/redis';
 import { BannerAnalyticsEventType } from '@prisma/client';
+import { TaxMath } from '../../tax/tax.math';
 
 export interface TrackEventParams {
   bannerId: string;
@@ -121,7 +122,7 @@ class BannerAnalyticsService {
         sessionId: sessionId || null,
         orderId: orderId || null,
         touchpointType: 'CLICK',
-        revenue: Math.max(0, revenue),
+        revenue: TaxMath.nonNegativeExact(revenue),
         currency,
         attributionWindowDays,
       },
@@ -176,7 +177,9 @@ class BannerAnalyticsService {
     const totalImpressions = banners.reduce((sum, b) => sum + b.impressionCount, 0);
     const totalClicks = banners.reduce((sum, b) => sum + b.clickCount, 0);
     const totalConversions = banners.reduce((sum, b) => sum + b.conversionCount, 0);
-    const totalRevenue = attributions.reduce((sum, a) => sum + (a.revenue || 0), 0);
+    const totalRevenue = TaxMath.toNumber(
+      TaxMath.sumExact(attributions.map((a) => a.revenue))
+    );
     const overallCtr = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0.0;
     const conversionRate = totalClicks > 0 ? (totalConversions / totalClicks) * 100 : 0.0;
 
@@ -237,7 +240,9 @@ class BannerAnalyticsService {
     const totalImpressions = banners.reduce((acc, b) => acc + b.impressionCount, 0);
     const totalClicks = banners.reduce((acc, b) => acc + b.clickCount, 0);
     const totalConversions = banners.reduce((acc, b) => acc + b.conversionCount, 0);
-    const totalRevenue = attributions.reduce((acc, a) => acc + (a.revenue || 0), 0);
+    const totalRevenue = TaxMath.toNumber(
+      TaxMath.sumExact(attributions.map((a) => a.revenue))
+    );
     const ctr = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0.0;
 
     return {

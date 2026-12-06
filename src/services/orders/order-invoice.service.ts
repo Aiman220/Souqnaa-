@@ -1,5 +1,6 @@
 import { smtpEmailProvider } from '../../modules/notifications/providers/email.provider';
 import { config } from '../../config';
+import { TaxMath } from '../../modules/tax/tax.math';
 
 export interface InvoiceData {
   title: string;
@@ -88,23 +89,28 @@ export class OrderInvoiceService {
     const sellerOrders = filteredSellerOrders.map((so: any) => ({
       sellerOrderNumber: so.sellerOrderNumber || `${order.orderNumber}-S${String(so.subOrderIndex || 1).padStart(2, '0')}`,
       storeName: so.seller?.stores?.[0]?.name || 'متجر سوقناا',
-      subtotal: so.subtotal || 0,
+      subtotal: TaxMath.toNumber(so.subtotal || 0),
       items: (so.items || []).map((it: any) => {
         const rawUnit = it.sellingUnit || it.product?.sellingUnit || 'PIECE';
         const unitCode = String(rawUnit).trim().toUpperCase();
         const unitLabel = SELLING_UNIT_LABELS_AR[unitCode] || unitCode;
+        const unitPrice = TaxMath.toNumber(it.unitPrice || 0);
+        const qty = Number(it.quantity || 1);
         return {
           productName: it.productNameAr || it.productNameEn || it.product?.nameAr || 'منتج',
-          quantity: it.quantity || 1,
+          quantity: qty,
           sellingUnit: unitCode,
           sellingUnitLabel: unitLabel,
           unitDimensionsJson: it.unitDimensionsJson || it.product?.unitDimensionsJson || null,
-          unitPrice: it.unitPrice || 0,
-          totalPrice: it.totalPrice || (it.unitPrice * it.quantity) || 0,
+          unitPrice,
+          totalPrice: it.totalPrice != null ? TaxMath.toNumber(it.totalPrice) : TaxMath.multiply(unitPrice, qty),
         };
       }),
     }));
 
+    const subtotalNum = TaxMath.toNumber(order.subtotal || 0);
+    const discountNum = TaxMath.toNumber(order.discountAmount || 0);
+    const rawTaxRate = order.taxSnapshots?.[0]?.taxRate;
     return {
       title: 'فاتورة مبيعات سوقناا الإلكترونية - SOUQNAA Invoice',
       orderNumberShort: shortNumber,
@@ -125,16 +131,16 @@ export class OrderInvoiceService {
       },
       sellerOrders,
       summary: {
-        subtotal: order.subtotal || 0,
+        subtotal: subtotalNum,
         deliveryFee: sellerFilterId
-          ? (filteredSellerOrders[0]?.deliveryFee || 0)
-          : (order.isDigitalOnly ? 0 : (order.deliveryFee || 0)),
-        discountAmount: order.discountAmount || 0,
-        taxableAmount: Math.max(0, (order.subtotal || 0) - (order.discountAmount || 0)),
-        taxAmount: order.taxAmount || 0,
+          ? TaxMath.toNumber(filteredSellerOrders[0]?.deliveryFee || 0)
+          : (order.isDigitalOnly ? 0 : TaxMath.toNumber(order.deliveryFee || 0)),
+        discountAmount: discountNum,
+        taxableAmount: Math.max(0, TaxMath.subtract(subtotalNum, discountNum)),
+        taxAmount: TaxMath.toNumber(order.taxAmount || 0),
         taxName: order.taxSnapshots?.[0]?.taxName || 'ضريبة القيمة المضافة (VAT)',
-        taxRate: order.taxSnapshots?.[0]?.taxRate ? order.taxSnapshots[0].taxRate * 100 : undefined,
-        total: order.total || 0,
+        taxRate: rawTaxRate != null ? TaxMath.multiply(rawTaxRate, 100) : undefined,
+        total: TaxMath.toNumber(order.total || 0),
         currency: order.currency || config.marketplace?.currency || 'ر.ي',
       },
     };

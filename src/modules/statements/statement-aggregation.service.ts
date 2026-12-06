@@ -10,7 +10,8 @@
  */
 
 import { prisma } from '../../database/prisma';
-import { StatementMath } from './statement-math.util';
+import { Prisma } from '@prisma/client';
+import { TaxMath } from '../tax/tax.math';
 import {
   StatementLineItemDto,
   StatementLineType,
@@ -47,14 +48,16 @@ export class StatementAggregationService {
       },
     });
 
-    let openingBalance = 0;
+    let openingBalanceDec = new Prisma.Decimal(0);
     for (const tx of priorTransactions) {
+      const absAmount = TaxMath.toDecimal(tx.amount).abs();
       if (tx.type === 'CREDIT') {
-        openingBalance = StatementMath.add(openingBalance, Math.abs(tx.amount));
+        openingBalanceDec = TaxMath.addExact(openingBalanceDec, absAmount);
       } else if (tx.type === 'DEBIT' || tx.type === 'WITHDRAWAL' || tx.type === 'REFUND' || tx.type === 'COMMISSION') {
-        openingBalance = StatementMath.subtract(openingBalance, Math.abs(tx.amount));
+        openingBalanceDec = TaxMath.subtractExact(openingBalanceDec, absAmount);
       }
     }
+    const openingBalance = TaxMath.toNumber(openingBalanceDec);
 
     // 2. Query Orders within the period
     const sellerOrders = await prisma.sellerOrder.findMany({
@@ -102,11 +105,11 @@ export class StatementAggregationService {
     });
 
     // Compute Metrics using decimal-safe math
-    let grossSales = 0;
-    let productDiscounts = 0;
-    let tax = 0;
-    let platformCommission = 0;
-    let deliveryAdjustments = 0;
+    let grossSalesDec = new Prisma.Decimal(0);
+    let productDiscountsDec = new Prisma.Decimal(0);
+    let taxDec = new Prisma.Decimal(0);
+    let platformCommissionDec = new Prisma.Decimal(0);
+    let deliveryAdjustmentsDec = new Prisma.Decimal(0);
     const lineItems: StatementLineItemDto[] = [];
     let lineIndex = 1;
 
@@ -115,21 +118,25 @@ export class StatementAggregationService {
 
     // Convert Orders into statement lines
     for (const so of sellerOrders) {
-      grossSales = StatementMath.add(grossSales, so.subtotal);
-      const discount = Number(so.sellerFundedDiscount || 0);
-      productDiscounts = StatementMath.add(productDiscounts, discount);
-      tax = StatementMath.add(tax, so.taxAmount);
-      platformCommission = StatementMath.add(platformCommission, so.commissionAmount);
+      const subtotalDec = TaxMath.toDecimal(so.subtotal);
+      const discountDec = TaxMath.toDecimal(so.sellerFundedDiscount || 0);
+      const orderTaxDec = TaxMath.toDecimal(so.taxAmount);
+      const orderCommissionDec = TaxMath.toDecimal(so.commissionAmount);
 
-      const customerDeliveryFee = so.deliveryFee || 0;
-      const platformDeliverySubsidy = so.sellerDeliveryReimbursement || 0;
-      const totalDeliveryCompensation = StatementMath.add(customerDeliveryFee, platformDeliverySubsidy);
-      const sellerContribution = so.sellerShippingContribution || 0;
-      deliveryAdjustments = StatementMath.add(deliveryAdjustments, platformDeliverySubsidy);
+      grossSalesDec = TaxMath.addExact(grossSalesDec, subtotalDec);
+      productDiscountsDec = TaxMath.addExact(productDiscountsDec, discountDec);
+      taxDec = TaxMath.addExact(taxDec, orderTaxDec);
+      platformCommissionDec = TaxMath.addExact(platformCommissionDec, orderCommissionDec);
 
-      const net = StatementMath.subtract(
-        StatementMath.add(StatementMath.subtract(so.subtotal, discount), totalDeliveryCompensation),
-        so.commissionAmount
+      const customerDeliveryFeeDec = TaxMath.toDecimal(so.deliveryFee || 0);
+      const platformDeliverySubsidyDec = TaxMath.toDecimal(so.sellerDeliveryReimbursement || 0);
+      const totalDeliveryCompensationDec = TaxMath.addExact(customerDeliveryFeeDec, platformDeliverySubsidyDec);
+      const sellerContributionDec = TaxMath.toDecimal(so.sellerShippingContribution || 0);
+      deliveryAdjustmentsDec = TaxMath.addExact(deliveryAdjustmentsDec, platformDeliverySubsidyDec);
+
+      const netDec = TaxMath.subtractExact(
+        TaxMath.addExact(TaxMath.subtractExact(subtotalDec, discountDec), totalDeliveryCompensationDec),
+        orderCommissionDec
       );
 
       orderIds.push(so.orderId);
@@ -144,23 +151,24 @@ export class StatementAggregationService {
         sellerOrderId: so.id,
         type: StatementLineType.SALE,
         description: `طلب مبيعات ${ref}`,
-        grossAmount: so.subtotal,
-        discountAmount: discount,
-        taxAmount: so.taxAmount,
-        commissionAmount: so.commissionAmount,
-        adjustmentAmount: platformDeliverySubsidy,
+        grossAmount: TaxMath.toNumber(subtotalDec),
+        discountAmount: TaxMath.toNumber(discountDec),
+        taxAmount: TaxMath.toNumber(orderTaxDec),
+        commissionAmount: TaxMath.toNumber(orderCommissionDec),
+        adjustmentAmount: TaxMath.toNumber(platformDeliverySubsidyDec),
         feeAmount: 0,
-        netAmount: net,
+        netAmount: TaxMath.toNumber(netDec),
         currency,
         status: so.status,
         sourceType: 'SELLER_ORDER',
         sourceId: so.id,
       });
 
-      const shippingPromoDiscount = so.shippingPromotionDiscount || 0;
+      const shippingPromoDiscountDec = TaxMath.toDecimal(so.shippingPromotionDiscount || 0);
 
       // If promotion is platform-funded: record delivery reimbursement line item
-      if (platformDeliverySubsidy > 0 && shippingPromoDiscount > 0) {
+      if (platformDeliverySubsidyDec.gt(0) && shippingPromoDiscountDec.gt(0)) {
+        const subsidyNum = TaxMath.toNumber(platformDeliverySubsidyDec);
         lineItems.push({
           lineIndex: lineIndex++,
           transactionDate: so.createdAt,
@@ -169,13 +177,13 @@ export class StatementAggregationService {
           sellerOrderId: so.id,
           type: StatementLineType.ADJUSTMENT,
           description: 'عرض الشحن المجاني للطلب الأول — تعويض التوصيل',
-          grossAmount: platformDeliverySubsidy,
+          grossAmount: subsidyNum,
           discountAmount: 0,
           taxAmount: 0,
           commissionAmount: 0,
-          adjustmentAmount: platformDeliverySubsidy,
+          adjustmentAmount: subsidyNum,
           feeAmount: 0,
-          netAmount: platformDeliverySubsidy,
+          netAmount: subsidyNum,
           currency,
           status: 'COMPLETED',
           sourceType: 'DELIVERY_REIMBURSEMENT',
@@ -184,7 +192,9 @@ export class StatementAggregationService {
       }
 
       // If promotion is seller-funded: record seller contribution line item
-      if (sellerContribution > 0) {
+      if (sellerContributionDec.gt(0)) {
+        const contributionNum = TaxMath.toNumber(sellerContributionDec);
+        const negContributionNum = TaxMath.toNumber(sellerContributionDec.neg());
         lineItems.push({
           lineIndex: lineIndex++,
           transactionDate: so.createdAt,
@@ -194,12 +204,12 @@ export class StatementAggregationService {
           type: StatementLineType.ADJUSTMENT,
           description: 'عرض الشحن المجاني للطلب الأول — مساهمة البائع',
           grossAmount: 0,
-          discountAmount: sellerContribution,
+          discountAmount: contributionNum,
           taxAmount: 0,
           commissionAmount: 0,
-          adjustmentAmount: -sellerContribution,
+          adjustmentAmount: negContributionNum,
           feeAmount: 0,
-          netAmount: -sellerContribution,
+          netAmount: negContributionNum,
           currency,
           status: 'COMPLETED',
           sourceType: 'SELLER_CONTRIBUTION',
@@ -209,11 +219,11 @@ export class StatementAggregationService {
     }
 
     // Convert Refunds into statement lines
-    let totalRefunds = 0;
+    let totalRefundsDec = new Prisma.Decimal(0);
     const refundIds: string[] = [];
     for (const r of refunds) {
-      const refundAmt = r.approvedAmount || 0;
-      totalRefunds = StatementMath.add(totalRefunds, refundAmt);
+      const refundAmtDec = TaxMath.toDecimal(r.approvedAmount || 0);
+      totalRefundsDec = TaxMath.addExact(totalRefundsDec, refundAmtDec);
       refundIds.push(r.id);
 
       lineItems.push({
@@ -230,7 +240,7 @@ export class StatementAggregationService {
         commissionAmount: 0,
         adjustmentAmount: 0,
         feeAmount: 0,
-        netAmount: -refundAmt,
+        netAmount: TaxMath.toNumber(refundAmtDec.neg()),
         currency,
         status: 'COMPLETED',
         sourceType: 'REFUND_REQUEST',
@@ -239,9 +249,10 @@ export class StatementAggregationService {
     }
 
     // Convert Withdrawals into statement lines
-    let totalWithdrawals = 0;
+    let totalWithdrawalsDec = new Prisma.Decimal(0);
     for (const w of withdrawals) {
-      totalWithdrawals = StatementMath.add(totalWithdrawals, w.amount);
+      const wAmountDec = TaxMath.toDecimal(w.amount);
+      totalWithdrawalsDec = TaxMath.addExact(totalWithdrawalsDec, wAmountDec);
 
       lineItems.push({
         lineIndex: lineIndex++,
@@ -255,7 +266,7 @@ export class StatementAggregationService {
         commissionAmount: 0,
         adjustmentAmount: 0,
         feeAmount: 0,
-        netAmount: -w.amount,
+        netAmount: TaxMath.toNumber(wAmountDec.neg()),
         currency,
         status: 'COMPLETED',
         sourceType: 'WITHDRAWAL',
@@ -264,9 +275,11 @@ export class StatementAggregationService {
     }
 
     // Convert Deposits into statement lines
-    let totalDeposits = 0;
+    let totalDepositsDec = new Prisma.Decimal(0);
     for (const d of deposits) {
-      totalDeposits = StatementMath.add(totalDeposits, d.amount);
+      const dAmountDec = TaxMath.toDecimal(d.amount);
+      totalDepositsDec = TaxMath.addExact(totalDepositsDec, dAmountDec);
+      const dAmountNum = TaxMath.toNumber(dAmountDec);
 
       lineItems.push({
         lineIndex: lineIndex++,
@@ -274,13 +287,13 @@ export class StatementAggregationService {
         reference: d.transferReference || `DEP-${d.id.slice(0, 8).toUpperCase()}`,
         type: StatementLineType.ADJUSTMENT,
         description: `إيداع رصيد بالمحفظة (${d.walletProvider})`,
-        grossAmount: d.amount,
+        grossAmount: dAmountNum,
         discountAmount: 0,
         taxAmount: 0,
         commissionAmount: 0,
         adjustmentAmount: 0,
         feeAmount: 0,
-        netAmount: d.amount,
+        netAmount: dAmountNum,
         currency,
         status: 'COMPLETED',
         sourceType: 'WALLET_DEPOSIT',
@@ -288,39 +301,39 @@ export class StatementAggregationService {
       });
     }
 
-    const netActivity = StatementMath.add(
-      StatementMath.subtract(
-        StatementMath.subtract(
-          StatementMath.subtract(
-            StatementMath.add(
-              StatementMath.subtract(grossSales, productDiscounts),
-              deliveryAdjustments
+    const netActivityDec = TaxMath.addExact(
+      TaxMath.subtractExact(
+        TaxMath.subtractExact(
+          TaxMath.subtractExact(
+            TaxMath.addExact(
+              TaxMath.subtractExact(grossSalesDec, productDiscountsDec),
+              deliveryAdjustmentsDec
             ),
-            totalRefunds
+            totalRefundsDec
           ),
-          platformCommission
+          platformCommissionDec
         ),
-        totalWithdrawals
+        totalWithdrawalsDec
       ),
-      totalDeposits
+      totalDepositsDec
     );
 
-    const closingBalance = StatementMath.add(openingBalance, netActivity);
+    const closingBalanceDec = TaxMath.addExact(openingBalanceDec, netActivityDec);
 
     const summary: SellerStatementSummary = {
       openingBalance,
-      grossSales,
-      productDiscounts,
-      refunds: totalRefunds,
-      tax,
-      platformCommission,
+      grossSales: TaxMath.toNumber(grossSalesDec),
+      productDiscounts: TaxMath.toNumber(productDiscountsDec),
+      refunds: TaxMath.toNumber(totalRefundsDec),
+      tax: TaxMath.toNumber(taxDec),
+      platformCommission: TaxMath.toNumber(platformCommissionDec),
       paymentFees: 0,
-      deliveryAdjustments,
+      deliveryAdjustments: TaxMath.toNumber(deliveryAdjustmentsDec),
       otherAuthorizedAdjustments: 0,
-      withdrawals: totalWithdrawals,
-      deposits: totalDeposits,
-      netActivity,
-      closingBalance,
+      withdrawals: TaxMath.toNumber(totalWithdrawalsDec),
+      deposits: TaxMath.toNumber(totalDepositsDec),
+      netActivity: TaxMath.toNumber(netActivityDec),
+      closingBalance: TaxMath.toNumber(closingBalanceDec),
       totalOrdersCount: sellerOrders.length,
       totalRefundsCount: refunds.length,
     };
@@ -362,13 +375,13 @@ export class StatementAggregationService {
       sellerOrderId: it.sellerOrderId || undefined,
       type: StatementLineType.SALE,
       description: `تسوية طلب ${it.orderNumber || ''}`,
-      grossAmount: it.grossSales,
-      discountAmount: it.discount,
-      taxAmount: it.tax,
-      commissionAmount: it.commission,
+      grossAmount: TaxMath.toNumber(it.grossSales),
+      discountAmount: TaxMath.toNumber(it.discount),
+      taxAmount: TaxMath.toNumber(it.tax),
+      commissionAmount: TaxMath.toNumber(it.commission),
       adjustmentAmount: 0,
-      feeAmount: it.otherFees,
-      netAmount: it.netSellerAmount,
+      feeAmount: TaxMath.toNumber(it.otherFees),
+      netAmount: TaxMath.toNumber(it.netSellerAmount),
       currency,
       status: settlement.status,
       sourceType: 'SETTLEMENT_ITEM',
@@ -379,14 +392,14 @@ export class StatementAggregationService {
       settlementNumber: settlement.settlementNumber,
       settlementId: settlement.id,
       settlementDate: settlement.settlementDate,
-      grossSales: settlement.grossSales,
-      productDiscounts: settlement.discounts,
-      refunds: settlement.refunds,
-      platformCommission: settlement.commissionAmount,
-      paymentFees: settlement.feeAmount,
-      authorizedAdjustments: settlement.authorizedAdjustments,
-      taxAdjustments: settlement.taxAdjustments,
-      netSettlement: settlement.netSettlementAmount,
+      grossSales: TaxMath.toNumber(settlement.grossSales),
+      productDiscounts: TaxMath.toNumber(settlement.discounts),
+      refunds: TaxMath.toNumber(settlement.refunds),
+      platformCommission: TaxMath.toNumber(settlement.commissionAmount),
+      paymentFees: TaxMath.toNumber(settlement.feeAmount),
+      authorizedAdjustments: TaxMath.toNumber(settlement.authorizedAdjustments),
+      taxAdjustments: TaxMath.toNumber(settlement.taxAdjustments),
+      netSettlement: TaxMath.toNumber(settlement.netSettlementAmount),
       settlementStatus: settlement.status,
       paymentReference: settlement.paymentReference,
       totalOrdersCount: settlement.items.length,
@@ -440,22 +453,27 @@ export class StatementAggregationService {
       orderBy: { createdAt: 'asc' },
     });
 
-    let grossSales = 0;
-    let eligibleSales = 0;
-    let totalCommissionBase = 0;
-    let totalCommissionAmount = 0;
+    let grossSalesDec = new Prisma.Decimal(0);
+    let eligibleSalesDec = new Prisma.Decimal(0);
+    let totalCommissionBaseDec = new Prisma.Decimal(0);
+    let totalCommissionAmountDec = new Prisma.Decimal(0);
     const lineItems: StatementLineItemDto[] = [];
     let lineIndex = 1;
 
     for (const so of sellerOrders) {
-      grossSales = StatementMath.add(grossSales, so.subtotal);
-      const discount = Number(so.sellerFundedDiscount || 0);
-      const base = Math.max(0, StatementMath.subtract(so.subtotal, discount));
-      eligibleSales = StatementMath.add(eligibleSales, base);
-      totalCommissionBase = StatementMath.add(totalCommissionBase, base);
-      totalCommissionAmount = StatementMath.add(totalCommissionAmount, so.commissionAmount);
+      const subtotalDec = TaxMath.toDecimal(so.subtotal);
+      const discountDec = TaxMath.toDecimal(so.sellerFundedDiscount || 0);
+      const baseDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(subtotalDec, discountDec));
+      const commissionDec = TaxMath.toDecimal(so.commissionAmount);
 
-      const effectiveRate = base > 0 ? StatementMath.divide(so.commissionAmount, base) : 0;
+      grossSalesDec = TaxMath.addExact(grossSalesDec, subtotalDec);
+      eligibleSalesDec = TaxMath.addExact(eligibleSalesDec, baseDec);
+      totalCommissionBaseDec = TaxMath.addExact(totalCommissionBaseDec, baseDec);
+      totalCommissionAmountDec = TaxMath.addExact(totalCommissionAmountDec, commissionDec);
+
+      const effectiveRate = baseDec.gt(0) ? TaxMath.divide(commissionDec, baseDec) : 0;
+      const baseNum = TaxMath.toNumber(baseDec);
+      const commissionNum = TaxMath.toNumber(commissionDec);
 
       lineItems.push({
         lineIndex: lineIndex++,
@@ -465,37 +483,38 @@ export class StatementAggregationService {
         sellerOrderId: so.id,
         type: StatementLineType.COMMISSION,
         description: `عمولة منصة سوقناا عن الطلب ${so.sellerOrderNumber || so.order.orderNumber}`,
-        grossAmount: so.subtotal,
-        discountAmount: discount,
+        grossAmount: TaxMath.toNumber(subtotalDec),
+        discountAmount: TaxMath.toNumber(discountDec),
         taxAmount: 0,
-        commissionAmount: so.commissionAmount,
+        commissionAmount: commissionNum,
         adjustmentAmount: 0,
         feeAmount: 0,
-        netAmount: so.commissionAmount,
+        netAmount: commissionNum,
         currency,
         status: so.status,
         sourceType: 'SELLER_ORDER',
         sourceId: so.id,
         metadata: {
-          commissionBase: base,
+          commissionBase: baseNum,
           commissionRate: effectiveRate,
         },
       });
     }
 
-    const effectiveCommissionRate = totalCommissionBase > 0
-      ? StatementMath.divide(totalCommissionAmount, totalCommissionBase)
+    const effectiveCommissionRate = totalCommissionBaseDec.gt(0)
+      ? TaxMath.divide(totalCommissionAmountDec, totalCommissionBaseDec)
       : (config.marketplace.defaultCommissionRate || 0.10);
 
+    const totalCommissionNum = TaxMath.toNumber(totalCommissionAmountDec);
     const summary: CommissionStatementSummary = {
-      grossSales,
-      eligibleSales,
-      commissionBase: totalCommissionBase,
+      grossSales: TaxMath.toNumber(grossSalesDec),
+      eligibleSales: TaxMath.toNumber(eligibleSalesDec),
+      commissionBase: TaxMath.toNumber(totalCommissionBaseDec),
       effectiveCommissionRate,
-      commissionAmount: totalCommissionAmount,
+      commissionAmount: totalCommissionNum,
       commissionAdjustments: 0,
       taxOnCommission: 0,
-      totalCommission: totalCommissionAmount,
+      totalCommission: totalCommissionNum,
       totalOrdersCount: sellerOrders.length,
     };
 
@@ -552,11 +571,11 @@ export class StatementAggregationService {
       orderBy: { createdAt: 'asc' },
     });
 
-    let grossTaxableSales = 0;
-    let taxExemptSales = 0;
-    let zeroRatedSales = 0;
-    let taxableAmount = 0;
-    let taxCollected = 0;
+    let grossTaxableSalesDec = new Prisma.Decimal(0);
+    const taxExemptSales = 0;
+    let zeroRatedSalesDec = new Prisma.Decimal(0);
+    let taxableAmountDec = new Prisma.Decimal(0);
+    let taxCollectedDec = new Prisma.Decimal(0);
 
     const lineItems: StatementLineItemDto[] = [];
     let lineIndex = 1;
@@ -564,14 +583,19 @@ export class StatementAggregationService {
 
     for (const snap of taxSnapshots) {
       taxSnapshotIds.push(snap.id);
-      if (snap.taxRate === 0) {
-        zeroRatedSales = StatementMath.add(zeroRatedSales, snap.taxableAmount);
+      const snapTaxRateDec = TaxMath.toDecimal(snap.taxRate);
+      const snapTaxableDec = TaxMath.toDecimal(snap.taxableAmount);
+      const snapTaxAmountDec = TaxMath.toDecimal(snap.taxAmount);
+
+      if (snapTaxRateDec.eq(0)) {
+        zeroRatedSalesDec = TaxMath.addExact(zeroRatedSalesDec, snapTaxableDec);
       } else {
-        grossTaxableSales = StatementMath.add(grossTaxableSales, snap.taxableAmount);
-        taxableAmount = StatementMath.add(taxableAmount, snap.taxableAmount);
-        taxCollected = StatementMath.add(taxCollected, snap.taxAmount);
+        grossTaxableSalesDec = TaxMath.addExact(grossTaxableSalesDec, snapTaxableDec);
+        taxableAmountDec = TaxMath.addExact(taxableAmountDec, snapTaxableDec);
+        taxCollectedDec = TaxMath.addExact(taxCollectedDec, snapTaxAmountDec);
       }
 
+      const snapTaxAmountNum = TaxMath.toNumber(snapTaxAmountDec);
       lineItems.push({
         lineIndex: lineIndex++,
         transactionDate: snap.calculatedAt,
@@ -580,13 +604,13 @@ export class StatementAggregationService {
         sellerOrderId: snap.sellerOrderId || undefined,
         type: StatementLineType.TAX,
         description: `بند ضريبي (${snap.taxName})`,
-        grossAmount: snap.taxableAmount,
-        discountAmount: snap.discountAmount,
-        taxAmount: snap.taxAmount,
+        grossAmount: TaxMath.toNumber(snapTaxableDec),
+        discountAmount: TaxMath.toNumber(snap.discountAmount),
+        taxAmount: snapTaxAmountNum,
         commissionAmount: 0,
         adjustmentAmount: 0,
         feeAmount: 0,
-        netAmount: snap.taxAmount,
+        netAmount: snapTaxAmountNum,
         currency: snap.currency || currency,
         status: 'COMPLETED',
         sourceType: 'ORDER_TAX_SNAPSHOT',
@@ -594,15 +618,17 @@ export class StatementAggregationService {
         metadata: {
           taxRuleId: snap.taxRuleId,
           taxRuleVersion: snap.taxRuleVersion,
-          taxRate: snap.taxRate,
+          taxRate: TaxMath.toNumber(snapTaxRateDec, 8),
           taxJurisdiction: config.marketplace.taxJurisdiction || 'YEMEN_GENERAL',
         },
       });
     }
 
-    let taxRefunded = 0;
+    let taxRefundedDec = new Prisma.Decimal(0);
     for (const ref of refundTaxRecords) {
-      taxRefunded = StatementMath.add(taxRefunded, ref.refundedTax);
+      const refundedTaxDec = TaxMath.toDecimal(ref.refundedTax);
+      taxRefundedDec = TaxMath.addExact(taxRefundedDec, refundedTaxDec);
+      const negRefundedTaxNum = TaxMath.toNumber(refundedTaxDec.neg());
 
       lineItems.push({
         lineIndex: lineIndex++,
@@ -614,11 +640,11 @@ export class StatementAggregationService {
         description: `استرجاع ضريبة للطلب ${ref.order?.orderNumber || ''}`,
         grossAmount: 0,
         discountAmount: 0,
-        taxAmount: -ref.refundedTax,
+        taxAmount: negRefundedTaxNum,
         commissionAmount: 0,
         adjustmentAmount: 0,
         feeAmount: 0,
-        netAmount: -ref.refundedTax,
+        netAmount: negRefundedTaxNum,
         currency,
         status: 'COMPLETED',
         sourceType: 'REFUND_TAX_RECORD',
@@ -626,16 +652,16 @@ export class StatementAggregationService {
       });
     }
 
-    const netTax = StatementMath.subtract(taxCollected, taxRefunded);
+    const netTaxDec = TaxMath.subtractExact(taxCollectedDec, taxRefundedDec);
 
     const summary: TaxStatementSummary = {
-      grossTaxableSales,
+      grossTaxableSales: TaxMath.toNumber(grossTaxableSalesDec),
       taxExemptSales,
-      zeroRatedSales,
-      taxableAmount,
-      taxCollected,
-      taxRefunded,
-      netTax,
+      zeroRatedSales: TaxMath.toNumber(zeroRatedSalesDec),
+      taxableAmount: TaxMath.toNumber(taxableAmountDec),
+      taxCollected: TaxMath.toNumber(taxCollectedDec),
+      taxRefunded: TaxMath.toNumber(taxRefundedDec),
+      netTax: TaxMath.toNumber(netTaxDec),
       totalTransactionsCount: taxSnapshots.length + refundTaxRecords.length,
     };
 

@@ -11,6 +11,7 @@ import {
 } from '../universal-shipping-promotion.types';
 import { ShippingPromotionRuleEngine } from './shipping-promotion-rule.engine';
 import { ShippingFundingEngine } from './shipping-funding.engine';
+import { TaxMath } from '../../tax/tax.math';
 
 export class ShippingPromotionCalculationEngine {
   /**
@@ -51,7 +52,7 @@ export class ShippingPromotionCalculationEngine {
     }
 
     // 2. Budget check (if remainingBudget is configured and <= 0)
-    if (promotion.remainingBudget !== null && promotion.remainingBudget <= 0) {
+    if (promotion.remainingBudget !== null && TaxMath.toDecimal(promotion.remainingBudget).lte(0)) {
       return {
         eligible: false,
         promotionId: promotion.id,

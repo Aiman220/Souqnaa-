@@ -1,5 +1,7 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../../database/prisma';
 import { DateRange } from '../types/analytics.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export interface DeliveryAnalyticsReport {
   totalDeliveries: number;
@@ -37,26 +39,26 @@ export class DeliveryAnalyticsService {
 
     const totalDeliveries = orders.length;
     let completedCount = 0;
-    let totalDeliveryFees = 0;
+    let totalDeliveryFees = new Prisma.Decimal(0);
 
-    const methodMap = new Map<string, { count: number; fee: number }>();
+    const methodMap = new Map<string, { count: number; fee: Prisma.Decimal }>();
 
     for (const o of orders) {
-      const fee = o.deliveryFee || 0;
-      totalDeliveryFees += fee;
+      const fee = TaxMath.toDecimal(o.deliveryFee);
+      totalDeliveryFees = TaxMath.addExact(totalDeliveryFees, fee);
       if (o.status === 'DELIVERED') completedCount++;
 
       const methodKey = o.deliveryMethodId || 'STANDARD';
-      const cur = methodMap.get(methodKey) || { count: 0, fee: 0 };
+      const cur = methodMap.get(methodKey) || { count: 0, fee: new Prisma.Decimal(0) };
       cur.count++;
-      cur.fee += fee;
+      cur.fee = TaxMath.addExact(cur.fee, fee);
       methodMap.set(methodKey, cur);
     }
 
     const deliveryCompletionRate =
       totalDeliveries > 0 ? Number(((completedCount / totalDeliveries) * 100).toFixed(1)) : 0;
     const averageDeliveryFee =
-      totalDeliveries > 0 ? Number((totalDeliveryFees / totalDeliveries).toFixed(2)) : 0;
+      totalDeliveries > 0 ? TaxMath.divide(totalDeliveryFees, totalDeliveries) : 0;
 
     const methodNamesAr: Record<string, string> = {
       STANDARD: 'توصيل قياسي موثوق',
@@ -69,14 +71,14 @@ export class DeliveryAnalyticsService {
       method,
       labelAr: methodNamesAr[method] || method,
       ordersCount: d.count,
-      totalFee: Number(d.fee.toFixed(2)),
+      totalFee: TaxMath.toNumber(d.fee),
       percentage: totalDeliveries > 0 ? Number(((d.count / totalDeliveries) * 100).toFixed(1)) : 0,
     })).sort((a, b) => b.ordersCount - a.ordersCount);
 
     return {
       totalDeliveries,
       deliveryCompletionRate,
-      totalDeliveryFees: Number(totalDeliveryFees.toFixed(2)),
+      totalDeliveryFees: TaxMath.toNumber(totalDeliveryFees),
       averageDeliveryFee,
       byMethod,
     };

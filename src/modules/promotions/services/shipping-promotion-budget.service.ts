@@ -6,6 +6,7 @@
 
 import { prisma } from '../../../database/prisma';
 import { Prisma } from '@prisma/client';
+import { TaxMath } from '../../tax/tax.math';
 
 export class ShippingPromotionBudgetService {
   /**
@@ -22,7 +23,8 @@ export class ShippingPromotionBudgetService {
     }
   ): Promise<void> {
     const { promotionId, amount, reservationId, orderId } = params;
-    if (amount <= 0) return;
+    const amountDec = TaxMath.toDecimal(amount);
+    if (amountDec.lte(0)) return;
 
     // Fetch promotion with lock
     const promo = await tx.shippingPromotion.findUnique({
@@ -33,22 +35,24 @@ export class ShippingPromotionBudgetService {
       throw new Error(`Shipping promotion ${promotionId} not found`);
     }
 
-    if (promo.remainingBudget !== null && promo.remainingBudget < amount) {
+    if (promo.remainingBudget !== null && TaxMath.toDecimal(promo.remainingBudget).lt(amountDec)) {
       throw new Error(
         `Insufficient promotion budget: required ${amount}, remaining ${promo.remainingBudget}`
       );
     }
 
-    const newConsumed = promo.consumedBudget + amount;
+    const newConsumed = TaxMath.addExact(promo.consumedBudget, amountDec);
     const newRemaining =
-      promo.remainingBudget !== null ? Math.max(0, promo.remainingBudget - amount) : null;
+      promo.remainingBudget !== null
+        ? TaxMath.nonNegativeExact(TaxMath.toDecimal(promo.remainingBudget).minus(amountDec))
+        : null;
 
     await tx.shippingPromotion.update({
       where: { id: promotionId },
       data: {
         consumedBudget: newConsumed,
         remainingBudget: newRemaining,
-        status: newRemaining === 0 ? 'EXHAUSTED' : promo.status,
+        status: newRemaining !== null && newRemaining.isZero() ? 'EXHAUSTED' : promo.status,
       },
     });
 
@@ -80,7 +84,8 @@ export class ShippingPromotionBudgetService {
     }
   ): Promise<void> {
     const { promotionId, amount, reservationId, reason } = params;
-    if (amount <= 0) return;
+    const amountDec = TaxMath.toDecimal(amount);
+    if (amountDec.lte(0)) return;
 
     const promo = await tx.shippingPromotion.findUnique({
       where: { id: promotionId },
@@ -88,12 +93,14 @@ export class ShippingPromotionBudgetService {
 
     if (!promo) return;
 
-    const newConsumed = Math.max(0, promo.consumedBudget - amount);
+    const newConsumed = TaxMath.nonNegativeExact(
+      TaxMath.toDecimal(promo.consumedBudget).minus(amountDec)
+    );
     const newRemaining =
-      promo.remainingBudget !== null ? promo.remainingBudget + amount : null;
+      promo.remainingBudget !== null ? TaxMath.addExact(promo.remainingBudget, amountDec) : null;
 
     const newStatus =
-      promo.status === 'EXHAUSTED' && (newRemaining === null || newRemaining > 0)
+      promo.status === 'EXHAUSTED' && (newRemaining === null || newRemaining.gt(0))
         ? 'ACTIVE'
         : promo.status;
 
@@ -189,13 +196,15 @@ export class ShippingPromotionBudgetService {
         });
 
         if (promo) {
-          const amount = res.discountAmount || 0;
-          const newConsumed = Math.max(0, promo.consumedBudget - amount);
+          const amount = TaxMath.toDecimal(res.discountAmount || 0);
+          const newConsumed = TaxMath.nonNegativeExact(
+            TaxMath.toDecimal(promo.consumedBudget).minus(amount)
+          );
           const newRemaining =
-            promo.remainingBudget !== null ? promo.remainingBudget + amount : null;
+            promo.remainingBudget !== null ? TaxMath.addExact(promo.remainingBudget, amount) : null;
           const newCount = Math.max(0, promo.currentUsageCount - 1);
           const newStatus =
-            promo.status === 'EXHAUSTED' && (newRemaining === null || newRemaining > 0)
+            promo.status === 'EXHAUSTED' && (newRemaining === null || newRemaining.gt(0))
               ? 'ACTIVE'
               : promo.status;
 

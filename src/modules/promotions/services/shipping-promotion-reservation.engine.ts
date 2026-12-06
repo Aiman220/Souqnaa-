@@ -11,6 +11,7 @@ import {
   ShippingFundingBreakdown,
 } from '../universal-shipping-promotion.types';
 import { ShippingPromotionBudgetService } from './shipping-promotion-budget.service';
+import { TaxMath } from '../../tax/tax.math';
 
 export class ShippingPromotionReservationEngine {
   private static readonly DEFAULT_TTL_MINUTES = 15;
@@ -198,10 +199,10 @@ export class ShippingPromotionReservationEngine {
       });
 
       // Release reserved budget
-      if (res.shippingPromotionId && res.platformSubsidy > 0) {
+      if (res.shippingPromotionId && TaxMath.toDecimal(res.platformSubsidy).gt(0)) {
         await ShippingPromotionBudgetService.releaseBudget(tx, {
           promotionId: res.shippingPromotionId,
-          amount: res.platformSubsidy,
+          amount: TaxMath.toNumber(res.platformSubsidy),
           reservationId,
           reason,
         });

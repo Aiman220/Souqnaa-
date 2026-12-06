@@ -109,3 +109,34 @@ export function parseYERAmount(
 
   return Number(minorUnits) / 100;
 }
+
+/** Parse YER API input as Prisma Decimal without a Number conversion. */
+export function parseYERAmountDecimal(
+  value: unknown,
+  field = 'Amount',
+  options: { minMinorUnits?: bigint; maxMinorUnits?: bigint } = {}
+): Prisma.Decimal {
+  const raw = typeof value === 'string'
+    ? value.trim()
+    : typeof value === 'number' && Number.isFinite(value)
+      ? value.toString()
+      : '';
+  if (raw.length > 64) {
+    throw new AppError(`${field} exceeds the supported safe amount`, 400, 'MONEY_AMOUNT_OVERFLOW');
+  }
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(raw);
+  if (!match) {
+    throw new AppError(`${field} must be a non-negative YER amount with at most two decimal places`, 400, 'INVALID_MONEY_AMOUNT');
+  }
+
+  const minorUnits = BigInt(match[1]) * 100n + BigInt((match[2] || '').padEnd(2, '0') || '0');
+  const maximum = options.maxMinorUnits ?? (10n ** 24n) - 1n; // NUMERIC(24,2)
+  if (minorUnits > maximum) {
+    throw new AppError(`${field} exceeds the supported safe amount`, 400, 'MONEY_AMOUNT_OVERFLOW');
+  }
+  if (options.minMinorUnits !== undefined && minorUnits < options.minMinorUnits) {
+    throw new AppError(`${field} is below the permitted minimum`, 400, 'MONEY_AMOUNT_TOO_SMALL');
+  }
+
+  return new Prisma.Decimal(`${BigInt(match[1]).toString()}.${(match[2] || '').padEnd(2, '0') || '00'}`);
+}

@@ -3,6 +3,8 @@ import assert from 'node:assert';
 import { heavyDeliveryService } from '../src/services/delivery/heavy-delivery.service';
 import { deliveryFeeService } from '../src/services/delivery/delivery-fee.service';
 import { deliveryQuoteService } from '../src/services/delivery/delivery-quote.service';
+import { prisma } from '../src/database/prisma';
+import { redis } from '../src/database/redis';
 
 test('Product-Driven Heavy Delivery Eligibility & Shipment Partitioning Suite', async (t) => {
   await t.test('1. Category alone does NOT trigger Heavy Delivery (Single tile sample)', async () => {
@@ -248,5 +250,11 @@ test('Product-Driven Heavy Delivery Eligibility & Shipment Partitioning Suite', 
     assert.ok(quote.allowedDeliveryMethods);
     assert.strictEqual(quote.allowedDeliveryMethods.length, 1);
     assert.strictEqual(quote.allowedDeliveryMethods[0].code, 'heavy_transport');
+  });
+
+  t.after(async () => {
+    deliveryFeeService.clearCache();
+    await prisma.$disconnect().catch(() => {});
+    await redis.disconnect().catch(() => {});
   });
 });

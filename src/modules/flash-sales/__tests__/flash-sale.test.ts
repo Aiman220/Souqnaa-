@@ -1,5 +1,6 @@
 import { prisma } from '../../../database/prisma';
 import { flashSaleService } from '../flash-sale.service';
+import { TaxMath } from '../../tax/tax.math';
 import {
   FlashSaleStatus,
   FlashSaleDiscountType,
@@ -161,7 +162,7 @@ async function runTests() {
   });
 
   assert(submission.status === FlashSaleSubmissionStatus.PENDING_REVIEW, 'Seller submission is in PENDING_REVIEW status');
-  assert(submission.proposedPrice === 14000, 'Proposed price recorded accurately');
+  assert(TaxMath.toDecimal(submission.proposedPrice).eq(14000), 'Proposed price recorded accurately');
 
   // Admin approves with an override
   const approvedResult = (await flashSaleService.reviewSubmission(
@@ -176,7 +177,7 @@ async function runTests() {
   )) as { subUpdated: any; item: any };
 
   assert(approvedResult.subUpdated.status === FlashSaleSubmissionStatus.APPROVED, 'Submission updated to APPROVED');
-  assert(approvedResult.item.flashSalePrice === 13500, 'FlashSaleItem created with authoritative admin-approved price (13,500 YER)');
+  assert(TaxMath.toDecimal(approvedResult.item.flashSalePrice).eq(13500), 'FlashSaleItem created with authoritative admin-approved price (13,500 YER)');
   assert(approvedResult.item.allocatedStock === 10, 'Allocated stock set to 10 units');
   assert(approvedResult.item.remainingStock === 10, 'Remaining stock initialized to 10 units');
 

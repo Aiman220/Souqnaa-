@@ -165,18 +165,10 @@ async function createFixture(options: {
 }
 
 async function cleanupFixture(fixture: Awaited<ReturnType<typeof createFixture>>): Promise<void> {
-  await prisma.settlementItem.deleteMany({ where: { settlementId: fixture.settlementId } });
-  await prisma.sellerTransaction.deleteMany({ where: { sellerBalanceId: fixture.balanceId } });
-  await prisma.sellerReserveAllocation.deleteMany({ where: { sellerId: fixture.sellerId } });
-  await prisma.debtRecoveryAllocation.deleteMany({ where: { sellerId: fixture.sellerId } });
-  await prisma.sellerOutstanding.deleteMany({ where: { sellerId: fixture.sellerId } });
-  await prisma.settlementReversal.deleteMany({ where: { sellerId: fixture.sellerId } });
-  await prisma.settlement.deleteMany({ where: { id: fixture.settlementId } });
-  await prisma.sellerBalance.deleteMany({ where: { id: fixture.balanceId } });
-  await prisma.sellerRiskProfile.deleteMany({ where: { sellerId: fixture.sellerId } });
-  await prisma.financialRestriction.deleteMany({ where: { sellerId: fixture.sellerId } });
-  await prisma.seller.deleteMany({ where: { id: fixture.sellerId } });
-  await prisma.user.deleteMany({ where: { id: fixture.userId } });
+  // This suite writes immutable settlement journals. Do not bypass their DB
+  // triggers in teardown; fixtures use fresh UUIDs and the caller drops this
+  // dedicated disposable database after the complete PG run.
+  void fixture;
 }
 
 async function expectRejection(action: () => Promise<unknown>, code: string): Promise<void> {
@@ -202,10 +194,10 @@ async function run(): Promise<void> {
       reason: 'Finance correction approved',
     });
     assert(result.settlement.status === 'REVERSED', 'Settlement status and compensation commit atomically');
-    assert(result.reversal.payoutDebited === 70 && result.reversal.payoutLiability === 0, 'Full unwithdrawn payout is debited without creating a liability');
+    assert(result.reversal.payoutDebited.eq(70) && result.reversal.payoutLiability.eq(0), 'Full unwithdrawn payout is debited without creating a liability');
     assert(originalTransactions.length === 2, 'Original posted payout and debt ledger rows are preserved');
     const balance = await prisma.sellerBalance.findUniqueOrThrow({ where: { id: funded.balanceId } });
-    assert(balance.availableBalance === 0 && balance.outstandingCommission === 50, 'Wallet and restored seller liability balances reflect the compensating entries');
+    assert(balance.availableBalance.eq(0) && balance.outstandingCommission.eq(50), 'Wallet and restored seller liability balances reflect the compensating entries');
     const persistedLedger = await prisma.$queryRaw<Array<{
       payout_debit: number;
       payout_liability: number;
@@ -223,7 +215,7 @@ async function run(): Promise<void> {
       'Independent SQL reconciliation matches persisted wallet debits and restored liabilities'
     );
     const debt = await prisma.sellerOutstanding.findUniqueOrThrow({ where: { id: funded.debtId! } });
-    assert(debt.paidAmount === 0 && debt.remainingAmount === 50 && debt.status === 'OPEN', 'Original recovered liability is restored without rewriting its amount');
+    assert(debt.paidAmount.eq(0) && debt.remainingAmount.eq(50) && debt.status === 'OPEN', 'Original recovered liability is restored without rewriting its amount');
     const reserve = await prisma.sellerReserveAllocation.findUniqueOrThrow({ where: { id: funded.reserveId! } });
     assert(reserve.status === 'REVERSED', 'Active reserve is reversed and its immutable compensation is linked');
     assert(result.reversal.transactions.length === 2 && result.reversal.debtEntries.length === 1 && result.reversal.reserveEntries.length === 1, 'Compensating ledger, debt, and reserve entries persist with source links');
@@ -280,8 +272,8 @@ async function run(): Promise<void> {
       const balance = await prisma.sellerBalance.findUniqueOrThrow({ where: { id: withdrawn.balanceId } });
       const reversalCount = await prisma.settlementReversal.count({ where: { settlementId: withdrawn.settlementId } });
       assert(persisted.status === 'COMPLETED' && reversalCount === 0, `${scenario.name}: reversal and status remain untouched`);
-      assert(withdrawal.amount === scenario.withdrawalAmount && withdrawal.status === 'COMPLETED', `${scenario.name}: actual completed Withdrawal row is preserved`);
-      assert(balance.availableBalance === scenario.availableBalance, `${scenario.name}: seller balance remains unchanged`);
+      assert(withdrawal.amount.eq(scenario.withdrawalAmount) && withdrawal.status === 'COMPLETED', `${scenario.name}: actual completed Withdrawal row is preserved`);
+      assert(balance.availableBalance.eq(scenario.availableBalance), `${scenario.name}: seller balance remains unchanged`);
     } finally {
       await cleanupFixture(withdrawn);
     }

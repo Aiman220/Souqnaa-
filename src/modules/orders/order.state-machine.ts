@@ -380,11 +380,11 @@ export class OrderStateMachine {
         }
 
         // Revert seller pending balance atomically without race conditions
-        const payout = sellerOrder.sellerPayout || 0;
-        if (payout > 0) {
+        const payout = TaxMath.toDecimal(sellerOrder.sellerPayout ?? 0);
+        if (payout.greaterThan(0)) {
           const currentBal = await tx.sellerBalance.findUnique({ where: { sellerId: sellerOrder.sellerId } });
-          const currentPending = Math.max(0, currentBal?.pendingBalance || 0);
-          const newPending = Math.max(0, TaxMath.subtract(currentPending, payout));
+          const currentPending = TaxMath.nonNegativeExact(currentBal?.pendingBalance ?? 0);
+          const newPending = TaxMath.nonNegativeExact(TaxMath.subtractExact(currentPending, payout));
 
           await tx.sellerBalance.upsert({
             where: { sellerId: sellerOrder.sellerId },
@@ -446,25 +446,24 @@ export class OrderStateMachine {
             },
             select: { amount: true },
           });
-          const priorRefundTotal = TaxMath.sumExact(priorRefundLedgers.map((l: any) => l.amount || 0)).toNumber();
-          const fullOrderPayment = TaxMath.round(Number(sellerOrder.order.total || 0));
-          const maxRemainingToRefund = Math.max(0, TaxMath.subtract(fullOrderPayment, priorRefundTotal));
+          const priorRefundTotal = TaxMath.sumExact(priorRefundLedgers.map((l: any) => l.amount ?? 0));
+          const fullOrderPayment = TaxMath.toDecimal(sellerOrder.order.total ?? 0);
+          const maxRemainingToRefund = TaxMath.nonNegativeExact(TaxMath.subtractExact(fullOrderPayment, priorRefundTotal));
 
           let refundAmount = 0;
           if (isSingleSubOrder || allOthersTerminated) {
             // Full remaining payment of the order returned to customer wallet
-            refundAmount = maxRemainingToRefund;
+            refundAmount = TaxMath.toNumber(maxRemainingToRefund);
           } else {
             // Proportional full payment for this seller sub-order:
             // subtotal + customer delivery charge + tax - voucher discount
             const custDelivery = sellerOrder.customerDeliveryCharge ?? sellerOrder.deliveryFee ?? 0;
             const custTax = sellerOrder.taxAmount ?? 0;
             const custDiscount = sellerOrder.voucherDiscountAmount ?? 0;
-            const subOrderFullAmount = Math.max(
-              0,
+            const subOrderFullAmount = TaxMath.nonNegative(
               TaxMath.subtract(TaxMath.add(TaxMath.add(sellerOrder.subtotal, custDelivery), custTax), custDiscount)
             );
-            refundAmount = Math.min(subOrderFullAmount, maxRemainingToRefund);
+            refundAmount = Math.min(subOrderFullAmount, TaxMath.toNumber(maxRemainingToRefund));
           }
 
           if (refundAmount > 0) {
@@ -484,7 +483,7 @@ export class OrderStateMachine {
               tx
             );
 
-            const isOrderFullyRefunded = (maxRemainingToRefund - refundAmount) <= 0.01;
+            const isOrderFullyRefunded = TaxMath.subtract(maxRemainingToRefund, refundAmount) <= 0.01;
             await tx.payment.update({
               where: { orderId: sellerOrder.orderId },
               data: {
@@ -532,11 +531,11 @@ export class OrderStateMachine {
         }
 
         const isCodOrder = sellerOrder.order.payment?.method === 'CASH_ON_DELIVERY';
-        const payout = sellerOrder.sellerPayout || 0;
+        const payout = TaxMath.toDecimal(sellerOrder.sellerPayout ?? 0);
 
         const currentBal = await tx.sellerBalance.findUnique({ where: { sellerId: sellerOrder.sellerId } });
-        const currentPending = Math.max(0, currentBal?.pendingBalance || 0);
-        const newPending = Math.max(0, TaxMath.subtract(currentPending, payout));
+        const currentPending = TaxMath.nonNegativeExact(currentBal?.pendingBalance ?? 0);
+        const newPending = TaxMath.nonNegativeExact(TaxMath.subtractExact(currentPending, payout));
 
         if (isCodOrder) {
           // COD: Cash is collected in person by seller/courier upon delivery.
@@ -557,7 +556,7 @@ export class OrderStateMachine {
           // Prepaid: Platform holds customer funds, holds 10% reserve for 30 days, moves 90% payout atomically to availableBalance
           const reservePercentage = 0.10;
           const holdingDays = 30;
-          const reserveAmount = payout > 0 ? TaxMath.multiply(payout, reservePercentage) : 0;
+          const reserveAmount = payout.greaterThan(0) ? TaxMath.multiply(payout, reservePercentage) : 0;
           const liquidPayout = TaxMath.subtract(payout, reserveAmount);
 
           const bal = await tx.sellerBalance.upsert({
@@ -579,7 +578,7 @@ export class OrderStateMachine {
               sellerId: sellerOrder.sellerId,
               sellerOrderId: sellerOrder.id,
               orderNumber: sellerOrder.order.orderNumber,
-              payoutAmount: payout,
+              payoutAmount: TaxMath.toNumber(payout),
               reserveAmount,
               reservePercentage,
               holdingDays,
@@ -614,7 +613,7 @@ export class OrderStateMachine {
           sellerOrderId: sellerOrder.id,
           orderNumber: sellerOrder.order.orderNumber,
           sellerId: sellerOrder.sellerId,
-          commissionAmount: sellerOrder.commissionAmount,
+          commissionAmount: TaxMath.toNumber(sellerOrder.commissionAmount),
           isCod: isCodOrder,
         });
       } else if (targetStatusStr === 'RETURN_APPROVED' || targetStatusStr === 'REFUNDED') {
@@ -663,7 +662,7 @@ export class OrderStateMachine {
               ],
             },
           });
-          let cancelledReserveTotal = 0;
+          let cancelledReserveTotal = TaxMath.toDecimal(0);
           for (const alloc of activeAllocations) {
             await tx.sellerReserveAllocation.update({
               where: { id: alloc.id },
@@ -673,7 +672,7 @@ export class OrderStateMachine {
                 reason: `إلغاء حجز الاحتياطي واسترجاعه لاسترجاع الطلب #${sellerOrder.order.orderNumber}`,
               },
             });
-            cancelledReserveTotal = TaxMath.add(cancelledReserveTotal, alloc.amount);
+            cancelledReserveTotal = TaxMath.addExact(cancelledReserveTotal, alloc.amount);
             await tx.sellerRiskProfile.updateMany({
               where: { sellerId: sellerOrder.sellerId },
               data: {
@@ -682,10 +681,10 @@ export class OrderStateMachine {
             });
           }
 
-          const rawPayout = sellerOrder.sellerPayout || 0;
-          const deduction = Math.max(0, TaxMath.subtract(rawPayout, cancelledReserveTotal));
+          const rawPayout = sellerOrder.sellerPayout ?? 0;
+          const deduction = TaxMath.nonNegative(TaxMath.subtract(rawPayout, cancelledReserveTotal));
           if (deduction > 0) {
-            const currentAvailable = sellerBalance.availableBalance || 0;
+            const currentAvailable = TaxMath.toNumber(sellerBalance.availableBalance ?? 0);
             if (currentAvailable >= deduction) {
               await tx.sellerBalance.update({
                 where: { sellerId: sellerOrder.sellerId },
@@ -814,22 +813,21 @@ export class OrderStateMachine {
               },
               select: { amount: true },
             });
-            const priorRefundTotal = TaxMath.sumExact(priorRefundLedgers.map((l: any) => l.amount || 0)).toNumber();
-            const fullOrderPayment = TaxMath.round(Number(sellerOrder.order.total || 0));
-            const maxRemainingToRefund = Math.max(0, TaxMath.subtract(fullOrderPayment, priorRefundTotal));
+            const priorRefundTotal = TaxMath.sumExact(priorRefundLedgers.map((l: any) => l.amount ?? 0));
+            const fullOrderPayment = TaxMath.toDecimal(sellerOrder.order.total ?? 0);
+            const maxRemainingToRefund = TaxMath.nonNegativeExact(TaxMath.subtractExact(fullOrderPayment, priorRefundTotal));
 
             let retRefundAmt = 0;
             if (isSingleSubOrder || allOthersTerminated) {
-              retRefundAmt = maxRemainingToRefund;
+              retRefundAmt = TaxMath.toNumber(maxRemainingToRefund);
             } else {
               const custDelivery = sellerOrder.customerDeliveryCharge ?? sellerOrder.deliveryFee ?? 0;
               const custTax = sellerOrder.taxAmount ?? 0;
               const custDiscount = sellerOrder.voucherDiscountAmount ?? 0;
-              const subOrderFullAmount = Math.max(
-                0,
+              const subOrderFullAmount = TaxMath.nonNegative(
                 TaxMath.subtract(TaxMath.add(TaxMath.add(sellerOrder.subtotal, custDelivery), custTax), custDiscount)
               );
-              retRefundAmt = Math.min(subOrderFullAmount, maxRemainingToRefund);
+              retRefundAmt = Math.min(subOrderFullAmount, TaxMath.toNumber(maxRemainingToRefund));
             }
 
             if (retRefundAmt > 0) {
@@ -845,7 +843,7 @@ export class OrderStateMachine {
                 tx
               );
 
-              const isOrderFullyRefunded = (maxRemainingToRefund - retRefundAmt) <= 0.01;
+              const isOrderFullyRefunded = TaxMath.subtract(maxRemainingToRefund, retRefundAmt) <= 0.01;
               await tx.payment.update({
                 where: { orderId: sellerOrder.orderId },
                 data: {
@@ -1020,8 +1018,12 @@ export class OrderStateMachine {
         const effectiveOrderDisplay = subOrderNum
           ? (storeName ? `${subOrderNum} (${storeName})` : subOrderNum)
           : (storeName ? `${sellerOrder.order.orderNumber} - ${storeName}` : sellerOrder.order.orderNumber);
-        const subOrderTotal = Number(
-          (sellerOrder.subtotal + (sellerOrder.customerDeliveryCharge ?? sellerOrder.deliveryFee ?? 0) + (sellerOrder.taxAmount ?? 0) - (sellerOrder.voucherDiscountAmount ?? 0)).toFixed(2)
+        const subOrderTotal = TaxMath.subtract(
+          TaxMath.add(
+            TaxMath.add(sellerOrder.subtotal, sellerOrder.customerDeliveryCharge ?? sellerOrder.deliveryFee ?? 0),
+            sellerOrder.taxAmount ?? 0
+          ),
+          sellerOrder.voucherDiscountAmount ?? 0
         );
 
         notificationDispatcher.dispatch(
@@ -1047,7 +1049,7 @@ export class OrderStateMachine {
               orderId: sellerOrder.orderId,
               orderNumber: sellerOrder.sellerOrderNumber || sellerOrder.order?.orderNumber || '',
               sellerOrderId: sellerOrder.id,
-              totalAmount: Number(sellerOrder.sellerPayout || 0),
+              totalAmount: TaxMath.toNumber(sellerOrder.sellerPayout ?? 0),
             })
           ).catch((err) => {
             console.error('[Orders] Failed to dispatch seller order received notification:', err);
@@ -1063,7 +1065,7 @@ export class OrderStateMachine {
           orderId: sellerOrder.orderId,
           userId: sellerOrder.order.userId,
           orderNumber: sellerOrder.order.orderNumber,
-          subtotal: sellerOrder.order.subtotal,
+          subtotal: TaxMath.toNumber(sellerOrder.order.subtotal),
           sellerId: sellerOrder.sellerId,
         });
       } catch (err) {
@@ -1340,8 +1342,8 @@ export class OrderStateMachine {
           }
 
           // Revert pending balance atomically without race conditions
-          const payout = so.sellerPayout || 0;
-          if (payout > 0) {
+          const payout = TaxMath.toDecimal(so.sellerPayout ?? 0);
+          if (payout.greaterThan(0)) {
             await tx.sellerBalance.upsert({
               where: { sellerId: so.sellerId },
               update: {
@@ -1403,11 +1405,11 @@ export class OrderStateMachine {
           }
 
           const isCodOrder = order.payment?.method === 'CASH_ON_DELIVERY';
-          const payout = so.sellerPayout || 0;
+          const payout = TaxMath.toDecimal(so.sellerPayout ?? 0);
 
           const currentBal = await tx.sellerBalance.findUnique({ where: { sellerId: so.sellerId } });
-          const currentPending = Math.max(0, currentBal?.pendingBalance || 0);
-          const newPending = Math.max(0, TaxMath.subtract(currentPending, payout));
+          const currentPending = TaxMath.nonNegativeExact(currentBal?.pendingBalance ?? 0);
+          const newPending = TaxMath.nonNegativeExact(TaxMath.subtractExact(currentPending, payout));
 
           if (isCodOrder) {
             // COD: Cash is collected directly in-person by seller/courier.
@@ -1428,7 +1430,7 @@ export class OrderStateMachine {
             // Prepaid: Platform holds customer funds, holds 10% reserve for 30 days, move 90% payout atomically to availableBalance
             const reservePercentage = 0.10;
             const holdingDays = 30;
-            const reserveAmount = payout > 0 ? TaxMath.multiply(payout, reservePercentage) : 0;
+            const reserveAmount = payout.greaterThan(0) ? TaxMath.multiply(payout, reservePercentage) : 0;
             const liquidPayout = TaxMath.subtract(payout, reserveAmount);
 
             const bal = await tx.sellerBalance.upsert({
@@ -1450,7 +1452,7 @@ export class OrderStateMachine {
                 sellerId: so.sellerId,
                 sellerOrderId: so.id,
                 orderNumber: order.orderNumber,
-                payoutAmount: payout,
+                payoutAmount: TaxMath.toNumber(payout),
                 reserveAmount,
                 reservePercentage,
                 holdingDays,
@@ -1476,7 +1478,7 @@ export class OrderStateMachine {
             sellerOrderId: so.id,
             orderNumber: order.orderNumber,
             sellerId: so.sellerId,
-            commissionAmount: so.commissionAmount,
+            commissionAmount: TaxMath.toNumber(so.commissionAmount),
             isCod: isCodOrder,
           });
         }
@@ -1506,9 +1508,9 @@ export class OrderStateMachine {
             },
             select: { amount: true },
           });
-          const priorRefundTotal = TaxMath.sumExact(priorRefundLedgers.map((l: any) => l.amount || 0)).toNumber();
-          const fullOrderPayment = TaxMath.round(Number(order.total || 0));
-          const remainingToRefund = Math.max(0, TaxMath.subtract(fullOrderPayment, priorRefundTotal));
+          const priorRefundTotal = TaxMath.sumExact(priorRefundLedgers.map((l: any) => l.amount ?? 0));
+          const fullOrderPayment = TaxMath.toDecimal(order.total ?? 0);
+          const remainingToRefund = TaxMath.nonNegative(TaxMath.subtract(fullOrderPayment, priorRefundTotal));
 
           if (remainingToRefund > 0) {
             await CustomerWalletService.creditForOrderRefund(
@@ -1634,7 +1636,7 @@ export class OrderStateMachine {
                 orderId: order.id,
                 orderNumber: so.sellerOrderNumber || order.orderNumber,
                 sellerOrderId: so.id,
-                totalAmount: Number(so.sellerPayout || 0),
+                totalAmount: TaxMath.toNumber(so.sellerPayout ?? 0),
               })
             ).catch((err) => {
               console.error('[Orders] Failed to dispatch seller order received notification:', err);
@@ -1650,7 +1652,7 @@ export class OrderStateMachine {
                 recipientId: order.userId,
                 orderId: order.id,
                 orderNumber: order.orderNumber,
-                totalAmount: Number(order.total || 0),
+                totalAmount: TaxMath.toNumber(order.total ?? 0),
               })
             ).catch(() => {});
           } else {
@@ -1660,7 +1662,7 @@ export class OrderStateMachine {
                 recipientId: order.userId,
                 orderId: order.id,
                 orderNumber: order.orderNumber,
-                totalAmount: Number(order.total || 0),
+                totalAmount: TaxMath.toNumber(order.total ?? 0),
               })
             ).catch(() => {});
           }
@@ -1691,7 +1693,7 @@ export class OrderStateMachine {
                 recipientId: order.userId,
                 orderId: order.id,
                 orderNumber: order.orderNumber,
-                totalAmount: Number(order.total || 0),
+                totalAmount: TaxMath.toNumber(order.total ?? 0),
                 cancelReason: reason,
               })
             ).catch(() => {});
@@ -1709,7 +1711,7 @@ export class OrderStateMachine {
           orderId: order.id,
           userId: order.userId,
           orderNumber: order.orderNumber,
-          subtotal: order.subtotal,
+          subtotal: TaxMath.toNumber(order.subtotal),
         });
       } catch (err) {
         console.error('[Rewards] Failed to award purchase coins on order delivery:', err);
@@ -1794,7 +1796,7 @@ export class OrderStateMachine {
         });
 
         // If it was first order promotion with platform subsidy, restore consumedBudget
-        if (usage.promotionType === 'FIRST_ORDER_FREE_SHIPPING' && usage.platformSubsidy > 0) {
+        if (usage.promotionType === 'FIRST_ORDER_FREE_SHIPPING' && TaxMath.toDecimal(usage.platformSubsidy).greaterThan(0)) {
           const activeConfig = await tx.firstOrderFreeShippingConfig.findFirst({
             orderBy: { createdAt: 'asc' },
           });
@@ -1802,7 +1804,7 @@ export class OrderStateMachine {
             await tx.firstOrderFreeShippingConfig.update({
               where: { id: activeConfig.id },
               data: {
-                consumedBudget: Math.max(0, activeConfig.consumedBudget - usage.platformSubsidy),
+                consumedBudget: TaxMath.nonNegativeExact(TaxMath.subtractExact(activeConfig.consumedBudget, usage.platformSubsidy)),
               },
             });
           }

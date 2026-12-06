@@ -194,7 +194,7 @@ async function runRefundServiceLifecycleSuite() {
     // Verify RefundRequest status
     const dbRefund = await prisma.refundRequest.findUnique({ where: { id: refundId } });
     assert(dbRefund?.status === RefundStatus.REFUND_COMPLETED, 'RefundRequest transitioned to REFUND_COMPLETED');
-    assert(dbRefund?.approvedAmount === 4000, 'Approved amount equals 4,000 YER');
+    assert(Boolean(dbRefund?.approvedAmount?.eq(4000)), 'Approved amount equals 4,000 YER');
 
     // Verify RefundExecutionLock status
     const lock = await prisma.refundExecutionLock.findUnique({ where: { refundId } });
@@ -203,18 +203,18 @@ async function runRefundServiceLifecycleSuite() {
 
     // Verify Customer Wallet balance & WalletLedgerEntry
     const custWal = await prisma.walletAccount.findUnique({ where: { userId: customerId } });
-    assert(custWal?.availableBalance === 4000, 'Customer wallet credited exactly 4,000 YER');
+    assert(Boolean(custWal?.availableBalance.eq(4000)), 'Customer wallet credited exactly 4,000 YER');
 
     const ledgers = await prisma.walletLedgerEntry.findMany({ where: { referenceId: refundId } });
     assert(ledgers.length === 1, 'Exactly ONE WalletLedgerEntry created');
-    assert(ledgers[0].amount === 4000, 'Ledger entry amount is 4,000 YER');
+    assert(ledgers[0].amount.eq(4000), 'Ledger entry amount is 4,000 YER');
     assert(ledgers[0].direction === 'CREDIT', 'Ledger entry direction is CREDIT');
 
     // Verify SellerOrder.sellerPayout deduction:
     // Refund = 4,000 YER. Commission reversed (10%) = 400 YER. Seller liability = 3,600 YER.
     // Initial sellerPayout = 9,000 YER -> 9,000 - 3,600 = 5,400 YER.
     const so = await prisma.sellerOrder.findUnique({ where: { id: sellerOrderId } });
-    assert(so?.sellerPayout === 5400, 'SellerOrder sellerPayout reduced from 9,000 to 5,400 YER');
+    assert(Boolean(so?.sellerPayout.eq(5400)), 'SellerOrder sellerPayout reduced from 9,000 to 5,400 YER');
 
     // Verify Outbox Notification created
     const notif = await prisma.notification.findFirst({
@@ -246,13 +246,13 @@ async function runRefundServiceLifecycleSuite() {
 
     // Verify zero double crediting occurred
     const custWal = await prisma.walletAccount.findUnique({ where: { userId: 'cust-rs-1' } });
-    assert(custWal?.availableBalance === 4000, 'Customer wallet balance remained unchanged at 4,000 YER');
+    assert(Boolean(custWal?.availableBalance.eq(4000)), 'Customer wallet balance remained unchanged at 4,000 YER');
 
     const ledgers = await prisma.walletLedgerEntry.findMany({ where: { referenceId: refundId } });
     assert(ledgers.length === 1, 'Zero duplicate WalletLedgerEntry rows created');
 
     const so = await prisma.sellerOrder.findUnique({ where: { id: 'so-rs-1' } });
-    assert(so?.sellerPayout === 5400, 'SellerOrder sellerPayout remained unchanged at 5,400 YER');
+    assert(Boolean(so?.sellerPayout.eq(5400)), 'SellerOrder sellerPayout remained unchanged at 5,400 YER');
   });
 
   // -------------------------------------------------------------------------
@@ -309,8 +309,8 @@ async function runRefundServiceLifecycleSuite() {
     assert(!lock, 'RefundExecutionLock rolled back completely');
 
     // Verify customer wallet balance untouched
-    const balAfter = (await prisma.walletAccount.findUnique({ where: { userId: customerId } }))?.availableBalance || 0;
-    assert(balAfter === balBefore, 'Customer wallet balance remained strictly identical');
+    const balAfter = (await prisma.walletAccount.findUnique({ where: { userId: customerId } }))?.availableBalance ?? 0;
+    assert(Number(balAfter) === Number(balBefore), 'Customer wallet balance remained strictly identical');
 
     // Verify refund status untouched
     const rf = await prisma.refundRequest.findUnique({ where: { id: refundId } });
@@ -469,11 +469,11 @@ async function runRefundServiceLifecycleSuite() {
 
     // Verify SellerOrder.sellerPayout exhausted to 0
     const soAfter = await prisma.sellerOrder.findUnique({ where: { id: sellerOrderId } });
-    assert(soAfter?.sellerPayout === 0, 'SellerOrder sellerPayout fully exhausted to 0 YER');
+    assert(Boolean(soAfter?.sellerPayout.eq(0)), 'SellerOrder sellerPayout fully exhausted to 0 YER');
 
     // Verify SellerOutstanding open debt of 100 YER
     const debts = await prisma.sellerOutstanding.findMany({ where: { sellerId, status: 'OPEN' } });
-    const matchDebt = debts.find((d) => d.remainingAmount === 100);
+    const matchDebt = debts.find((d) => d.remainingAmount.eq(100));
     assert(Boolean(matchDebt), 'SellerOutstanding created with remainingAmount = 100 YER');
 
     // Authoritative post-commit sync to settle any in-transaction background evaluation race
@@ -482,8 +482,8 @@ async function runRefundServiceLifecycleSuite() {
 
     // Verify SellerBalance tracks outstanding debt and availableBalance is never negative
     const bal = await prisma.sellerBalance.findUnique({ where: { sellerId } });
-    assert(bal?.availableBalance === 0, 'Seller availableBalance remains 0 (NEVER negative)');
-    assert(bal?.outstandingCommission === 100, `SellerBalance outstandingCommission tracked at 100 YER (actual: ${bal?.outstandingCommission})`);
+    assert(Boolean(bal?.availableBalance.eq(0)), 'Seller availableBalance remains 0 (NEVER negative)');
+    assert(Boolean(bal?.outstandingCommission.eq(100)), `SellerBalance outstandingCommission tracked at 100 YER (actual: ${bal?.outstandingCommission})`);
   });
 
   // -------------------------------------------------------------------------
@@ -531,7 +531,7 @@ async function runRefundServiceLifecycleSuite() {
     assert(errCode === 'REFUND_EXCEEDS_ORDER_CAP', `Over-cap refund rejected with REFUND_EXCEEDS_ORDER_CAP (got: ${errCode})`);
 
     const walAfter = await prisma.walletAccount.findUnique({ where: { userId: customerId } });
-    assert(walAfter?.availableBalance === walBefore?.availableBalance, 'Customer wallet balance remains unchanged after over-cap rejection');
+    assert(Boolean(walBefore && walAfter && walAfter.availableBalance.eq(walBefore.availableBalance)), 'Customer wallet balance remains unchanged after over-cap rejection');
   });
 
   console.log('================================================================');

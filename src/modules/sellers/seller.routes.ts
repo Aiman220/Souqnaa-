@@ -10,6 +10,7 @@ import { RemoteConfigService } from '../remote-config/remote-config.service';
 import { AppError } from '../../middleware/error.middleware';
 import {
   OrderStatus,
+  Prisma,
   SellerOrderStatus,
   TransactionType,
   CancellationRequestStatus,
@@ -45,7 +46,8 @@ import { WishlistAlertsJob } from '../../services/jobs/wishlist-alerts.job';
 import { StorefrontInvalidatorService } from '../../services/storefront-invalidator.service';
 import { invalidateHomeFeedCache } from '../home/home.routes';
 import { formatProductForClient } from '../../utils/product-formatter.util';
-import { parseNonNegativeMoney, parseYERAmount } from '../../utils/non-negative-money.util';
+import { parseNonNegativeMoney, parseYERAmount, parseYERAmountDecimal } from '../../utils/non-negative-money.util';
+import { TaxMath } from '../tax/tax.math';
 
 const router = Router();
 router.use(authenticate, requireSeller);
@@ -1382,7 +1384,7 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
       },
     });
 
-    const earned = (balance?.availableBalance || 0) + (balance?.withdrawnBalance || 0);
+    const earned = TaxMath.add(balance?.availableBalance, balance?.withdrawnBalance);
 
     const standing = await SellerFinancialRiskService.getSellerFinancialStanding(seller.id);
     const outstandingCommission = standing.outstandingCommission;
@@ -1419,7 +1421,7 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
     const payload = {
       revenue: earned,
       availableBalance: balance?.availableBalance || 0,
-      pendingBalance: Math.max(0, balance?.pendingBalance || 0),
+      pendingBalance: TaxMath.nonNegative(balance?.pendingBalance),
       withdrawnBalance: balance?.withdrawnBalance || 0,
       outstandingCommission: standing.outstandingCommission,
       outstandingCod: standing.outstandingCod,
@@ -1640,8 +1642,8 @@ async function createSellerProduct(userId: string, body: any) {
         nameAr: nameAr || 'منتج جديد',
         nameEn: nameEn || nameAr || 'New Product',
         slug: finalSlug,
-        price: parseFloat(price) || 0.0,
-        compareAtPrice: compareAtPrice ? parseFloat(compareAtPrice) : null,
+        price: parseYERAmount(price || 0, 'Product price'),
+        compareAtPrice: compareAtPrice ? parseYERAmount(compareAtPrice, 'Compare-at price') : null,
         sku: finalSku,
         descriptionAr: descriptionAr || null,
         descriptionEn: descriptionEn || null,
@@ -1711,8 +1713,8 @@ async function createSellerProduct(userId: string, body: any) {
           nameAr: v.nameAr || `متغير ${index + 1}`,
           nameEn: v.nameEn || v.nameAr || `Variant ${index + 1}`,
           sku: vSku,
-          price: v.price !== undefined && v.price !== '' ? (parseFloat(v.price) || parseFloat(price) || 0.0) : (parseFloat(price) || 0.0),
-          compareAtPrice: v.compareAtPrice ? parseFloat(v.compareAtPrice) : null,
+          price: v.price !== undefined && v.price !== '' ? parseYERAmount(v.price, 'Variant price') : parseYERAmount(price || 0, 'Product price'),
+          compareAtPrice: v.compareAtPrice ? parseYERAmount(v.compareAtPrice, 'Variant compare-at price') : null,
           stockQuantity: parseInt(v.stockQuantity || v.stock || '0', 10) || 0,
           image: v.image || null,
         });
@@ -3774,6 +3776,7 @@ router.get('/me/balance', async (req: Request, res: Response, next: NextFunction
       sellerId: seller.id,
       availableBalance: standing.availableBalance,
       withdrawableBalance: standing.withdrawableBalance,
+      withdrawableBalanceExact: standing.withdrawableBalanceExact,
       pendingBalance: Math.max(0, standing.pendingBalance),
       withdrawnBalance: standing.withdrawnBalance,
       outstandingCommission: standing.outstandingCommission,
@@ -4090,28 +4093,28 @@ router.get('/me/finance/statement', async (req: Request, res: Response, next: Ne
       }),
     ]);
 
-    const grossSales = orderStats._sum.subtotal || 0;
-    const discounts = orderStats._sum.voucherDiscountAmount || 0;
-    const taxCollected = orderStats._sum.taxAmount || 0;
-    const shipping = orderStats._sum.deliveryFee || 0;
-    const commission = orderStats._sum.commissionAmount || 0;
-    const sellerGrossPayout = orderStats._sum.sellerPayout || 0;
-    const refunds = refundStats._sum.approvedAmount || 0;
-    const netSellerAmount = Math.max(0, sellerGrossPayout - refunds);
+    const grossSales = TaxMath.toDecimal(orderStats._sum.subtotal);
+    const discounts = TaxMath.toDecimal(orderStats._sum.voucherDiscountAmount);
+    const taxCollected = TaxMath.toDecimal(orderStats._sum.taxAmount);
+    const shipping = TaxMath.toDecimal(orderStats._sum.deliveryFee);
+    const commission = TaxMath.toDecimal(orderStats._sum.commissionAmount);
+    const sellerGrossPayout = TaxMath.toDecimal(orderStats._sum.sellerPayout);
+    const refunds = TaxMath.toDecimal(refundStats._sum.approvedAmount);
+    const netSellerAmount = TaxMath.nonNegativeExact(TaxMath.subtractExact(sellerGrossPayout, refunds));
 
     return ResponseUtil.success(res, {
       currency: 'YER',
       period: { fromDate: fromDate || null, toDate: toDate || null },
       statement: {
         orderCount: orderStats._count,
-        grossSales,
-        discounts,
-        taxableBase: Math.max(0, grossSales - discounts),
-        taxCollected, // Separated - NOT seller revenue!
-        shipping,
-        platformCommission: commission,
-        refunds,
-        netSellerAmount,
+        grossSales: TaxMath.toNumber(grossSales),
+        discounts: TaxMath.toNumber(discounts),
+        taxableBase: TaxMath.nonNegative(TaxMath.subtractExact(grossSales, discounts)),
+        taxCollected: TaxMath.toNumber(taxCollected), // Separated - NOT seller revenue!
+        shipping: TaxMath.toNumber(shipping),
+        platformCommission: TaxMath.toNumber(commission),
+        refunds: TaxMath.toNumber(refunds),
+        netSellerAmount: TaxMath.toNumber(netSellerAmount),
       },
     });
   } catch (error) {
@@ -4328,7 +4331,7 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
     try {
     const { amount, savedWalletId, walletProvider, walletNumber, holderName, bankName, iban, accountName } = req.body;
     const minWithdrawal = 1000; // 1,000 YER minimum
-    const withdrawAmount = parseYERAmount(amount, 'مبلغ السحب', {
+    const withdrawAmount = parseYERAmountDecimal(amount, 'مبلغ السحب', {
       minMinorUnits: BigInt(minWithdrawal) * 100n,
     });
 
@@ -4344,9 +4347,9 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
       );
     }
 
-    if (withdrawAmount > standing.withdrawableBalance) {
+    if (withdrawAmount.gt(new Prisma.Decimal(standing.withdrawableBalanceExact))) {
       throw new AppError(
-        `المبلغ المطلوب (${withdrawAmount} ${standing.currency}) يتجاوز الرصيد القابل للسحب (${standing.withdrawableBalance} ${standing.currency}). يرجى ملاحظة أن هناك (${standing.totalReservedBalance} ${standing.currency}) محجوزة كاحتياطي مالي نظامي`,
+        `المبلغ المطلوب (${withdrawAmount.toFixed(2)} ${standing.currency}) يتجاوز الرصيد القابل للسحب (${standing.withdrawableBalanceExact} ${standing.currency}). يرجى ملاحظة أن هناك (${standing.totalReservedBalance} ${standing.currency}) محجوزة كاحتياطي مالي نظامي`,
         400
       );
     }
@@ -4426,7 +4429,7 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
       await tx.sellerTransaction.create({
         data: {
           sellerBalanceId: seller.balance!.id,
-          amount: -withdrawAmount,
+          amount: withdrawAmount.neg(),
           type: 'WITHDRAWAL',
           referenceId: created.id,
           idempotencyKey: `withdrawal:request:${created.id}`,
@@ -4460,8 +4463,8 @@ router.post('/me/deposits', async (req: Request, res: Response, next: NextFuncti
     const seller = await getSeller(req.user!.userId);
     const { amount, walletProvider, transferReference, proofImageUrl, senderName, senderPhone } = req.body;
 
-    const parsedAmount = parseFloat(String(amount));
-    if (!parsedAmount || isNaN(parsedAmount) || parsedAmount < 500) {
+    const parsedAmount = parseYERAmount(amount, 'مبلغ الشحن');
+    if (parsedAmount < 500) {
       throw new AppError('الحد الأدنى لطلب الشحن هو 500 ريال يمني', 400);
     }
     if (!walletProvider || typeof walletProvider !== 'string') {
@@ -4569,7 +4572,7 @@ router.post('/me/cod-obligations/:id/pay', async (req: Request, res: Response, n
     const result = await SellerCodSettlementService.submitPaymentProof({
       obligationId: id,
       sellerUserId: seller.userId,
-      amount: parseFloat(String(amount)),
+      amount: parseYERAmount(amount, 'مبلغ سداد التزام COD'),
       walletProvider: String(walletProvider),
       transferReference: String(transferReference),
       proofImageUrl: String(proofImageUrl),
@@ -4616,7 +4619,7 @@ router.get('/me/transactions', async (req: Request, res: Response, next: NextFun
       description: t.description,
       referenceId: t.referenceId,
       createdAt: t.createdAt,
-      isCredit: t.amount > 0,
+      isCredit: TaxMath.toDecimal(t.amount).gt(0),
       currency: (seller.balance?.currency && seller.balance.currency !== 'SAR') ? seller.balance.currency : 'YER',
     }));
 
@@ -4743,7 +4746,7 @@ router.get('/me/transactions/:id', async (req: Request, res: Response, next: Nex
       type: tx.type,
       description: tx.description,
       referenceId: tx.referenceId,
-      isCredit: tx.amount > 0,
+      isCredit: TaxMath.toDecimal(tx.amount).gt(0),
       currency: (seller.balance?.currency && seller.balance.currency !== 'SAR') ? seller.balance.currency : 'YER',
       currentBalance: seller.balance?.availableBalance ?? null,
       pendingBalance: seller.balance?.pendingBalance ?? null,
@@ -4785,17 +4788,23 @@ router.get('/me/customers', async (req: Request, res: Response, next: NextFuncti
           name: `${u.firstName} ${u.lastName}`,
           phone: u.phone,
           ordersCount: 1,
-          totalSpent: so.sellerPayout,
+          totalSpent: TaxMath.toDecimal(so.sellerPayout),
           lastOrderAt: so.order.createdAt,
         });
       } else {
         const c = customerMap.get(u.id);
         c.ordersCount += 1;
-        c.totalSpent += so.sellerPayout;
+        c.totalSpent = TaxMath.addExact(c.totalSpent, so.sellerPayout);
       }
     }
 
-    ResponseUtil.success(res, Array.from(customerMap.values()));
+    ResponseUtil.success(
+      res,
+      Array.from(customerMap.values()).map((c) => ({
+        ...c,
+        totalSpent: TaxMath.toNumber(c.totalSpent),
+      }))
+    );
   } catch (error) {
     next(error);
   }
@@ -4837,9 +4846,9 @@ router.post('/me/coupons', async (req: Request, res: Response, next: NextFunctio
       data: {
         code: (code as string).toUpperCase(),
         discountType: discountType || 'PERCENTAGE',
-        discountValue: parseFloat(discountValue),
-        minOrderValue: minOrderValue ? parseFloat(minOrderValue) : null,
-        maxDiscount: maxDiscount ? parseFloat(maxDiscount) : null,
+        discountValue: TaxMath.toDecimal(discountValue),
+        minOrderValue: minOrderValue ? TaxMath.toDecimal(parseYERAmount(minOrderValue, 'minOrderValue')) : null,
+        maxDiscount: maxDiscount ? TaxMath.toDecimal(parseYERAmount(maxDiscount, 'maxDiscount')) : null,
         usageLimit: usageLimit ? parseInt(usageLimit) : null,
         validFrom: new Date(validFrom),
         validUntil: new Date(validUntil),
@@ -4868,9 +4877,9 @@ router.patch('/me/coupons/:id', async (req: Request, res: Response, next: NextFu
     const updated = await prisma.coupon.update({
       where: { id },
       data: {
-        discountValue: discountValue !== undefined ? parseFloat(discountValue) : undefined,
-        minOrderValue: minOrderValue !== undefined ? parseFloat(minOrderValue) : undefined,
-        maxDiscount: maxDiscount !== undefined ? parseFloat(maxDiscount) : undefined,
+        discountValue: discountValue !== undefined ? TaxMath.toDecimal(discountValue) : undefined,
+        minOrderValue: minOrderValue !== undefined ? (minOrderValue ? TaxMath.toDecimal(parseYERAmount(minOrderValue, 'minOrderValue')) : null) : undefined,
+        maxDiscount: maxDiscount !== undefined ? (maxDiscount ? TaxMath.toDecimal(parseYERAmount(maxDiscount, 'maxDiscount')) : null) : undefined,
         usageLimit: usageLimit !== undefined ? parseInt(usageLimit) : undefined,
         validFrom: validFrom ? new Date(validFrom) : undefined,
         validUntil: validUntil ? new Date(validUntil) : undefined,
@@ -4931,23 +4940,23 @@ router.get('/me/analytics', async (req: Request, res: Response, next: NextFuncti
       prisma.product.count({ where: { storeId: { in: storeIds } } }),
     ]);
 
-    const totalRevenue = orders.reduce((sum: number, o: { sellerPayout: number }) => sum + (o.sellerPayout || 0), 0);
+    const totalRevenue = TaxMath.sumExact(orders.map((o) => o.sellerPayout));
     const totalOrders = orders.length;
-    const aov = totalOrders > 0 ? totalRevenue / totalOrders : 0;
+    const aov = totalOrders > 0 ? TaxMath.divide(totalRevenue, totalOrders) : 0;
 
     // Group by date for chart
-    const dailyMap = new Map<string, { date: string; revenue: number; orders: number }>();
+    const dailyMap = new Map<string, { date: string; revenue: Prisma.Decimal; orders: number }>();
     for (const o of orders) {
       const dateKey = o.createdAt.toISOString().split('T')[0];
-      const existing = dailyMap.get(dateKey) || { date: dateKey, revenue: 0, orders: 0 };
-      existing.revenue += o.sellerPayout || 0;
+      const existing = dailyMap.get(dateKey) || { date: dateKey, revenue: new Prisma.Decimal(0), orders: 0 };
+      existing.revenue = TaxMath.addExact(existing.revenue, o.sellerPayout);
       existing.orders += 1;
       dailyMap.set(dateKey, existing);
     }
 
     ResponseUtil.success(res, {
-      summary: { totalRevenue, totalOrders, aov, totalProducts: totalProductsCount },
-      chartData: Array.from(dailyMap.values()),
+      summary: { totalRevenue: TaxMath.toNumber(totalRevenue), totalOrders, aov, totalProducts: totalProductsCount },
+      chartData: Array.from(dailyMap.values()).map((d) => ({ ...d, revenue: TaxMath.toNumber(d.revenue) })),
       topProducts,
     });
   } catch (error) {
@@ -5405,11 +5414,16 @@ router.post('/me/flash-sales/:flashSaleId/products', async (req: Request, res: R
     if (!flashSale || !flashSale.isActive) throw new AppError('حملة Flash Sale غير موجودة أو منتهية', 404);
 
     const parsedDiscountPrice = parseNonNegativeMoney(discountPrice, 'Discount price');
-    if (parsedDiscountPrice >= product.price) {
+    if (TaxMath.toDecimal(parsedDiscountPrice).gte(product.price)) {
       throw new AppError('سعر البيع في Flash Sale يجب أن يكون أقل من السعر الأصلي', 400);
     }
 
-    const discountPercent = Math.round(((product.price - parsedDiscountPrice) / product.price) * 100);
+    const discountPercent = Math.round(
+      TaxMath.multiply(
+        TaxMath.divideExact(TaxMath.subtractExact(product.price, parsedDiscountPrice), product.price, 6),
+        100
+      )
+    );
 
     const item = await prisma.flashSaleProduct.create({
       data: {

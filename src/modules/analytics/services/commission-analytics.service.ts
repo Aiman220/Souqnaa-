@@ -1,5 +1,7 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../../database/prisma';
 import { DateRange } from '../types/analytics.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export interface CommissionAnalyticsReport {
   grossSales: number;
@@ -68,32 +70,32 @@ export class CommissionAnalyticsService {
       },
     });
 
-    let grossSales = 0;
-    let totalCommissionAmount = 0;
-    let rateSum = 0;
+    let grossSales = new Prisma.Decimal(0);
+    let totalCommissionAmount = new Prisma.Decimal(0);
+    let rateSum = new Prisma.Decimal(0);
 
     const sellerMap = new Map<string, {
       sellerName: string;
-      grossSales: number;
-      commissionAmount: number;
-      rateSum: number;
+      grossSales: Prisma.Decimal;
+      commissionAmount: Prisma.Decimal;
+      rateSum: Prisma.Decimal;
       count: number;
     }>();
 
     const categoryMap = new Map<string, {
       categoryNameAr: string;
-      grossSales: number;
-      commissionAmount: number;
+      grossSales: Prisma.Decimal;
+      commissionAmount: Prisma.Decimal;
     }>();
 
-    for (const o of (orders as any[])) {
-      const sub = o.subtotal || 0;
-      const comm = o.commissionAmount || 0;
-      const rate = o.seller?.commissionRate || 0.10;
+    for (const o of orders) {
+      const sub = TaxMath.toDecimal(o.subtotal);
+      const comm = TaxMath.toDecimal(o.commissionAmount);
+      const rate = TaxMath.toDecimal(o.seller?.commissionRate ?? 0.10);
 
-      grossSales += sub;
-      totalCommissionAmount += comm;
-      rateSum += rate;
+      grossSales = TaxMath.addExact(grossSales, sub);
+      totalCommissionAmount = TaxMath.addExact(totalCommissionAmount, comm);
+      rateSum = TaxMath.addExact(rateSum, rate, 6);
 
       // Group by Seller
       const sName =
@@ -103,14 +105,14 @@ export class CommissionAnalyticsService {
 
       const sData = sellerMap.get(o.sellerId) || {
         sellerName: sName,
-        grossSales: 0,
-        commissionAmount: 0,
-        rateSum: 0,
+        grossSales: new Prisma.Decimal(0),
+        commissionAmount: new Prisma.Decimal(0),
+        rateSum: new Prisma.Decimal(0),
         count: 0,
       };
-      sData.grossSales += sub;
-      sData.commissionAmount += comm;
-      sData.rateSum += rate;
+      sData.grossSales = TaxMath.addExact(sData.grossSales, sub);
+      sData.commissionAmount = TaxMath.addExact(sData.commissionAmount, comm);
+      sData.rateSum = TaxMath.addExact(sData.rateSum, rate, 6);
       sData.count += 1;
       sellerMap.set(o.sellerId, sData);
 
@@ -118,43 +120,45 @@ export class CommissionAnalyticsService {
       for (const item of o.items) {
         const catId = item.product?.categoryId || 'uncategorized';
         const catName = item.product?.category?.nameAr || 'غير مصنف';
-        const itemGross = item.totalPrice || 0;
-        const itemComm = itemGross * rate;
+        const itemGross = TaxMath.toDecimal(item.totalPrice);
+        const itemComm = TaxMath.multiplyExact(itemGross, rate);
 
         const cData = categoryMap.get(catId) || {
           categoryNameAr: catName,
-          grossSales: 0,
-          commissionAmount: 0,
+          grossSales: new Prisma.Decimal(0),
+          commissionAmount: new Prisma.Decimal(0),
         };
-        cData.grossSales += itemGross;
-        cData.commissionAmount += itemComm;
+        cData.grossSales = TaxMath.addExact(cData.grossSales, itemGross);
+        cData.commissionAmount = TaxMath.addExact(cData.commissionAmount, itemComm);
         categoryMap.set(catId, cData);
       }
     }
 
     const averageCommissionRate =
-      orders.length > 0 ? Number(((rateSum / orders.length) * 100).toFixed(2)) : 10.0;
+      orders.length > 0 ? TaxMath.multiply(TaxMath.divideExact(rateSum, orders.length, 6), 100) : 10.0;
 
     const bySeller = Array.from(sellerMap.entries()).map(([sId, d]) => ({
       sellerId: sId,
       sellerName: d.sellerName,
-      grossSales: Number(d.grossSales.toFixed(2)),
-      commissionAmount: Number(d.commissionAmount.toFixed(2)),
-      effectiveRate: d.grossSales > 0 ? Number(((d.commissionAmount / d.grossSales) * 100).toFixed(2)) : 0,
+      grossSales: TaxMath.toNumber(d.grossSales),
+      commissionAmount: TaxMath.toNumber(d.commissionAmount),
+      effectiveRate: d.grossSales.gt(0)
+        ? TaxMath.multiply(TaxMath.divideExact(d.commissionAmount, d.grossSales, 6), 100)
+        : 0,
     })).sort((a, b) => b.commissionAmount - a.commissionAmount);
 
     const byCategory = Array.from(categoryMap.entries()).map(([cId, d]) => ({
       categoryId: cId,
       categoryNameAr: d.categoryNameAr,
-      grossSales: Number(d.grossSales.toFixed(2)),
-      commissionAmount: Number(d.commissionAmount.toFixed(2)),
+      grossSales: TaxMath.toNumber(d.grossSales),
+      commissionAmount: TaxMath.toNumber(d.commissionAmount),
     })).sort((a, b) => b.commissionAmount - a.commissionAmount);
 
     return {
-      grossSales: Number(grossSales.toFixed(2)),
-      commissionBase: Number(grossSales.toFixed(2)),
+      grossSales: TaxMath.toNumber(grossSales),
+      commissionBase: TaxMath.toNumber(grossSales),
       averageCommissionRate,
-      totalCommissionAmount: Number(totalCommissionAmount.toFixed(2)),
+      totalCommissionAmount: TaxMath.toNumber(totalCommissionAmount),
       commissionAdjustments: 0.0,
       bySeller,
       byCategory,

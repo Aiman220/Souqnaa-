@@ -15,6 +15,8 @@ import { SellerReserveService } from '../commission/seller-reserve.service';
 import { SellerReconciliationService } from '../commission/seller-reconciliation.service';
 import { SellerCodSettlementService } from '../commission/seller-cod-settlement.service';
 import { SettlementEngine } from '../settlement/settlement.service';
+import { TaxMath } from '../tax/tax.math';
+import { parseYERAmount } from '../../utils/non-negative-money.util';
 
 const router = Router();
 
@@ -128,10 +130,10 @@ router.get(
       ]);
 
       const mapped = sellers.map((s) => {
-        const availableBalance = s.balance?.availableBalance ?? 0;
-        const reservedBalance = s.riskProfile?.totalReservedBalance ?? 0;
-        const withdrawableBalance = Math.max(0, availableBalance);
-        const outstandingCommission = s.balance?.outstandingCommission ?? 0;
+        const availableBalance = TaxMath.toNumber(s.balance?.availableBalance ?? 0);
+        const reservedBalance = TaxMath.toNumber(s.riskProfile?.totalReservedBalance ?? 0);
+        const withdrawableBalance = TaxMath.toNumber(TaxMath.nonNegativeExact(s.balance?.availableBalance ?? 0));
+        const outstandingCommission = TaxMath.toNumber(s.balance?.outstandingCommission ?? 0);
 
         return {
           id: s.id,
@@ -147,13 +149,19 @@ router.get(
           financialRestrictionReason: s.financialRestrictionReason,
           riskTier: s.riskProfile?.riskTier || 'NORMAL',
           riskScore: s.riskProfile?.riskScore ?? 0,
-          reservePercentage: s.riskProfile?.reservePercentage ?? 0.10,
+          reservePercentage:
+            s.riskProfile?.reservePercentage !== null && s.riskProfile?.reservePercentage !== undefined
+              ? TaxMath.toNumber(s.riskProfile.reservePercentage, 8)
+              : 0.10,
           reserveHoldingDays: s.riskProfile?.reserveHoldingDays ?? 30,
           availableBalance,
           withdrawableBalance,
           reservedBalance,
           outstandingCommission,
-          unsecuredExposure: s.riskProfile?.totalUnsecuredExposure ?? outstandingCommission,
+          unsecuredExposure:
+            s.riskProfile?.totalUnsecuredExposure !== null && s.riskProfile?.totalUnsecuredExposure !== undefined
+              ? TaxMath.toNumber(s.riskProfile.totalUnsecuredExposure)
+              : outstandingCommission,
           newOrdersPaused: s.riskProfile?.newOrdersPaused ?? false,
           withdrawalsRestricted: s.riskProfile?.withdrawalsRestricted ?? false,
           activeRestrictionsCount: s.financialRestrictions.length,
@@ -551,7 +559,7 @@ router.post(
       const result = await SellerCodSettlementService.verifyPayment({
         obligationId: id,
         adminUserId,
-        approvedAmount: approvedAmount !== undefined ? parseFloat(String(approvedAmount)) : undefined,
+        approvedAmount: approvedAmount !== undefined ? parseYERAmount(approvedAmount, 'المبلغ المعتمد') : undefined,
         adminNote: adminNote || 'تم التحقق من الحوالة وتأكيد السداد بنجاح',
       });
 

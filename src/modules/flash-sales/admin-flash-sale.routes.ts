@@ -5,6 +5,7 @@ import { requireAdmin } from '../../middleware/rbac.middleware';
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { parseNonNegativeMoney } from '../../utils/non-negative-money.util';
+import { TaxMath } from '../tax/tax.math';
 import { flashSaleService } from './flash-sale.service';
 import { FlashSaleStatus, FlashSaleDiscountType, FlashSaleItemStatus } from '@prisma/client';
 
@@ -149,7 +150,7 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       minimumAppVersion: minimumAppVersion ? String(minimumAppVersion) : undefined,
       termsAndConditions: termsAndConditions ? String(termsAndConditions) : undefined,
       couponPolicy: couponPolicy || undefined,
-      minimumOrderAmount: minimumOrderAmount ? parseFloat(String(minimumOrderAmount)) : undefined,
+      minimumOrderAmount: minimumOrderAmount !== undefined && minimumOrderAmount !== null && minimumOrderAmount !== '' ? parseNonNegativeMoney(minimumOrderAmount, 'Minimum order amount') : undefined,
       maximumOrders: maximumOrders ? parseInt(String(maximumOrders), 10) : undefined,
       createdBy: req.user!.userId,
     });
@@ -257,8 +258,8 @@ router.post('/:id/items', async (req: Request, res: Response, next: NextFunction
 
     const price = flashPrice !== undefined
       ? parseNonNegativeMoney(flashPrice, 'Flash-sale price')
-      : (discountPrice !== undefined ? parseNonNegativeMoney(discountPrice, 'Discount price') : product.price * 0.8);
-    if (discountValue !== undefined) parseNonNegativeMoney(discountValue, 'Discount value');
+      : (discountPrice !== undefined ? parseNonNegativeMoney(discountPrice, 'Discount price') : TaxMath.multiply(product.price, 0.8));
+    const parsedDiscountValue = discountValue !== undefined ? parseNonNegativeMoney(discountValue, 'Discount value') : undefined;
     const stock = allocatedStock !== undefined ? parseInt(String(allocatedStock), 10) : 10;
     const limit = perCustomerLimit !== undefined ? parseInt(String(perCustomerLimit), 10) : 2;
 
@@ -273,7 +274,7 @@ router.post('/:id/items', async (req: Request, res: Response, next: NextFunction
         discountType: discountType === 'PERCENTAGE'
           ? FlashSaleDiscountType.PERCENTAGE
           : (discountType === 'SPECIAL_PRICE' ? FlashSaleDiscountType.SPECIAL_PRICE : FlashSaleDiscountType.FIXED),
-        discountValue: discountValue !== undefined ? parseFloat(String(discountValue)) : price,
+        discountValue: parsedDiscountValue !== undefined ? parsedDiscountValue : price,
         allocatedStock: stock,
         reservedStock: 0,
         soldStock: 0,
@@ -417,7 +418,7 @@ router.post('/submissions/:id/approve', async (req: Request, res: Response, next
       submissionId,
       'APPROVE',
       {
-        overridePrice: rawPrice !== undefined ? parseFloat(String(rawPrice)) : undefined,
+        overridePrice: rawPrice !== undefined ? parseNonNegativeMoney(rawPrice, 'Override price') : undefined,
         overrideStock: rawStock !== undefined ? parseInt(String(rawStock), 10) : undefined,
         overrideLimit: rawLimit !== undefined ? parseInt(String(rawLimit), 10) : undefined,
         discountType: discountType as FlashSaleDiscountType | undefined,

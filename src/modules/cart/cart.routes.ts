@@ -1,4 +1,5 @@
 import { Router, Request, Response, NextFunction } from 'express';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../database/prisma';
 import { authenticate } from '../../middleware/auth.middleware';
 import { ResponseUtil } from '../../utils/response.util';
@@ -11,6 +12,7 @@ import { FlashSaleService } from '../flash-sales/flash-sale.service';
 import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
 import { MoneyUtil } from '../../utils/money.util';
+import { TaxMath } from '../tax/tax.math';
 
 const router = Router();
 router.use(authenticate);
@@ -144,7 +146,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
         image: primaryImage,
         sellingUnit: item.product?.sellingUnit || 'PIECE',
         unitDimensionsJson: item.product?.unitDimensionsJson || null,
-        unitPrice,
+        unitPrice: TaxMath.toNumber(unitPrice),
         itemTotal,
         isFlashSale: isFlashSaleActive,
         reservationExpired,
@@ -169,7 +171,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
         categoryId: ci.product.categoryId || null,
         productNameAr: ci.product.nameAr,
         productNameEn: ci.product.nameEn,
-        unitPrice,
+        unitPrice: TaxMath.toNumber(unitPrice),
         quantity: ci.quantity,
       };
     });
@@ -306,7 +308,7 @@ router.post('/items', async (req: Request, res: Response, next: NextFunction) =>
     });
 
     let validFlashSale = false;
-    let unitPriceFlashSale: number | null = null;
+    let unitPriceFlashSale: Prisma.Decimal | null = null;
     let expiresAtFlashSale: Date | null = null;
     let resolvedFlashSaleItemId = flashSaleItemId ? String(flashSaleItemId) : null;
     let resolvedReservationId = flashSaleReservationId ? String(flashSaleReservationId) : null;

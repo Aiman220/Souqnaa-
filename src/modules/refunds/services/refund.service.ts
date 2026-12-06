@@ -199,7 +199,7 @@ export class RefundService {
       calculatedRefund.remainingOrderRefundableCap,
       remainingRefundableTotal
     );
-    if (totalAuthoritativeAmount <= 0 || totalAuthoritativeAmount + 0.01 < itemRefundAmount) {
+    if (totalAuthoritativeAmount <= 0 || TaxMath.add(totalAuthoritativeAmount, 0.01) < itemRefundAmount) {
       throw new AppError('لا يوجد رصيد مؤهل كافٍ لإتمام مبلغ الاسترجاع لهذا الطلب', 400);
     }
 
@@ -217,7 +217,7 @@ export class RefundService {
       try {
         const policy = await prisma.refundPolicyConfig.findFirst();
         if (policy && policy.adminEscalationEnabled && policy.dualApprovalThresholdYER) {
-          if (totalAuthoritativeAmount >= policy.dualApprovalThresholdYER) {
+          if (TaxMath.toDecimal(totalAuthoritativeAmount).greaterThanOrEqualTo(policy.dualApprovalThresholdYER)) {
             initialStatus = RefundStatus.ADMIN_REVIEW;
           }
         }
@@ -738,7 +738,7 @@ export class RefundService {
         refundId: updated.id,
         refundNumber: updated.refundNumber,
         orderId: updated.orderId,
-        amount: Number(updated.requestedAmount || 0),
+        amount: TaxMath.toNumber(updated.requestedAmount ?? 0),
         isSeller: false,
       })
     ).catch((err) => {
@@ -997,7 +997,7 @@ export class RefundService {
       MembershipEligibilityService.onRefundCompleted({
         userId: updated.customerId,
         refundId: updated.id,
-        approvedAmount: updated.approvedAmount || updated.requestedAmount,
+        approvedAmount: TaxMath.toNumber(updated.approvedAmount ?? updated.requestedAmount),
       }).catch((err) => console.error('[Membership] Re-eval on refund error:', err));
     }
 
@@ -1303,13 +1303,14 @@ export class RefundService {
         if (!approvedAmount || approvedAmount <= 0) {
           throw new AppError('يرجى تحديد مبلغ الاسترجاع الجزئي المعتمد', 400);
         }
-        if (approvedAmount > refund.requestedAmount) {
+        const approvedAmountDec = TaxMath.toDecimal(approvedAmount);
+        if (approvedAmountDec.greaterThan(refund.requestedAmount)) {
           throw new AppError(
-            `المبلغ المعتمد (${approvedAmount}) لا يمكن أن يتجاوز المبلغ المطلوب أصلاً (${refund.requestedAmount})`,
+            `المبلغ المعتمد (${approvedAmount}) لا يمكن أن يتجاوز المبلغ المطلوب أصلاً (${TaxMath.toNumber(refund.requestedAmount)})`,
             400
           );
         }
-        finalApprovedAmount = approvedAmount;
+        finalApprovedAmount = approvedAmountDec;
 
         // Record immutable adjustment
         await tx.refundAdjustment.create({
@@ -1318,7 +1319,7 @@ export class RefundService {
             adminId: adminUserId,
             originalRequestedAmount: refund.requestedAmount,
             approvedAmount: finalApprovedAmount,
-            difference: TaxMath.subtract(refund.requestedAmount, finalApprovedAmount),
+            difference: TaxMath.subtractExact(refund.requestedAmount, finalApprovedAmount),
             reason: decisionReason,
           },
         });
@@ -1375,11 +1376,11 @@ export class RefundService {
             : `قرار الإدارة: استرداد كامل للطلب #${orderNumber} 💰`,
           titleEn: `Refund Approved by Admin for order #${orderNumber} 💰`,
           bodyAr: decision === 'APPROVE_PARTIAL'
-            ? `وافق فريق التحكيم على استرداد جزئي بمبلغ ${finalApprovedAmount} ${refund.currency || 'YER'} للطلب #${orderNumber}. القرار: ${decisionReason}`
-            : `وافق فريق التحكيم على استرداد ${finalApprovedAmount} ${refund.currency || 'YER'} للطلب #${orderNumber}. القرار: ${decisionReason}`,
-          bodyEn: `Admin approved refund of ${finalApprovedAmount} ${refund.currency || 'YER'} for order #${orderNumber}. Resolution: ${decisionReason}`,
+            ? `وافق فريق التحكيم على استرداد جزئي بمبلغ ${TaxMath.toNumber(finalApprovedAmount)} ${refund.currency || 'YER'} للطلب #${orderNumber}. القرار: ${decisionReason}`
+            : `وافق فريق التحكيم على استرداد ${TaxMath.toNumber(finalApprovedAmount)} ${refund.currency || 'YER'} للطلب #${orderNumber}. القرار: ${decisionReason}`,
+          bodyEn: `Admin approved refund of ${TaxMath.toNumber(finalApprovedAmount)} ${refund.currency || 'YER'} for order #${orderNumber}. Resolution: ${decisionReason}`,
           type: NotificationType.REFUND_ADMIN_APPROVED,
-          data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, orderNumber, amount: finalApprovedAmount }),
+          data: JSON.stringify({ refundId: refund.id, orderId: refund.orderId, orderNumber, amount: TaxMath.toNumber(finalApprovedAmount) }),
           deepLink: 'souqnaa://wallet',
           status: 'SENT',
           isRead: false,
@@ -1422,7 +1423,7 @@ export class RefundService {
           orderNumber,
           decision,
           resolution: decisionReason,
-          refundAmount: Number(updated.approvedAmount || updated.requestedAmount),
+          refundAmount: TaxMath.toNumber(updated.approvedAmount ?? updated.requestedAmount),
           currency: updated.currency || 'YER',
           recipientRole: 'CUSTOMER',
         })
@@ -1461,7 +1462,7 @@ export class RefundService {
             orderNumber,
             decision,
             resolution: decisionReason,
-            refundAmount: Number(updated.approvedAmount || updated.requestedAmount),
+            refundAmount: TaxMath.toNumber(updated.approvedAmount ?? updated.requestedAmount),
             currency: updated.currency || 'YER',
             recipientRole: 'SELLER',
           })
@@ -1477,7 +1478,7 @@ export class RefundService {
       MembershipEligibilityService.onRefundCompleted({
         userId: updated.customerId,
         refundId: updated.id,
-        approvedAmount: updated.approvedAmount || updated.requestedAmount,
+        approvedAmount: TaxMath.toNumber(updated.approvedAmount ?? updated.requestedAmount),
       }).catch((err) => console.error('[Membership] Re-eval on admin refund error:', err));
     }
 
@@ -1504,12 +1505,11 @@ export class RefundService {
       },
       select: { approvedAmount: true },
     });
-    const totalRefunded = completedRefunds.reduce(
-      (sum: number, r: { approvedAmount: number | null }) => sum + (r.approvedAmount || 0),
-      0
+    const totalRefunded = TaxMath.sumExact(
+      completedRefunds.map((r: { approvedAmount: any }) => r.approvedAmount ?? 0)
     );
     const newPaymentStatus =
-      totalRefunded >= payment.amount - 0.01
+      totalRefunded.greaterThanOrEqualTo(TaxMath.subtractExact(payment.amount, '0.01'))
         ? PaymentStatus.REFUNDED
         : PaymentStatus.PARTIALLY_REFUNDED;
 
@@ -1520,8 +1520,8 @@ export class RefundService {
 
     await CustomerCodEligibilityService.handleRefundCompleted({
       orderId: refund.orderId,
-      refundApprovedAmount: approvedAmount,
-      totalOrderAmount: payment.amount,
+      refundApprovedAmount: TaxMath.toNumber(approvedAmount),
+      totalOrderAmount: TaxMath.toNumber(payment.amount),
       isFraudOrDisputed: false,
       tx,
     });
@@ -1565,7 +1565,7 @@ export class RefundService {
         where: { id: refund.sellerOrderId },
         select: { id: true, status: true, sellerPayout: true },
       });
-      const remainingAuthoritativePayout = Math.max(0, Number(targetSuborder?.sellerPayout || 0));
+      const remainingAuthoritativePayout = TaxMath.toNumber(TaxMath.nonNegativeExact(targetSuborder?.sellerPayout ?? 0));
 
       if (isFullyRefunded && remainingAuthoritativePayout <= 0) {
         await tx.sellerOrder.update({
@@ -1684,7 +1684,7 @@ export class RefundService {
    */
   private static async executeFinancialRefundInternal(refund: any, tx: any, adminUserId?: string) {
     const destination = refund.destination || RefundDestination.CUSTOMER_WALLET;
-    const approvedAmount = refund.approvedAmount || refund.requestedAmount;
+    const approvedAmount = TaxMath.toNumber(refund.approvedAmount ?? refund.requestedAmount);
 
     // 0. Strict Database Transaction Row-Level Locking (§3)
     // Acquired on both RefundRequest and RefundExecutionLock to serialize concurrent executions.
@@ -1775,7 +1775,7 @@ export class RefundService {
         select: { id: true, total: true, payment: { select: { amount: true } } },
       });
       if (orderForCap) {
-        const orderCollectedCap = Number(orderForCap.payment?.amount ?? orderForCap.total ?? 0);
+        const orderCollectedCap = TaxMath.toDecimal(orderForCap.payment?.amount ?? orderForCap.total ?? 0);
         const priorCompletedRefunds = await tx.refundRequest.findMany({
           where: {
             orderId: refund.orderId,
@@ -1784,16 +1784,14 @@ export class RefundService {
           },
           select: { approvedAmount: true, requestedAmount: true },
         });
-        const totalPriorCompleted = priorCompletedRefunds.reduce(
-          (sum: number, r: { approvedAmount: number | null; requestedAmount: number }) =>
-            TaxMath.add(sum, Number(r.approvedAmount ?? r.requestedAmount ?? 0)),
-          0
+        const totalPriorCompleted = TaxMath.sumExact(
+          priorCompletedRefunds.map((r: any) => r.approvedAmount ?? r.requestedAmount ?? 0)
         );
-        const cumulativeTotal = TaxMath.add(totalPriorCompleted, approvedAmount);
-        if (approvedAmount <= 0 || cumulativeTotal > orderCollectedCap + 0.01) {
-          const remainingCap = Math.max(0, TaxMath.subtract(orderCollectedCap, totalPriorCompleted));
+        const cumulativeTotal = TaxMath.addExact(totalPriorCompleted, approvedAmount);
+        if (approvedAmount <= 0 || cumulativeTotal.greaterThan(TaxMath.addExact(orderCollectedCap, '0.01'))) {
+          const remainingCap = TaxMath.nonNegativeExact(TaxMath.subtractExact(orderCollectedCap, totalPriorCompleted));
           throw new AppError(
-            `إجمالي مبلغ الاسترداد (${cumulativeTotal}) يتجاوز الحد المتبقي القابل للاسترجاع في هذا الطلب (${remainingCap})`,
+            `إجمالي مبلغ الاسترداد (${cumulativeTotal.toFixed(2)}) يتجاوز الحد المتبقي القابل للاسترجاع في هذا الطلب (${remainingCap.toFixed(2)})`,
             400,
             'REFUND_EXCEEDS_ORDER_CAP'
           );
@@ -2213,7 +2211,7 @@ export class RefundService {
     const orderRef = orderRecord?.orderNumber || refund.orderId;
     const sellerOrderRef = sellerOrderRecord?.sellerOrderNumber || (refund.sellerOrderId || '');
 
-    const currentAvailable = Number(sellerBalance.availableBalance || 0);
+    const currentAvailable = TaxMath.toNumber(sellerBalance.availableBalance ?? 0);
 
     if (currentAvailable >= sellerNetDebit) {
       // 1. Seller has sufficient balance -> Deduct in full

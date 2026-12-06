@@ -1,5 +1,7 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../../database/prisma';
 import { DateRange, ProductPerformanceScorecard } from '../types/analytics.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export class ProductAnalyticsService {
   /**
@@ -87,11 +89,11 @@ export class ProductAnalyticsService {
     const productStats = new Map<string, {
       product: any;
       unitsSold: number;
-      grossRevenue: number;
+      grossRevenue: Prisma.Decimal;
       orderIds: Set<string>;
     }>();
 
-    let totalRevenueSum = 0;
+    let totalRevenueSum = new Prisma.Decimal(0);
     let totalOrdersSum = 0;
 
     for (const item of (orderItems as any[])) {
@@ -100,15 +102,15 @@ export class ProductAnalyticsService {
       const cur = productStats.get(pid) || {
         product: item.product,
         unitsSold: 0,
-        grossRevenue: 0,
+        grossRevenue: new Prisma.Decimal(0),
         orderIds: new Set<string>(),
       };
 
       cur.unitsSold += item.quantity || 0;
-      cur.grossRevenue += item.totalPrice || 0;
+      cur.grossRevenue = TaxMath.addExact(cur.grossRevenue, item.totalPrice);
       if (item.sellerOrderId) cur.orderIds.add(item.sellerOrderId);
 
-      totalRevenueSum += item.totalPrice || 0;
+      totalRevenueSum = TaxMath.addExact(totalRevenueSum, item.totalPrice);
       totalOrdersSum += 1;
 
       productStats.set(pid, cur);
@@ -121,7 +123,7 @@ export class ProductAnalyticsService {
       const units = stats.unitsSold;
       const revenue = stats.grossRevenue;
       const ordersCount = stats.orderIds.size;
-      const aov = ordersCount > 0 ? revenue / ordersCount : 0;
+      const aov = ordersCount > 0 ? TaxMath.divide(revenue, ordersCount) : 0;
       const currentStock = p.inventory
         ? Math.max(0, (p.inventory.quantity || 0) - (p.inventory.reserved || 0))
         : (Array.isArray(p.variants) && p.variants.length > 0
@@ -133,7 +135,9 @@ export class ProductAnalyticsService {
       const refunds = refundCountMap.get(pid) || 0;
 
       const salesVelocity = Number((units / durationDays).toFixed(2));
-      const revenueContributionRate = totalRevenueSum > 0 ? Number(((revenue / totalRevenueSum) * 100).toFixed(2)) : 0;
+      const revenueContributionRate = totalRevenueSum.gt(0)
+        ? TaxMath.multiply(TaxMath.divideExact(revenue, totalRevenueSum, 6), 100)
+        : 0;
       const orderContributionRate = totalOrdersSum > 0 ? Number(((ordersCount / totalOrdersSum) * 100).toFixed(2)) : 0;
       const conversionRate = views > 0 ? Number(((ordersCount / views) * 100).toFixed(2)) : 0;
       const refundRate = ordersCount > 0 ? Number(((refunds / ordersCount) * 100).toFixed(2)) : 0;
@@ -164,9 +168,9 @@ export class ProductAnalyticsService {
         categoryNameAr: p.category?.nameAr,
         currentStock,
         unitsSold: units,
-        grossRevenue: Number(revenue.toFixed(2)),
+        grossRevenue: TaxMath.toNumber(revenue),
         ordersCount,
-        aov: Number(aov.toFixed(2)),
+        aov,
         viewsCount: views,
         wishlistAdds,
         cartAdds,

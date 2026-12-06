@@ -16,12 +16,14 @@
  * 9. Refund and seller settlement financial consistency.
  */
 
+import { assertIsolatedPostgresTarget } from './test-postgres-target';
+import { prisma } from '../src/database/prisma';
 import { deliveryFeeService } from '../src/services/delivery/delivery-fee.service';
 import { deliveryQuoteService, QuoteRequest } from '../src/services/delivery/delivery-quote.service';
 import { OrderInvoiceService } from '../src/services/orders/order-invoice.service';
 import { RefundAmountCalculator } from '../src/modules/refunds/services/refund-amount-calculator.service';
 import { SettlementEngine } from '../src/modules/settlement/settlement.service';
-import { prisma } from '../src/database/prisma';
+import { redis } from '../src/database/redis';
 import {
   FulfillmentType,
   DigitalDeliveryType,
@@ -49,7 +51,85 @@ async function runDigitalDeliveryFeeRegressionTests() {
     }
   }
 
+  let cleanupTag: string | null = null;
+  let createdZoneId: string | null = null;
+  let createdOrderIds: string[] = [];
+  let createdProductIds: string[] = [];
+  let createdAddressId: string | null = null;
+  let createdStoreIds: string[] = [];
+  let createdSellerIds: string[] = [];
+  let createdUserIds: string[] = [];
+  let createdCategoryId: string | null = null;
+  let createdCityId: string | null = null;
+
   try {
+    await assertIsolatedPostgresTarget(prisma);
+    // Provision self-contained fixtures so this regression suite runs reliably on any clean isolated DB
+    const tag = `dig_reg_${Date.now()}`;
+    cleanupTag = tag;
+    const country = await prisma.country.upsert({
+      where: { code: 'YE' },
+      update: {},
+      create: { code: 'YE', nameAr: 'اليمن', nameEn: 'Yemen', currency: 'YER', phoneCode: '+967' },
+    });
+    const city = await prisma.city.create({
+      data: { countryId: country.id, nameAr: 'صنعاء', nameEn: 'Sanaa', latitude: 15.3694, longitude: 44.1910 },
+    });
+    createdCityId = city.id;
+
+    const existingZone = await prisma.deliveryZonePricing.findFirst({
+      where: { isActive: true, minDistanceKm: { lte: 2 }, maxDistanceKm: { gte: 5 } },
+    });
+    if (!existingZone) {
+      const z = await prisma.deliveryZonePricing.create({
+        data: {
+          name: `${tag}_zone`,
+          nameAr: 'نطاق توصيل تجريبي',
+          minDistanceKm: 0,
+          maxDistanceKm: 30,
+          baseFee: 600,
+          extraFeePerKm: 50,
+          currency: 'YER',
+          isActive: true,
+          priority: 1,
+        },
+      });
+      createdZoneId = z.id;
+    }
+
+    const uCust = await prisma.user.create({
+      data: { email: `${tag}_c@souqnaa.local`, passwordHash: 'x', firstName: 'DigCust', lastName: 'Test', role: 'CUSTOMER' },
+    });
+    const uSelA = await prisma.user.create({
+      data: { email: `${tag}_sa@souqnaa.local`, passwordHash: 'x', firstName: 'DigSelA', lastName: 'Test', role: 'SELLER' },
+    });
+    const uSelB = await prisma.user.create({
+      data: { email: `${tag}_sb@souqnaa.local`, passwordHash: 'x', firstName: 'DigSelB', lastName: 'Test', role: 'SELLER' },
+    });
+    createdUserIds.push(uCust.id, uSelA.id, uSelB.id);
+
+    const selA = await prisma.seller.create({ data: { userId: uSelA.id, businessType: 'INDIVIDUAL' } });
+    const selB = await prisma.seller.create({ data: { userId: uSelB.id, businessType: 'INDIVIDUAL' } });
+    createdSellerIds.push(selA.id, selB.id);
+
+    const fixStoreA = await prisma.store.create({
+      data: { sellerId: selA.id, name: `${tag}_StoreA`, slug: `${tag}-store-a`, isActive: true, latitude: 15.3500, longitude: 44.2000, acceptsExpress: true, isOpen: true },
+    });
+    const fixStoreB = await prisma.store.create({
+      data: { sellerId: selB.id, name: `${tag}_StoreB`, slug: `${tag}-store-b`, isActive: true, latitude: 15.3600, longitude: 44.2100, acceptsExpress: true, isOpen: true },
+    });
+    createdStoreIds.push(fixStoreA.id, fixStoreB.id);
+
+    const addrCust = await prisma.address.create({
+      data: { userId: uCust.id, cityId: city.id, recipientName: 'DigCust', recipientPhone: '777000111', street: 'Sanaa', latitude: 15.3694, longitude: 44.1910, isDefault: true },
+    });
+    createdAddressId = addrCust.id;
+
+    const cat = await prisma.category.create({
+      data: { nameAr: 'إلكترونيات رقمية', nameEn: 'Digital & Electronics', slug: `${tag}-cat` },
+    });
+    createdCategoryId = cat.id;
+
     // ─────────────────────────────────────────────────────────────
     // TEST 1: Physical-only order = normal delivery calculation
     // ─────────────────────────────────────────────────────────────
@@ -210,13 +290,9 @@ async function runDigitalDeliveryFeeRegressionTests() {
     // TEST 5: Mixed cart = physical delivery fees only
     // ─────────────────────────────────────────────────────────────
     console.log('\n[5] Testing Mixed Cart = Physical Delivery Fees Only...');
-    const sampleAddress = await prisma.address.findFirst({
-      where: { latitude: { not: null }, longitude: { not: null } },
-    });
-    const sampleStore = await prisma.store.findFirst({ where: { isActive: true } });
-    const testAddressId = sampleAddress?.id || 'mock_addr_mixed';
-    const testStoreId = sampleStore?.id || 'store_mix_1';
-    const testSellerId = sampleStore?.sellerId || 'seller_mix_1';
+    const testAddressId = createdAddressId!;
+    const testStoreId = createdStoreIds[0];
+    const testSellerId = createdSellerIds[0];
 
     // Quote for mixed items within the same seller:
     // 1 physical item (weight 2kg) + 1 digital item (weight 10kg)
@@ -271,9 +347,8 @@ async function runDigitalDeliveryFeeRegressionTests() {
     // TEST 6: Multiple sellers with mixed product types
     // ─────────────────────────────────────────────────────────────
     console.log('\n[6] Testing Multiple Sellers With Mixed Product Types...');
-    const allStores = await prisma.store.findMany({ where: { isActive: true }, take: 2 });
-    const storeA = allStores[0] || { id: 'store_a', sellerId: 'seller_a' };
-    const storeB = allStores[1] || { id: 'store_b', sellerId: 'seller_b' };
+    const storeA = { id: createdStoreIds[0], sellerId: createdSellerIds[0] };
+    const storeB = { id: createdStoreIds[1], sellerId: createdSellerIds[1] };
 
     // Multi-vendor quote:
     // Seller A: Physical products
@@ -319,10 +394,9 @@ async function runDigitalDeliveryFeeRegressionTests() {
     // TEST 7: Buy Now digital product = 0 delivery fee
     // ─────────────────────────────────────────────────────────────
     console.log('\n[7] Testing Buy Now Digital Product = 0 Delivery Fee...');
-    // Create transient test digital product
-    const testCat = await prisma.category.findFirst();
-    const testStore = await prisma.store.findFirst({ where: { isActive: true } });
-    const testUser = await prisma.user.findFirst();
+    const testCat = { id: createdCategoryId! };
+    const testStore = { id: createdStoreIds[0], sellerId: createdSellerIds[0] };
+    const testUser = { id: createdUserIds[0] };
 
     if (testCat && testStore && testUser) {
       const digitalProduct = await prisma.product.create({
@@ -385,11 +459,11 @@ async function runDigitalDeliveryFeeRegressionTests() {
       });
 
       assert(
-        buyNowOrder.deliveryFee === 0 && buyNowOrder.isDigitalOnly === true,
+        buyNowOrder.deliveryFee.eq(0) && buyNowOrder.isDigitalOnly === true,
         'Buy Now order persisted with deliveryFee=0 and isDigitalOnly=true'
       );
       assert(
-        buyNowSellerOrder.deliveryFee === 0 && buyNowSellerOrder.isDigitalOnly === true,
+        buyNowSellerOrder.deliveryFee.eq(0) && buyNowSellerOrder.isDigitalOnly === true,
         'Buy Now seller order persisted with deliveryFee=0 and isDigitalOnly=true'
       );
 
@@ -522,15 +596,32 @@ async function runDigitalDeliveryFeeRegressionTests() {
   } catch (err: any) {
     console.error('Unhandled exception during regression test run:', err);
     failed++;
+  } finally {
+    if (createdOrderIds.length > 0) {
+      await prisma.sellerOrder.deleteMany({ where: { orderId: { in: createdOrderIds } } }).catch(() => {});
+      await prisma.order.deleteMany({ where: { id: { in: createdOrderIds } } }).catch(() => {});
+    }
+    if (createdProductIds.length > 0) {
+      await prisma.product.deleteMany({ where: { id: { in: createdProductIds } } }).catch(() => {});
+    }
+    if (createdCategoryId) await prisma.category.deleteMany({ where: { id: createdCategoryId } }).catch(() => {});
+    if (createdAddressId) await prisma.address.deleteMany({ where: { id: createdAddressId } }).catch(() => {});
+    if (createdStoreIds.length > 0) await prisma.store.deleteMany({ where: { id: { in: createdStoreIds } } }).catch(() => {});
+    if (createdSellerIds.length > 0) await prisma.seller.deleteMany({ where: { id: { in: createdSellerIds } } }).catch(() => {});
+    if (createdUserIds.length > 0) await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } }).catch(() => {});
+    if (createdZoneId) await prisma.deliveryZonePricing.deleteMany({ where: { id: createdZoneId } }).catch(() => {});
+    if (createdCityId) await prisma.city.deleteMany({ where: { id: createdCityId } }).catch(() => {});
+    if (cleanupTag) {
+      await prisma.$disconnect().catch(() => {});
+    }
+    await redis.disconnect().catch(() => {});
   }
 
   console.log('\n============================================================');
   console.log(`REGRESSION TEST RESULTS: ${passed} PASSED, ${failed} FAILED`);
   console.log('============================================================\n');
 
-  if (failed > 0) {
-    process.exit(1);
-  }
+  process.exit(failed > 0 ? 1 : 0);
 }
 
 runDigitalDeliveryFeeRegressionTests();

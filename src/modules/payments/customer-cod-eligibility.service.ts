@@ -3,6 +3,7 @@ import { redisService } from '../../database/redis';
 import { remoteConfigService } from '../remote-config/remote-config.service';
 import { WalletProviderRegistry } from './adapters/wallet-provider.adapter';
 import {
+  Prisma,
   CustomerCodStatus,
   QualifyingOrderStatus,
   PaymentMethodType,
@@ -10,6 +11,7 @@ import {
   OrderStatus,
 } from '@prisma/client';
 import { AppError } from '../../middleware/error.middleware';
+import { TaxMath } from '../tax/tax.math';
 
 export interface CodEligibilityResult {
   customerId: string;
@@ -283,13 +285,12 @@ export class CustomerCodEligibilityService {
         },
         select: { approvedAmount: true },
       });
-      const totalRefunded = completedRefunds.reduce(
-        (sum: number, r: { approvedAmount: number | null }) => sum + (r.approvedAmount || 0),
-        0
+      const totalRefunded = TaxMath.sumExact(
+        completedRefunds.map((r: { approvedAmount: Prisma.Decimal | null }) => r.approvedAmount)
       );
 
       // Full refund invalidates the order
-      if (totalRefunded >= order.total - 0.01) {
+      if (totalRefunded.greaterThanOrEqualTo(TaxMath.subtractExact(order.total, '0.01'))) {
         return {
           qualified: false,
           reason: 'الطلب تم استرجاع مبلغه بالكامل وبالتالي لا يحتسب ضمن الطلبات المؤهلة',
@@ -477,11 +478,10 @@ export class CustomerCodEligibilityService {
           where: { orderId: order.id, status: 'REFUND_COMPLETED' },
           select: { approvedAmount: true },
         });
-        const totalRefunded = refunds.reduce(
-          (sum: number, r: { approvedAmount: number | null }) => sum + (r.approvedAmount || 0),
-          0
+        const totalRefunded = TaxMath.sumExact(
+          refunds.map((r: { approvedAmount: Prisma.Decimal | null }) => r.approvedAmount)
         );
-        const isFullyRefunded = totalRefunded >= order.total - 0.01;
+        const isFullyRefunded = totalRefunded.greaterThanOrEqualTo(TaxMath.subtractExact(order.total, '0.01'));
 
         const existingQual = await tx.customerCodQualifyingOrder.findUnique({
           where: { orderId: order.id },
@@ -619,7 +619,7 @@ export class CustomerCodEligibilityService {
       paymentMethod: item.paymentMethod,
       paymentProvider: item.paymentProvider,
       transactionReference: item.transactionReference,
-      orderTotal: item.orderTotal,
+      orderTotal: TaxMath.toNumber(item.orderTotal),
       deliveredAt: item.deliveredAt,
       status: item.status,
       qualifiedAt: item.qualifiedAt,
@@ -805,12 +805,11 @@ export class CustomerCodEligibilityService {
         select: { approvedAmount: true },
       });
 
-      const totalRefunded = completedRefunds.reduce(
-        (sum: number, r: { approvedAmount: number | null }) => sum + (r.approvedAmount || 0),
-        0
+      const totalRefunded = TaxMath.sumExact(
+        completedRefunds.map((r: { approvedAmount: Prisma.Decimal | null }) => r.approvedAmount)
       );
 
-      const isFullyRefunded = totalRefunded >= qualOrder.orderTotal - 0.01;
+      const isFullyRefunded = totalRefunded.greaterThanOrEqualTo(TaxMath.subtractExact(qualOrder.orderTotal, '0.01'));
       const isFraud = params.isFraudOrDisputed === true;
 
       if (isFullyRefunded || isFraud) {

@@ -106,8 +106,8 @@ export class RefundEligibilityService {
         remainingHours: 0,
         remainingSeconds: 0,
         currency: order.currency || 'YER',
-        orderTotal: Number(order.total || 0),
-        capturedAmount: Number(order.total || 0),
+        orderTotal: TaxMath.toNumber(order.total || 0),
+        capturedAmount: TaxMath.toNumber(order.total || 0),
         alreadyRefundedTotal: 0,
         pendingRefundTotal: 0,
         remainingRefundableTotal: 0,
@@ -236,8 +236,6 @@ export class RefundEligibilityService {
 
     // 5. Item-level calculations and vouchers accounting
     const itemEligibilityList: RefundableItemCheck[] = [];
-    let totalSuccessfulRefunded = 0;
-    let totalPendingRefund = 0;
 
     for (const sellerOrder of order.sellerOrders) {
       const isSuborderDelivered = isDelivered || sellerOrder.status === 'DELIVERED';
@@ -247,9 +245,9 @@ export class RefundEligibilityService {
         );
 
         let alreadyRefundedQty = 0;
-        let alreadyRefundedAmount = 0;
+        let alreadyRefundedAmount = TaxMath.toDecimal(0);
         let pendingRefundQty = 0;
-        let pendingRefundAmount = 0;
+        let pendingRefundAmount = TaxMath.toDecimal(0);
 
         for (const rItem of itemRefundRequests) {
           const parentRefund = existingRefunds.find((r) => r.id === rItem.refundRequestId);
@@ -260,18 +258,22 @@ export class RefundEligibilityService {
             parentRefund.status === RefundStatus.REFUNDED
           ) {
             alreadyRefundedQty += rItem.quantity;
-            alreadyRefundedAmount += rItem.approvedAmount ?? rItem.requestedAmount;
+            alreadyRefundedAmount = TaxMath.addExact(alreadyRefundedAmount, rItem.approvedAmount ?? rItem.requestedAmount);
           } else {
             pendingRefundQty += rItem.quantity;
-            pendingRefundAmount += rItem.requestedAmount;
+            pendingRefundAmount = TaxMath.addExact(pendingRefundAmount, rItem.requestedAmount);
           }
         }
 
-        const effectiveTotal = Math.max(0, item.totalPrice - (item.voucherDiscountAmount || 0));
+        const effectiveTotal = TaxMath.nonNegativeExact(
+          TaxMath.subtractExact(item.totalPrice, item.voucherDiscountAmount ?? 0)
+        );
         const remainingQty = Math.max(0, item.quantity - alreadyRefundedQty - pendingRefundQty);
-        const remainingAmount = Math.max(0, effectiveTotal - alreadyRefundedAmount - pendingRefundAmount);
+        const remainingAmount = TaxMath.nonNegativeExact(
+          TaxMath.subtractExact(TaxMath.subtractExact(effectiveTotal, alreadyRefundedAmount), pendingRefundAmount)
+        );
 
-        let itemEligible = isSuborderDelivered && remainingQty > 0 && remainingAmount > 0;
+        let itemEligible = isSuborderDelivered && remainingQty > 0 && remainingAmount.greaterThan(0);
         let itemReason: string | undefined;
 
         if (!isSuborderDelivered) {
@@ -280,7 +282,7 @@ export class RefundEligibilityService {
         } else if (pendingRefundQty > 0) {
           itemEligible = false;
           itemReason = 'يوجد طلب استرجاع نشط قيد المراجعة حالياً لهذا المنتج';
-        } else if (remainingQty <= 0 || remainingAmount <= 0) {
+        } else if (remainingQty <= 0 || remainingAmount.lessThanOrEqualTo(0)) {
           itemEligible = false;
           itemReason = 'تم استرداد كامل قيمة هذا المنتج مسبقاً';
         } else if (refundWindowEnabled && !isWithinWindow && deliveredAtDate) {
@@ -292,14 +294,14 @@ export class RefundEligibilityService {
           orderItemId: item.id,
           productId: item.productId,
           productName: item.productNameAr || item.productNameEn,
-          unitPrice: item.unitPrice,
+          unitPrice: TaxMath.toNumber(item.unitPrice),
           originalQuantity: item.quantity,
-          voucherDiscount: item.voucherDiscountAmount || 0,
-          effectiveItemTotal: effectiveTotal,
+          voucherDiscount: TaxMath.toNumber(item.voucherDiscountAmount ?? 0),
+          effectiveItemTotal: TaxMath.toNumber(effectiveTotal),
           alreadyRefundedQuantity: alreadyRefundedQty,
-          alreadyRefundedAmount,
+          alreadyRefundedAmount: TaxMath.toNumber(alreadyRefundedAmount),
           remainingRefundableQuantity: remainingQty,
-          remainingRefundableAmount: remainingAmount,
+          remainingRefundableAmount: TaxMath.toNumber(remainingAmount),
           isEligible: itemEligible,
           ineligibilityReason: itemReason,
         });
@@ -308,28 +310,31 @@ export class RefundEligibilityService {
 
     // The refund request amount includes non-item components too (tax and delivery).
     // Use the parent refund records here so those amounts reduce the remaining order balance.
-    totalSuccessfulRefunded = existingRefunds
-      .filter((refund) =>
-        refund.status === RefundStatus.REFUND_COMPLETED || refund.status === RefundStatus.REFUNDED
-      )
-      .reduce<number>((sum, refund) => sum + Number(refund.approvedAmount ?? refund.requestedAmount ?? 0), 0);
-    totalPendingRefund = existingRefunds
-      .filter((refund) =>
-        refund.status !== RefundStatus.REFUND_COMPLETED &&
-        refund.status !== RefundStatus.REFUNDED &&
-        refund.status !== RefundStatus.CANCELLED &&
-        refund.status !== RefundStatus.CLOSED
-      )
-      .reduce<number>((sum, refund) => sum + Number(refund.approvedAmount ?? refund.requestedAmount ?? 0), 0);
+    const totalSuccessfulRefunded = TaxMath.sumExact(
+      existingRefunds
+        .filter((refund) =>
+          refund.status === RefundStatus.REFUND_COMPLETED || refund.status === RefundStatus.REFUNDED
+        )
+        .map((refund) => refund.approvedAmount ?? refund.requestedAmount ?? 0)
+    );
+    const totalPendingRefund = TaxMath.sumExact(
+      existingRefunds
+        .filter((refund) =>
+          refund.status !== RefundStatus.REFUND_COMPLETED &&
+          refund.status !== RefundStatus.REFUNDED &&
+          refund.status !== RefundStatus.CANCELLED &&
+          refund.status !== RefundStatus.CLOSED
+        )
+        .map((refund) => refund.approvedAmount ?? refund.requestedAmount ?? 0)
+    );
 
-    const capturedAmount = order.payment?.amount ?? order.total;
-    const authoritativeRemaining = Math.max(
-      0,
-      TaxMath.subtract(TaxMath.subtract(capturedAmount, totalSuccessfulRefunded), totalPendingRefund)
+    const capturedAmount = TaxMath.toDecimal(order.payment?.amount ?? order.total);
+    const authoritativeRemaining = TaxMath.nonNegativeExact(
+      TaxMath.subtractExact(TaxMath.subtractExact(capturedAmount, totalSuccessfulRefunded), totalPendingRefund)
     );
 
     const hasAnyEligibleItem = itemEligibilityList.some((i) => i.isEligible);
-    const finalOrderEligible = !orderIneligibleReason && hasAnyEligibleItem && authoritativeRemaining > 0;
+    const finalOrderEligible = !orderIneligibleReason && hasAnyEligibleItem && authoritativeRemaining.greaterThan(0);
 
     return {
       orderId: order.id,
@@ -345,11 +350,11 @@ export class RefundEligibilityService {
       remainingHours,
       remainingSeconds,
       currency: order.currency,
-      orderTotal: order.total,
-      capturedAmount,
-      alreadyRefundedTotal: totalSuccessfulRefunded,
-      pendingRefundTotal: totalPendingRefund,
-      remainingRefundableTotal: authoritativeRemaining,
+      orderTotal: TaxMath.toNumber(order.total),
+      capturedAmount: TaxMath.toNumber(capturedAmount),
+      alreadyRefundedTotal: TaxMath.toNumber(totalSuccessfulRefunded),
+      pendingRefundTotal: TaxMath.toNumber(totalPendingRefund),
+      remainingRefundableTotal: TaxMath.toNumber(authoritativeRemaining),
       allowedRefundTypes,
       activeRefundId: activeRefund?.id || null,
       hasExistingRefund: hasPriorRefund || hasPriorDispute || hasPriorReturn,

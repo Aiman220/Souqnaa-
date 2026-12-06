@@ -72,7 +72,9 @@ export class FirstOrderShippingCalculationService {
       }
       case ShippingPromotionCostBearer.SHARED: {
         const platformSharePct = Math.min(100, Math.max(0, config.sharedPlatformPercentage || 70.0));
-        platformShippingSubsidy = TaxMath.round((shippingPromotionDiscount * platformSharePct) / 100);
+        platformShippingSubsidy = TaxMath.toNumber(
+          TaxMath.toDecimal(shippingPromotionDiscount).mul(platformSharePct).div(100)
+        );
         sellerShippingContribution = TaxMath.round(
           TaxMath.subtract(shippingPromotionDiscount, platformShippingSubsidy)
         );
@@ -112,29 +114,29 @@ export class FirstOrderShippingCalculationService {
       sellerQuotes.forEach((sq, idx) => {
         const isLast = idx === sellerQuotes.length - 1;
         const sellerFee = Math.max(0, TaxMath.round(sq.deliveryFee));
-        const ratio = sellerFee / originalShippingAmount;
+        const ratioDec = TaxMath.toDecimal(sellerFee).div(originalShippingAmount);
 
         let sellerDiscount = isLast
           ? TaxMath.round(TaxMath.subtract(shippingPromotionDiscount, allocatedDiscountSum))
-          : TaxMath.round(shippingPromotionDiscount * ratio);
+          : TaxMath.multiply(shippingPromotionDiscount, ratioDec);
         sellerDiscount = Math.min(sellerFee, Math.max(0, sellerDiscount));
         allocatedDiscountSum = TaxMath.add(allocatedDiscountSum, sellerDiscount);
 
         let sellerCustomerCharge = isLast
           ? TaxMath.round(TaxMath.subtract(customerShippingCharge, allocatedCustomerChargeSum))
-          : TaxMath.round(customerShippingCharge * ratio);
+          : TaxMath.multiply(customerShippingCharge, ratioDec);
         sellerCustomerCharge = Math.max(0, TaxMath.subtract(sellerFee, sellerDiscount));
         allocatedCustomerChargeSum = TaxMath.add(allocatedCustomerChargeSum, sellerCustomerCharge);
 
         let sellerSubsidy = isLast
           ? TaxMath.round(TaxMath.subtract(platformShippingSubsidy, allocatedSubsidySum))
-          : TaxMath.round(platformShippingSubsidy * ratio);
+          : TaxMath.multiply(platformShippingSubsidy, ratioDec);
         sellerSubsidy = Math.min(sellerDiscount, Math.max(0, sellerSubsidy));
         allocatedSubsidySum = TaxMath.add(allocatedSubsidySum, sellerSubsidy);
 
         let sellerContribution = isLast
           ? TaxMath.round(TaxMath.subtract(sellerShippingContribution, allocatedContributionSum))
-          : TaxMath.round(sellerShippingContribution * ratio);
+          : TaxMath.multiply(sellerShippingContribution, ratioDec);
         sellerContribution = Math.max(0, TaxMath.subtract(sellerDiscount, sellerSubsidy));
         allocatedContributionSum = TaxMath.add(allocatedContributionSum, sellerContribution);
 

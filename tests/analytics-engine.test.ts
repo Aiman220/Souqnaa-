@@ -22,6 +22,8 @@
  *    - YER currency compliance, non-negative checks, integrity validation.
  */
 
+import { assertIsolatedPostgresTarget } from './test-postgres-target';
+import { prisma } from '../src/database/prisma';
 import { ComparisonService } from '../src/modules/analytics/services/comparison.service';
 import { TrendAnalysisService } from '../src/modules/analytics/services/trend-analysis.service';
 import { AnomalyDetectionService } from '../src/modules/analytics/services/anomaly-detection.service';
@@ -121,6 +123,15 @@ async function runTestSuite() {
     assert(anomalies.length > 0, 'Anomalies detected under sharp decline');
     assert(anomalies.some((a) => a.alertType === 'SALES_DROP'), 'SALES_DROP alert present');
     assert(anomalies.some((a) => a.alertType === 'CANCELLATION_SPIKE'), 'CANCELLATION_SPIKE alert present (40% > 25%)');
+    const salesDrop = anomalies.find((a) => a.alertType === 'SALES_DROP');
+    assert(salesDrop?.valueType === 'MONEY', 'sales alert values are explicitly typed as money');
+    assert(salesDrop?.currency === 'YER', 'sales alert currency is explicit');
+    assert(salesDrop?.observedValueExact === '2000.00', 'sales observed value keeps exact decimal serialization');
+    assert(salesDrop?.comparisonValueExact === '15000.00', 'sales comparison value keeps exact decimal serialization');
+    const cancellation = anomalies.find((a) => a.alertType === 'CANCELLATION_SPIKE');
+    assert(cancellation?.valueType === 'PERCENTAGE', 'cancellation values are explicitly typed as percentages');
+    assert(cancellation?.currency === undefined, 'rate values are not assigned a currency');
+    assert(cancellation?.observedValueExact === '40.0', 'cancellation rate uses exact decimal percentage serialization');
   }
 
   // ── TEST GROUP 4: Explainable Insights & Seller Recommendations ──
@@ -214,6 +225,7 @@ async function runTestSuite() {
   // ── TEST GROUP 7: Data Quality & Currency Integrity ──
   console.log('\n--- Group 7: Data Quality & Currency Integrity ---');
   {
+    await assertIsolatedPostgresTarget(prisma);
     const report = await DataQualityService.runQualityAudit();
     assert(Array.isArray(report.checks), 'Quality checks list is returned');
     assert(report.status === 'HEALTHY' || report.status === 'DEGRADED' || report.status === 'ATTENTION_REQUIRED', 'Valid health status');

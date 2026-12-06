@@ -6,6 +6,7 @@
  */
 
 import { prisma } from '../../database/prisma';
+import { Prisma } from '@prisma/client';
 import { AppError } from '../../middleware/error.middleware';
 import { TaxMath } from '../tax/tax.math';
 
@@ -71,9 +72,9 @@ export class SellerReconciliationService {
       description: string;
     }> = [];
 
-    let totalExposure = 0;
-    let totalReserves = 0;
-    let totalDebt = 0;
+    let totalExposureDec = new Prisma.Decimal(0);
+    let totalReservesDec = new Prisma.Decimal(0);
+    let totalDebtDec = new Prisma.Decimal(0);
 
     // Fetch all sellers with balance, outstandings, reserves, and risk profile
     const sellers = await prisma.seller.findMany({
@@ -113,56 +114,61 @@ export class SellerReconciliationService {
 
     for (const seller of sellers) {
       // 1. Invariant: Sum of open outstandings remainingAmount == SellerBalance.outstandingCommission
-      const sumOutstandings = seller.outstandings.reduce(
-        (sum, o) => TaxMath.add(sum, o.remainingAmount || 0),
-        0
+      const sumOutstandingsDec = seller.outstandings.reduce(
+        (sum, o) => TaxMath.addExact(sum, o.remainingAmount || 0),
+        new Prisma.Decimal(0)
       );
-      totalDebt += sumOutstandings;
+      totalDebtDec = TaxMath.addExact(totalDebtDec, sumOutstandingsDec);
 
-      const balanceOutstanding = seller.balance?.outstandingCommission ?? 0;
-      const driftOutstanding = Math.abs(sumOutstandings - balanceOutstanding);
+      const balanceOutstandingDec = TaxMath.toDecimal(seller.balance?.outstandingCommission ?? 0);
+      const driftOutstandingDec = TaxMath.subtractExact(sumOutstandingsDec, balanceOutstandingDec).abs();
 
-      if (driftOutstanding > 0.05) {
+      if (driftOutstandingDec.gt(0.05)) {
+        const sumOutstandings = TaxMath.toNumber(sumOutstandingsDec);
+        const balanceOutstanding = TaxMath.toNumber(balanceOutstandingDec);
         exceptions.push({
           sellerId: seller.id,
           entityType: 'SELLER_OUTSTANDING',
           entityId: seller.balance?.id,
-          severity: driftOutstanding > 1000 ? 'HIGH' : 'MEDIUM',
+          severity: driftOutstandingDec.gt(1000) ? 'HIGH' : 'MEDIUM',
           expectedAmount: sumOutstandings,
           actualAmount: balanceOutstanding,
-          discrepancy: TaxMath.subtract(balanceOutstanding, sumOutstandings),
+          discrepancy: TaxMath.toNumber(TaxMath.subtractExact(balanceOutstandingDec, sumOutstandingsDec)),
           description: `عدم تطابق بين مجموع مطالبات المديونية المفتوحة (${sumOutstandings} ر.ي) ورصيد المديونية المسجل بالمحفظة (${balanceOutstanding} ر.ي)`,
         });
       }
 
       // 2. Invariant: Sum of active SellerReserveAllocation == SellerRiskProfile.totalReservedBalance
-      const sumReserves = seller.reserveAllocations
+      const sumReservesDec = seller.reserveAllocations
         .filter((r) => ['RESERVED', 'EXTENDED', 'DISPUTED'].includes(r.status))
         .reduce(
-        (sum, r) => TaxMath.add(sum, r.amount || 0),
-        0
+        (sum, r) => TaxMath.addExact(sum, r.amount || 0),
+        new Prisma.Decimal(0)
       );
-      totalReserves += sumReserves;
+      totalReservesDec = TaxMath.addExact(totalReservesDec, sumReservesDec);
 
-      const profileReserved = seller.riskProfile?.totalReservedBalance ?? 0;
-      const driftReserves = Math.abs(sumReserves - profileReserved);
+      const profileReservedDec = TaxMath.toDecimal(seller.riskProfile?.totalReservedBalance ?? 0);
+      const driftReservesDec = TaxMath.subtractExact(sumReservesDec, profileReservedDec).abs();
 
-      if (driftReserves > 0.05) {
+      if (driftReservesDec.gt(0.05)) {
+        const sumReserves = TaxMath.toNumber(sumReservesDec);
+        const profileReserved = TaxMath.toNumber(profileReservedDec);
         exceptions.push({
           sellerId: seller.id,
           entityType: 'RESERVE_ALLOCATION',
           entityId: seller.riskProfile?.id,
-          severity: driftReserves > 1000 ? 'HIGH' : 'LOW',
+          severity: driftReservesDec.gt(1000) ? 'HIGH' : 'LOW',
           expectedAmount: sumReserves,
           actualAmount: profileReserved,
-          discrepancy: TaxMath.subtract(profileReserved, sumReserves),
+          discrepancy: TaxMath.toNumber(TaxMath.subtractExact(profileReservedDec, sumReservesDec)),
           description: `عدم تطابق بين مجموع الاحتياطيات المحجوزة (${sumReserves} ر.ي) ومسجل ملف المخاطر (${profileReserved} ر.ي)`,
         });
       }
 
       // 3. Invariant: Available balance must NEVER be negative
-      const available = seller.balance?.availableBalance ?? 0;
-      if (available < -0.01) {
+      const availableDec = TaxMath.toDecimal(seller.balance?.availableBalance ?? 0);
+      if (availableDec.lt(-0.01)) {
+        const available = TaxMath.toNumber(availableDec);
         exceptions.push({
           sellerId: seller.id,
           entityType: 'WALLET_LEDGER',
@@ -177,26 +183,28 @@ export class SellerReconciliationService {
 
       // 4. Invariant: Independent double-entry ledger verification
       if (seller.balance?.transactions && seller.balance.transactions.length > 0) {
-        const ledgerNet = seller.balance.transactions.reduce((sum: number, tx: any) => {
+        const ledgerNetDec = seller.balance.transactions.reduce((sum: Prisma.Decimal, tx: any) => {
           // SellerTransaction.amount is signed. OUTSTANDING_PAYMENT records
           // liability movements and do not change availableBalance.
           if (['CREDIT', 'REFUND', 'WITHDRAWAL', 'DEBIT', 'COMMISSION'].includes(tx.type)) {
-            return TaxMath.add(sum, tx.amount);
+            return TaxMath.addExact(sum, tx.amount);
           }
           return sum;
-        }, 0);
+        }, new Prisma.Decimal(0));
 
-        const driftLedger = Math.abs(available - ledgerNet);
-        if (driftLedger > 0.05) {
+        const driftLedgerDec = TaxMath.subtractExact(availableDec, ledgerNetDec).abs();
+        if (driftLedgerDec.gt(0.05)) {
+          const available = TaxMath.toNumber(availableDec);
+          const ledgerNet = TaxMath.toNumber(ledgerNetDec);
           exceptions.push({
             sellerId: seller.id,
             entityType: 'WALLET_LEDGER',
             entityId: seller.balance.id,
-            severity: driftLedger > 1000 ? 'HIGH' : 'MEDIUM',
-            expectedAmount: TaxMath.round(ledgerNet),
-            actualAmount: TaxMath.round(available),
-            discrepancy: TaxMath.subtract(available, ledgerNet),
-            description: `انحراف بين رصيد المحفظة المسجل (${available} ر.ي) وصافي حركة قيود الأستاذ العام (${ledgerNet.toFixed(2)} ر.ي)`,
+            severity: driftLedgerDec.gt(1000) ? 'HIGH' : 'MEDIUM',
+            expectedAmount: ledgerNet,
+            actualAmount: available,
+            discrepancy: TaxMath.toNumber(TaxMath.subtractExact(availableDec, ledgerNetDec)),
+            description: `انحراف بين رصيد المحفظة المسجل (${available} ر.ي) وصافي حركة قيود الأستاذ العام (${ledgerNetDec.toFixed(2)} ر.ي)`,
           });
         }
       }
@@ -205,36 +213,35 @@ export class SellerReconciliationService {
       for (const settlement of seller.settlements) {
         if (settlement.status !== 'COMPLETED') continue;
 
-        const itemNet = settlement.items.reduce(
-          (sum: number, item: any) => TaxMath.add(sum, item.netSellerAmount || 0),
-          0
+        const itemNetDec = settlement.items.reduce(
+          (sum: Prisma.Decimal, item: any) => TaxMath.addExact(sum, item.netSellerAmount || 0),
+          new Prisma.Decimal(0)
         );
-        const componentPayable = Math.max(
-          0,
-          TaxMath.subtract(
-            TaxMath.subtract(settlement.netSettlementAmount, settlement.reserveAmount),
+        const componentPayableDec = TaxMath.nonNegativeExact(
+          TaxMath.subtractExact(
+            TaxMath.subtractExact(settlement.netSettlementAmount, settlement.reserveAmount),
             settlement.debtRecoveredAmount
           )
         );
-        const allocatedDebt = settlement.debtRecoveryAllocations.reduce(
-          (sum: number, allocation: any) => TaxMath.add(sum, allocation.amount || 0),
-          0
+        const allocatedDebtDec = settlement.debtRecoveryAllocations.reduce(
+          (sum: Prisma.Decimal, allocation: any) => TaxMath.addExact(sum, allocation.amount || 0),
+          new Prisma.Decimal(0)
         );
-        for (const [category, expected, actual] of [
-          ['SETTLEMENT_ITEMS', settlement.netSettlementAmount, itemNet],
-          ['SETTLEMENT_PAYABLE', componentPayable, settlement.payableSettlementAmount],
-          ['SETTLEMENT_DEBT_RECOVERY', settlement.debtRecoveredAmount, allocatedDebt],
-        ] as Array<[string, number, number]>) {
-          const difference = TaxMath.subtract(actual, expected);
-          if (Math.abs(difference) > 0.05) {
+        for (const [category, expectedDec, actualDec] of [
+          ['SETTLEMENT_ITEMS', TaxMath.toDecimal(settlement.netSettlementAmount), itemNetDec],
+          ['SETTLEMENT_PAYABLE', componentPayableDec, TaxMath.toDecimal(settlement.payableSettlementAmount)],
+          ['SETTLEMENT_DEBT_RECOVERY', TaxMath.toDecimal(settlement.debtRecoveredAmount), allocatedDebtDec],
+        ] as Array<[string, Prisma.Decimal, Prisma.Decimal]>) {
+          const differenceDec = TaxMath.subtractExact(actualDec, expectedDec);
+          if (differenceDec.abs().gt(0.05)) {
             exceptions.push({
               sellerId: seller.id,
               entityType: category,
               entityId: settlement.id,
               severity: 'CRITICAL',
-              expectedAmount: expected,
-              actualAmount: actual,
-              discrepancy: difference,
+              expectedAmount: TaxMath.toNumber(expectedDec),
+              actualAmount: TaxMath.toNumber(actualDec),
+              discrepancy: TaxMath.toNumber(differenceDec),
               description: `توجد فجوة بين قيمة التسوية المسجلة والقيود أو البنود المرتبطة بها (${settlement.settlementNumber}).`,
             });
           }
@@ -247,36 +254,37 @@ export class SellerReconciliationService {
             entityType: 'SETTLEMENT_PAYOUT',
             entityId: settlement.id,
             severity: 'UNVERIFIABLE',
-            expectedAmount: settlement.payableSettlementAmount,
+            expectedAmount: TaxMath.toNumber(settlement.payableSettlementAmount),
             description: `تعذر تحديد الطلبات الأصلية لبعض بنود التسوية القديمة (${settlement.settlementNumber}).`,
           });
           continue;
         }
 
         const itemOrderIds = settlement.items.map((item: any) => item.sellerOrder.id);
-        const priorOrderCredits = seller.balance?.transactions
+        const priorOrderCreditsDec = seller.balance?.transactions
           .filter((tx: any) => tx.type === 'CREDIT' && itemOrderIds.includes(tx.referenceId))
-          .reduce((sum: number, tx: any) => TaxMath.add(sum, tx.amount), 0) ?? 0;
-        const codCovered = settlement.items
+          .reduce((sum: Prisma.Decimal, tx: any) => TaxMath.addExact(sum, tx.amount), new Prisma.Decimal(0))
+          ?? new Prisma.Decimal(0);
+        const codCoveredDec = settlement.items
           .filter((item: any) => item.sellerOrder.order?.payment?.method === 'CASH_ON_DELIVERY')
-          .reduce((sum: number, item: any) => TaxMath.add(sum, item.sellerOrder.sellerPayout || 0), 0);
-        const expectedPayout = Math.max(
-          0,
-          TaxMath.subtract(TaxMath.subtract(settlement.payableSettlementAmount, priorOrderCredits), codCovered)
+          .reduce((sum: Prisma.Decimal, item: any) => TaxMath.addExact(sum, item.sellerOrder.sellerPayout || 0), new Prisma.Decimal(0));
+        const expectedPayoutDec = TaxMath.nonNegativeExact(
+          TaxMath.subtractExact(TaxMath.subtractExact(settlement.payableSettlementAmount, priorOrderCreditsDec), codCoveredDec)
         );
-        const actualPayout = seller.balance?.transactions
+        const actualPayoutDec = seller.balance?.transactions
           .filter((tx: any) => tx.type === 'CREDIT' && tx.referenceId === settlement.id)
-          .reduce((sum: number, tx: any) => TaxMath.add(sum, tx.amount), 0) ?? 0;
-        const payoutDifference = TaxMath.subtract(actualPayout, expectedPayout);
-        if (Math.abs(payoutDifference) > 0.05) {
+          .reduce((sum: Prisma.Decimal, tx: any) => TaxMath.addExact(sum, tx.amount), new Prisma.Decimal(0))
+          ?? new Prisma.Decimal(0);
+        const payoutDifferenceDec = TaxMath.subtractExact(actualPayoutDec, expectedPayoutDec);
+        if (payoutDifferenceDec.abs().gt(0.05)) {
           exceptions.push({
             sellerId: seller.id,
             entityType: 'SETTLEMENT_PAYOUT',
             entityId: settlement.id,
             severity: 'CRITICAL',
-            expectedAmount: expectedPayout,
-            actualAmount: actualPayout,
-            discrepancy: payoutDifference,
+            expectedAmount: TaxMath.toNumber(expectedPayoutDec),
+            actualAmount: TaxMath.toNumber(actualPayoutDec),
+            discrepancy: TaxMath.toNumber(payoutDifferenceDec),
             description: `لا يطابق قيد الإيداع الفعلي المبلغ المستحق بعد خصم ما سبق صرفه وطلبات الدفع النقدي (${settlement.settlementNumber}).`,
           });
         }
@@ -285,19 +293,21 @@ export class SellerReconciliationService {
       // Every withdrawal request debits the wallet once; rejected requests
       // retain that immutable debit plus a separate refund credit.
       for (const withdrawal of seller.withdrawals) {
-        const withdrawalDebit = seller.balance?.transactions
+        const withdrawalDebitDec = seller.balance?.transactions
           .filter((tx: any) => tx.type === 'WITHDRAWAL' && tx.referenceId === withdrawal.id)
-          .reduce((sum: number, tx: any) => TaxMath.add(sum, Math.abs(tx.amount)), 0) ?? 0;
-        const difference = TaxMath.subtract(withdrawalDebit, withdrawal.amount);
-        if (Math.abs(difference) > 0.05) {
+          .reduce((sum: Prisma.Decimal, tx: any) => TaxMath.addExact(sum, TaxMath.toDecimal(tx.amount).abs()), new Prisma.Decimal(0))
+          ?? new Prisma.Decimal(0);
+        const withdrawalAmountDec = TaxMath.toDecimal(withdrawal.amount);
+        const differenceDec = TaxMath.subtractExact(withdrawalDebitDec, withdrawalAmountDec);
+        if (differenceDec.abs().gt(0.05)) {
           exceptions.push({
             sellerId: seller.id,
             entityType: 'WITHDRAWAL_LEDGER',
             entityId: withdrawal.id,
             severity: 'HIGH',
-            expectedAmount: withdrawal.amount,
-            actualAmount: withdrawalDebit,
-            discrepancy: difference,
+            expectedAmount: TaxMath.toNumber(withdrawalAmountDec),
+            actualAmount: TaxMath.toNumber(withdrawalDebitDec),
+            discrepancy: TaxMath.toNumber(differenceDec),
             description: `طلب السحب لا يطابق خصم المحفظة المرتبط به (${withdrawal.id}).`,
           });
         }
@@ -328,28 +338,30 @@ export class SellerReconciliationService {
 
           // B. Mathematical conservation per obligation
           if (cod.status !== 'REVERSED') {
-            const expectedOutstanding = Math.max(
-              0,
-              TaxMath.subtract(TaxMath.subtract(cod.obligationAmount, cod.walletDeduction), cod.verifiedPaymentAmount)
+            const expectedOutstandingDec = TaxMath.nonNegativeExact(
+              TaxMath.subtractExact(TaxMath.subtractExact(cod.obligationAmount, cod.walletDeduction), cod.verifiedPaymentAmount)
             );
-            const actualOutstanding = TaxMath.round(cod.outstandingAmount || 0);
-            const driftCod = Math.abs(TaxMath.subtract(expectedOutstanding, actualOutstanding));
+            const actualOutstandingDec = TaxMath.toDecimal(cod.outstandingAmount || 0).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+            const driftCodDec = TaxMath.subtractExact(expectedOutstandingDec, actualOutstandingDec).abs();
 
-            if (driftCod > 0.05) {
+            if (driftCodDec.gt(0.05)) {
+              const expectedOutstanding = TaxMath.toNumber(expectedOutstandingDec);
+              const actualOutstanding = TaxMath.toNumber(actualOutstandingDec);
               exceptions.push({
                 sellerId: seller.id,
                 entityType: 'COD_OBLIGATION',
                 entityId: cod.id,
-                severity: driftCod > 1000 ? 'HIGH' : 'MEDIUM',
+                severity: driftCodDec.gt(1000) ? 'HIGH' : 'MEDIUM',
                 expectedAmount: expectedOutstanding,
                 actualAmount: actualOutstanding,
-                discrepancy: TaxMath.subtract(actualOutstanding, expectedOutstanding),
+                discrepancy: TaxMath.toNumber(TaxMath.subtractExact(actualOutstandingDec, expectedOutstandingDec)),
                 description: `عدم تطابق في معادلة رصيد التزام COD [${cod.obligationNumber}]: المتوقع (${expectedOutstanding} ر.ي) والمسجل (${actualOutstanding} ر.ي)`,
               });
             }
 
             // C. Invariant: Settled obligation must have outstandingAmount == 0
-            if (cod.status === 'SETTLED' && actualOutstanding > 0.01) {
+            if (cod.status === 'SETTLED' && actualOutstandingDec.gt(0.01)) {
+              const actualOutstanding = TaxMath.toNumber(actualOutstandingDec);
               exceptions.push({
                 sellerId: seller.id,
                 entityType: 'COD_OBLIGATION',
@@ -363,22 +375,24 @@ export class SellerReconciliationService {
             }
 
             // D. Invariant: Wallet deduction must be backed by a SellerTransaction
-            if (cod.walletDeduction > 0 && seller.balance?.transactions) {
+            const walletDeductionDec = TaxMath.toDecimal(cod.walletDeduction);
+            if (walletDeductionDec.gt(0) && seller.balance?.transactions) {
               const hasMatchingTx = seller.balance.transactions.some(
                 (t: any) =>
                   (t.type === 'COMMISSION' || t.type === 'DEBIT') &&
-                  Math.abs(Math.abs(t.amount) - cod.walletDeduction) < 0.05
+                  TaxMath.toDecimal(t.amount).abs().minus(walletDeductionDec).abs().lt(0.05)
               );
               if (!hasMatchingTx) {
+                const walletDeduction = TaxMath.toNumber(walletDeductionDec);
                 exceptions.push({
                   sellerId: seller.id,
                   entityType: 'WALLET_LEDGER',
                   entityId: cod.id,
                   severity: 'HIGH',
-                  expectedAmount: cod.walletDeduction,
+                  expectedAmount: walletDeduction,
                   actualAmount: 0,
-                  discrepancy: cod.walletDeduction,
-                  description: `استقطاع محفظة بقيمة (${cod.walletDeduction} ر.ي) لالتزام COD [${cod.obligationNumber}] غير مقيد بدفتر الأستاذ العام`,
+                  discrepancy: walletDeduction,
+                  description: `استقطاع محفظة بقيمة (${walletDeduction} ر.ي) لالتزام COD [${cod.obligationNumber}] غير مقيد بدفتر الأستاذ العام`,
                 });
               }
             }
@@ -387,9 +401,13 @@ export class SellerReconciliationService {
       }
 
       // 6. Calculate Net Exposure
-      const unsecuredExposure = Math.max(0, sumOutstandings - sumReserves);
-      totalExposure += unsecuredExposure;
+      const unsecuredExposureDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(sumOutstandingsDec, sumReservesDec));
+      totalExposureDec = TaxMath.addExact(totalExposureDec, unsecuredExposureDec);
     }
+
+    const totalExposure = TaxMath.toNumber(totalExposureDec);
+    const totalReserves = TaxMath.toNumber(totalReservesDec);
+    const totalDebt = TaxMath.toNumber(totalDebtDec);
 
     // Persist all exceptions linked to this run
     if (exceptions.length > 0) {

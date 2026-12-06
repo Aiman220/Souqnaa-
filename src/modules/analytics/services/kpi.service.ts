@@ -6,7 +6,8 @@ import {
   SellerOverviewKPIs,
   AdminOverviewKPIs,
 } from '../types/analytics.types';
-import { OrderStatus, SellerOrderStatus } from '@prisma/client';
+import { OrderStatus, Prisma, SellerOrderStatus } from '@prisma/client';
+import { TaxMath } from '../../tax/tax.math';
 
 export class KPIService {
   /**
@@ -85,10 +86,10 @@ export class KPIService {
 
     // Current metrics computation
     const curTotalOrders = currentOrders.length;
-    const curGrossSales = currentOrders.reduce((sum, o) => sum + (o.subtotal || 0), 0);
-    const curNetEarnings = currentOrders.reduce((sum, o) => sum + (o.sellerPayout || 0), 0);
-    const curCommission = currentOrders.reduce((sum, o) => sum + (o.commissionAmount || 0), 0);
-    const curTax = currentOrders.reduce((sum, o) => sum + (o.taxAmount || 0), 0);
+    const curGrossSales = TaxMath.sumExact(currentOrders.map((o) => o.subtotal));
+    const curNetEarnings = TaxMath.sumExact(currentOrders.map((o) => o.sellerPayout));
+    const curCommission = TaxMath.sumExact(currentOrders.map((o) => o.commissionAmount));
+    const curTax = TaxMath.sumExact(currentOrders.map((o) => o.taxAmount));
     const curCompleted = currentOrders.filter((o) => o.status === SellerOrderStatus.DELIVERED).length;
     const curCancelled = currentOrders.filter(
       (o) =>
@@ -100,7 +101,7 @@ export class KPIService {
     const curRefunded = currentOrders.filter(
       (o) => o.status === SellerOrderStatus.REFUNDED || o.status === SellerOrderStatus.RETURNED
     ).length;
-    const curAov = curTotalOrders > 0 ? curGrossSales / curTotalOrders : 0;
+    const curAov = curTotalOrders > 0 ? TaxMath.divide(curGrossSales, curTotalOrders) : 0;
     const curUnits = currentItems._sum.quantity || 0;
 
     // Distinct customer counts
@@ -114,10 +115,10 @@ export class KPIService {
 
     // Previous metrics computation
     const prevTotalOrders = prevOrders.length;
-    const prevGrossSales = prevOrders.reduce((sum, o) => sum + (o.subtotal || 0), 0);
-    const prevNetEarnings = prevOrders.reduce((sum, o) => sum + (o.sellerPayout || 0), 0);
-    const prevCommission = prevOrders.reduce((sum, o) => sum + (o.commissionAmount || 0), 0);
-    const prevTax = prevOrders.reduce((sum, o) => sum + (o.taxAmount || 0), 0);
+    const prevGrossSales = TaxMath.sumExact(prevOrders.map((o) => o.subtotal));
+    const prevNetEarnings = TaxMath.sumExact(prevOrders.map((o) => o.sellerPayout));
+    const prevCommission = TaxMath.sumExact(prevOrders.map((o) => o.commissionAmount));
+    const prevTax = TaxMath.sumExact(prevOrders.map((o) => o.taxAmount));
     const prevCompleted = prevOrders.filter((o) => o.status === SellerOrderStatus.DELIVERED).length;
     const prevCancelled = prevOrders.filter(
       (o) =>
@@ -129,7 +130,7 @@ export class KPIService {
     const prevRefunded = prevOrders.filter(
       (o) => o.status === SellerOrderStatus.REFUNDED || o.status === SellerOrderStatus.RETURNED
     ).length;
-    const prevAov = prevTotalOrders > 0 ? prevGrossSales / prevTotalOrders : 0;
+    const prevAov = prevTotalOrders > 0 ? TaxMath.divide(prevGrossSales, prevTotalOrders) : 0;
     const prevUnits = prevItems._sum.quantity || 0;
 
     const prevCustomerMap = new Map<string, number>();
@@ -160,14 +161,14 @@ export class KPIService {
       }),
     ]);
 
-    const curRefundAmount = curRefundAgg._sum.approvedAmount || 0;
-    const prevRefundAmount = prevRefundAgg._sum.approvedAmount || 0;
-    const curNetSales = Math.max(0, curGrossSales - curRefundAmount);
-    const prevNetSales = Math.max(0, prevGrossSales - prevRefundAmount);
+    const curRefundAmount = TaxMath.toDecimal(curRefundAgg._sum.approvedAmount);
+    const prevRefundAmount = TaxMath.toDecimal(prevRefundAgg._sum.approvedAmount);
+    const curNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(curGrossSales, curRefundAmount));
+    const prevNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(prevGrossSales, prevRefundAmount));
 
     return {
-      grossSales: ComparisonService.compare(curGrossSales, prevGrossSales, 'REAL_TIME', curTotalOrders),
-      netSales: ComparisonService.compare(curNetSales, prevNetSales, 'REAL_TIME', curTotalOrders),
+      grossSales: ComparisonService.compare(TaxMath.toNumber(curGrossSales), TaxMath.toNumber(prevGrossSales), 'REAL_TIME', curTotalOrders),
+      netSales: ComparisonService.compare(TaxMath.toNumber(curNetSales), TaxMath.toNumber(prevNetSales), 'REAL_TIME', curTotalOrders),
       totalOrders: ComparisonService.compare(curTotalOrders, prevTotalOrders, 'REAL_TIME', curTotalOrders),
       completedOrders: ComparisonService.compare(curCompleted, prevCompleted, 'REAL_TIME', curCompleted),
       cancelledOrders: ComparisonService.compare(curCancelled, prevCancelled, 'REAL_TIME', curCancelled),
@@ -176,20 +177,20 @@ export class KPIService {
       unitsSold: ComparisonService.compare(curUnits, prevUnits, 'REAL_TIME', curUnits),
       uniqueCustomers: ComparisonService.compare(curUniqueCustomers, prevUniqueCustomers, 'REAL_TIME', curUniqueCustomers),
       repeatCustomers: ComparisonService.compare(curRepeatCustomers, prevRepeatCustomers, 'REAL_TIME', curRepeatCustomers),
-      commissionAmount: ComparisonService.compare(curCommission, prevCommission, 'REAL_TIME', curTotalOrders),
-      netEarnings: ComparisonService.compare(curNetEarnings, prevNetEarnings, 'REAL_TIME', curTotalOrders),
+      commissionAmount: ComparisonService.compare(TaxMath.toNumber(curCommission), TaxMath.toNumber(prevCommission), 'REAL_TIME', curTotalOrders),
+      netEarnings: ComparisonService.compare(TaxMath.toNumber(curNetEarnings), TaxMath.toNumber(prevNetEarnings), 'REAL_TIME', curTotalOrders),
       pendingSettlement: ComparisonService.compare(
-        pendingSettlements._sum.netSettlementAmount || 0,
-        pendingSettlements._sum.netSettlementAmount || 0,
+        TaxMath.toNumber(pendingSettlements._sum.netSettlementAmount),
+        TaxMath.toNumber(pendingSettlements._sum.netSettlementAmount),
         'REAL_TIME'
       ),
       completedSettlement: ComparisonService.compare(
-        completedSettlements._sum.netSettlementAmount || 0,
-        completedSettlements._sum.netSettlementAmount || 0,
+        TaxMath.toNumber(completedSettlements._sum.netSettlementAmount),
+        TaxMath.toNumber(completedSettlements._sum.netSettlementAmount),
         'REAL_TIME'
       ),
-      refundAmount: ComparisonService.compare(curRefundAmount, prevRefundAmount, 'REAL_TIME', curRefunded),
-      taxAmount: ComparisonService.compare(curTax, prevTax, 'REAL_TIME', curTotalOrders),
+      refundAmount: ComparisonService.compare(TaxMath.toNumber(curRefundAmount), TaxMath.toNumber(prevRefundAmount), 'REAL_TIME', curRefunded),
+      taxAmount: ComparisonService.compare(TaxMath.toNumber(curTax), TaxMath.toNumber(prevTax), 'REAL_TIME', curTotalOrders),
       currency: 'YER',
       freshness: 'REAL_TIME',
       generatedAt: new Date().toISOString(),
@@ -316,43 +317,53 @@ export class KPIService {
       }),
     ]);
 
-    const curGmv = curOrdersAgg._sum.total || 0;
-    const prevGmv = prevOrdersAgg._sum.total || 0;
-    const curRefund = curRefundAgg._sum.approvedAmount || 0;
-    const prevRefund = prevRefundAgg._sum.approvedAmount || 0;
-    const curNetSales = Math.max(0, curGmv - curRefund);
-    const prevNetSales = Math.max(0, prevGmv - prevRefund);
+    const curGmv = TaxMath.toDecimal(curOrdersAgg._sum.total);
+    const prevGmv = TaxMath.toDecimal(prevOrdersAgg._sum.total);
+    const curRefund = TaxMath.toDecimal(curRefundAgg._sum.approvedAmount);
+    const prevRefund = TaxMath.toDecimal(prevRefundAgg._sum.approvedAmount);
+    const curNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(curGmv, curRefund));
+    const prevNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(prevGmv, prevRefund));
 
     const curOrdersCount = curOrdersAgg._count.id || 0;
     const prevOrdersCount = prevOrdersAgg._count.id || 0;
-    const curAov = curOrdersAgg._avg.total || 0;
-    const prevAov = prevOrdersAgg._avg.total || 0;
+    const curAov = TaxMath.toNumber(curOrdersAgg._avg.total);
+    const prevAov = TaxMath.toNumber(prevOrdersAgg._avg.total);
+    const gmvComparison = ComparisonService.compare(
+      TaxMath.toNumber(curGmv),
+      TaxMath.toNumber(prevGmv),
+      'REAL_TIME',
+      curOrdersCount
+    );
 
     return {
-      gmv: ComparisonService.compare(curGmv, prevGmv, 'REAL_TIME', curOrdersCount),
-      netSales: ComparisonService.compare(curNetSales, prevNetSales, 'REAL_TIME', curOrdersCount),
+      gmv: {
+        ...gmvComparison,
+        currentValueExact: curGmv.toFixed(2),
+        previousValueExact: prevGmv.toFixed(2),
+      },
+      netSales: ComparisonService.compare(TaxMath.toNumber(curNetSales), TaxMath.toNumber(prevNetSales), 'REAL_TIME', curOrdersCount),
       totalOrders: ComparisonService.compare(curOrdersCount, prevOrdersCount, 'REAL_TIME', curOrdersCount),
       completedOrders: ComparisonService.compare(curCompletedOrders, prevCompletedOrders, 'REAL_TIME', curCompletedOrders),
       cancelledOrders: ComparisonService.compare(curCancelledOrders, prevCancelledOrders, 'REAL_TIME', curCancelledOrders),
-      refundAmount: ComparisonService.compare(curRefund, prevRefund, 'REAL_TIME'),
+      refundAmount: ComparisonService.compare(TaxMath.toNumber(curRefund), TaxMath.toNumber(prevRefund), 'REAL_TIME'),
       activeSellersCount: ComparisonService.compare(curSellersCount, prevSellersCount, 'NEAR_REAL_TIME', curSellersCount),
       activeProductsCount: ComparisonService.compare(activeProductsCount, activeProductsCount, 'NEAR_REAL_TIME', activeProductsCount),
       activeCustomersCount: ComparisonService.compare(curCustomersCount, prevCustomersCount, 'NEAR_REAL_TIME', curCustomersCount),
       aov: ComparisonService.compare(curAov, prevAov, 'REAL_TIME', curOrdersCount),
       marketplaceCommission: ComparisonService.compare(
-        curCommissionAgg._sum.commissionAmount || 0,
-        prevCommissionAgg._sum.commissionAmount || 0,
+        TaxMath.toNumber(curCommissionAgg._sum.commissionAmount),
+        TaxMath.toNumber(prevCommissionAgg._sum.commissionAmount),
         'REAL_TIME',
         curOrdersCount
       ),
       settlementVolume: ComparisonService.compare(
-        curSettlementAgg._sum.netSettlementAmount || 0,
-        prevSettlementAgg._sum.netSettlementAmount || 0,
+        TaxMath.toNumber(curSettlementAgg._sum.netSettlementAmount),
+        TaxMath.toNumber(prevSettlementAgg._sum.netSettlementAmount),
         'REAL_TIME'
       ),
       taxVolume: ComparisonService.compare(
-        curTaxAgg._sum.taxAmount || 0,
-        prevTaxAgg._sum.taxAmount || 0,
+        TaxMath.toNumber(curTaxAgg._sum.taxAmount),
+        TaxMath.toNumber(prevTaxAgg._sum.taxAmount),
         'REAL_TIME',
         curOrdersCount
       ),

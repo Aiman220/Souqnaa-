@@ -11,6 +11,7 @@ import {
   ShippingFundingBreakdown,
 } from '../universal-shipping-promotion.types';
 import { ShippingFundingEngine } from './shipping-funding.engine';
+import { TaxMath } from '../../tax/tax.math';
 
 export class ShippingPromotionStackingEngine {
   /**
@@ -129,17 +130,23 @@ export class ShippingPromotionStackingEngine {
 
         for (const promo of eligiblePromotions) {
           const promoDiscount = promo.calculation?.shippingPromotionDiscount ?? 0;
-          if (totalDiscount + promoDiscount <= originalShippingAmount) {
-            totalDiscount += promoDiscount;
-            totalPlatformSubsidy += promo.calculation?.platformShippingSubsidy ?? 0;
-            totalSellerContribution += promo.calculation?.sellerShippingContribution ?? 0;
+          if (TaxMath.add(totalDiscount, promoDiscount) <= originalShippingAmount) {
+            totalDiscount = TaxMath.add(totalDiscount, promoDiscount);
+            totalPlatformSubsidy = TaxMath.add(
+              totalPlatformSubsidy,
+              promo.calculation?.platformShippingSubsidy ?? 0
+            );
+            totalSellerContribution = TaxMath.add(
+              totalSellerContribution,
+              promo.calculation?.sellerShippingContribution ?? 0
+            );
             applied.push(promo);
           } else {
             // Can partially take or reject
-            const remainingAllowed = originalShippingAmount - totalDiscount;
+            const remainingAllowed = TaxMath.subtract(originalShippingAmount, totalDiscount);
             if (remainingAllowed > 0) {
-              totalDiscount += remainingAllowed;
-              totalPlatformSubsidy += remainingAllowed; // Default to platform remainder
+              totalDiscount = TaxMath.add(totalDiscount, remainingAllowed);
+              totalPlatformSubsidy = TaxMath.add(totalPlatformSubsidy, remainingAllowed); // Default to platform remainder
               applied.push(promo);
             } else {
               rejected.push({
@@ -151,7 +158,9 @@ export class ShippingPromotionStackingEngine {
           }
         }
 
-        const customerShippingCharge = Math.max(0, originalShippingAmount - totalDiscount);
+        const customerShippingCharge = TaxMath.nonNegative(
+          TaxMath.subtractExact(originalShippingAmount, totalDiscount)
+        );
         const aggregateCalculation: ShippingFundingBreakdown = {
           originalShippingAmount,
           customerShippingCharge,

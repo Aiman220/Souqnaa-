@@ -10,6 +10,7 @@ import {
   CoinBalanceSummary,
 } from '../rewards.types';
 import { RewardsConfigService } from './rewards-config.service';
+import { TaxMath } from '../../tax/tax.math';
 
 export interface CreditCoinsParams {
   customerId: string;
@@ -166,8 +167,9 @@ export class RewardsLedgerService {
     const canCheckInToday = account.lastCheckInDate !== todayStr;
 
     // Currency equivalent in YER (redemptionRatio: e.g. 100 coins = 1 YER)
-    const currencyEquivalent = parseFloat(
-      (authoritativeBalance / (rules.redemptionRatio || 100)).toFixed(2)
+    const currencyEquivalent = TaxMath.divide(
+      authoritativeBalance,
+      rules.redemptionRatio || 100
     );
 
     return {

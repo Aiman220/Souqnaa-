@@ -2,6 +2,7 @@ import { prisma } from '../../../database/prisma';
 import { CandidateProduct, ScoredCandidate, RecommendationContext, RecommendationExplanation } from '../types/recommendation.types';
 import { recommendationConfigManager } from '../config/recommendation.config';
 import { featureStoreService } from './feature-store.service';
+import { TaxMath } from '../../tax/tax.math';
 
 export class RecommendationRankerV2 {
   /**
@@ -116,12 +117,13 @@ export class RecommendationRankerV2 {
       // 10. Price Relevance Score [0, 1]
       let priceRelevanceScore = 0.5;
       if (profile?.preferredPriceMin !== undefined && profile?.preferredPriceMax !== undefined) {
-        if (product.price >= profile.preferredPriceMin && product.price <= profile.preferredPriceMax) {
+        const productPrice = TaxMath.toNumber(product.price);
+        if (productPrice >= profile.preferredPriceMin && productPrice <= profile.preferredPriceMax) {
           priceRelevanceScore = 1.0;
         } else {
           const dist = Math.min(
-            Math.abs(product.price - profile.preferredPriceMin),
-            Math.abs(product.price - profile.preferredPriceMax)
+            Math.abs(productPrice - profile.preferredPriceMin),
+            Math.abs(productPrice - profile.preferredPriceMax)
           );
           priceRelevanceScore = Math.max(0.1, 1.0 - dist / 5000);
         }

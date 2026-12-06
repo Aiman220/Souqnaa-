@@ -1,9 +1,11 @@
 import crypto from 'crypto';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../database/prisma';
 import { config } from '../../config';
 import { AppError } from '../../middleware/error.middleware';
 import { deliveryQuoteService } from '../../services/delivery/delivery-quote.service';
 import { supportedAreasService } from '../locations/supported-areas.service';
+import { TaxMath } from '../tax/tax.math';
 import {
   GuestSessionInfo,
   GuestCartValidationRequest,
@@ -57,7 +59,8 @@ export class GuestService {
     let outOfStock = false;
 
     const storeMap: Record<string, GuestStoreGroup> = {};
-    let subtotal = 0;
+    const storeSubtotals = new Map<string, Prisma.Decimal>();
+    let subtotal = new Prisma.Decimal(0);
     let totalItemCount = 0;
     const now = new Date();
 
@@ -122,7 +125,7 @@ export class GuestService {
       }
 
       // Authoritative Price Check
-      let unitPrice = variant ? variant.price : product.price;
+      let unitPrice = TaxMath.toDecimal(variant ? variant.price : product.price);
       let compareAtPrice = variant ? variant.compareAtPrice : product.compareAtPrice;
       let isFlashSaleActive = false;
 
@@ -142,20 +145,25 @@ export class GuestService {
       });
 
       if (activeFlashSaleItem) {
-        unitPrice = activeFlashSaleItem.flashSalePrice;
+        unitPrice = TaxMath.toDecimal(activeFlashSaleItem.flashSalePrice);
         compareAtPrice = activeFlashSaleItem.originalPrice;
         isFlashSaleActive = true;
       }
 
       // Check if price changed from last known local price
-      if (item.lastKnownPrice !== undefined && item.lastKnownPrice !== null && Math.abs(item.lastKnownPrice - unitPrice) > 0.01) {
+      if (
+        item.lastKnownPrice !== undefined &&
+        item.lastKnownPrice !== null &&
+        Number.isFinite(Number(item.lastKnownPrice)) &&
+        TaxMath.subtractExact(item.lastKnownPrice, unitPrice).abs().gt(0.01)
+      ) {
         const pName = product.nameAr || product.nameEn;
-        warnings.push(`تغير سعر المنتج "${pName}" من ${item.lastKnownPrice} إلى ${unitPrice} ${config.marketplace.currency}`);
+        warnings.push(`تغير سعر المنتج "${pName}" من ${item.lastKnownPrice} إلى ${TaxMath.toNumber(unitPrice)} ${config.marketplace.currency}`);
         priceChanged = true;
       }
 
-      const itemTotal = unitPrice * effectiveQuantity;
-      subtotal += itemTotal;
+      const itemTotal = TaxMath.multiplyExact(unitPrice, effectiveQuantity);
+      subtotal = TaxMath.addExact(subtotal, itemTotal);
       totalItemCount += effectiveQuantity;
 
       const storeId = product.storeId;
@@ -186,10 +194,10 @@ export class GuestService {
         productName: product.nameEn,
         productNameAr: product.nameAr,
         image: primaryImg,
-        unitPrice,
-        compareAtPrice,
+        unitPrice: TaxMath.toNumber(unitPrice),
+        compareAtPrice: compareAtPrice !== null && compareAtPrice !== undefined ? TaxMath.toNumber(compareAtPrice) : null,
         quantity: effectiveQuantity,
-        itemTotal,
+        itemTotal: TaxMath.toNumber(itemTotal),
         isAvailable: true,
         stock: availableStock,
         isFlashSale: isFlashSaleActive,
@@ -197,11 +205,13 @@ export class GuestService {
       };
 
       storeMap[storeId].items.push(itemOutput);
-      storeMap[storeId].subtotal += itemTotal;
+      const nextStoreSubtotal = TaxMath.addExact(storeSubtotals.get(storeId) ?? 0, itemTotal);
+      storeSubtotals.set(storeId, nextStoreSubtotal);
+      storeMap[storeId].subtotal = TaxMath.toNumber(nextStoreSubtotal);
     }
 
     // Coupon / Voucher evaluation
-    let discountAmount = 0;
+    let discountAmount = new Prisma.Decimal(0);
     let appliedCoupon: string | null = null;
 
     if (couponCode && couponCode.trim().length > 0) {
@@ -212,17 +222,18 @@ export class GuestService {
 
       if (!coupon || !coupon.isActive || coupon.validUntil < now) {
         warnings.push(`كوبون الخصم "${codeUpper}" غير صالح أو منتهي الصلاحية`);
-      } else if (coupon.minOrderValue && subtotal < coupon.minOrderValue) {
+      } else if (coupon.minOrderValue && subtotal.lt(TaxMath.toDecimal(coupon.minOrderValue))) {
         warnings.push(`كوبون الخصم يتطلب حداً أدنى للطلب ${coupon.minOrderValue} ${config.marketplace.currency}`);
       } else {
         appliedCoupon = coupon.code;
         if (coupon.discountType === 'PERCENTAGE') {
-          discountAmount = (subtotal * coupon.discountValue) / 100;
-          if (coupon.maxDiscount && discountAmount > coupon.maxDiscount) {
-            discountAmount = coupon.maxDiscount;
+          discountAmount = TaxMath.divideExact(TaxMath.multiplyExact(subtotal, coupon.discountValue, 4), 100);
+          if (coupon.maxDiscount && discountAmount.gt(TaxMath.toDecimal(coupon.maxDiscount))) {
+            discountAmount = TaxMath.toDecimal(coupon.maxDiscount);
           }
         } else {
-          discountAmount = Math.min(coupon.discountValue, subtotal);
+          const fixedDiscount = TaxMath.toDecimal(coupon.discountValue);
+          discountAmount = fixedDiscount.lt(subtotal) ? fixedDiscount : subtotal;
         }
       }
     }
@@ -232,9 +243,9 @@ export class GuestService {
       cartId: 'guest-cart',
       stores: Object.values(storeMap),
       itemCount: totalItemCount,
-      subtotal,
+      subtotal: TaxMath.toNumber(subtotal),
       couponCode: appliedCoupon,
-      discountAmount,
+      discountAmount: TaxMath.toNumber(discountAmount),
       currency: config.marketplace.currency,
       warnings,
       priceChanged,
@@ -266,17 +277,21 @@ export class GuestService {
       if (!product) continue;
 
       const variant = item.variantId ? product.variants.find(v => v.id === item.variantId) : null;
-      const currentPrice = variant ? variant.price : product.price;
+      const currentPrice = TaxMath.toDecimal(variant ? variant.price : product.price);
       const compareAtPrice = variant ? variant.compareAtPrice : product.compareAtPrice;
-      const addedPrice = item.addedPrice && item.addedPrice > 0 ? item.addedPrice : currentPrice;
+      const addedPrice = item.addedPrice && Number.isFinite(Number(item.addedPrice)) && Number(item.addedPrice) > 0
+        ? TaxMath.toDecimal(item.addedPrice)
+        : currentPrice;
 
       const availableStock = variant
         ? variant.stockQuantity
         : (product.inventory ? Math.max(0, product.inventory.quantity - (product.inventory.reserved || 0)) : 0);
 
-      const isPriceDropped = addedPrice > currentPrice;
-      const priceDropAmount = isPriceDropped ? addedPrice - currentPrice : 0;
-      const priceDropPercentage = isPriceDropped && addedPrice > 0 ? Math.round((priceDropAmount / addedPrice) * 100) : 0;
+      const isPriceDropped = addedPrice.gt(currentPrice);
+      const priceDropAmount = isPriceDropped ? TaxMath.subtractExact(addedPrice, currentPrice) : new Prisma.Decimal(0);
+      const priceDropPercentage = isPriceDropped && addedPrice.gt(0)
+        ? Math.round(TaxMath.multiply(TaxMath.divideExact(priceDropAmount, addedPrice, 6), 100))
+        : 0;
 
       validatedItems.push({
         productId: product.id,
@@ -286,12 +301,12 @@ export class GuestService {
         storeId: product.store.id,
         storeName: product.store.name,
         image: product.images.length > 0 ? product.images[0].url : null,
-        currentPrice,
-        compareAtPrice,
+        currentPrice: TaxMath.toNumber(currentPrice),
+        compareAtPrice: compareAtPrice !== null && compareAtPrice !== undefined ? TaxMath.toNumber(compareAtPrice) : null,
         isInStock: availableStock > 0,
         availableStock,
         isPriceDropped,
-        priceDropAmount,
+        priceDropAmount: TaxMath.toNumber(priceDropAmount),
         priceDropPercentage,
         currency: config.marketplace.currency,
       });
@@ -452,26 +467,31 @@ export class GuestService {
       );
     }
 
-    const totalCalculatedFee = isDigitalOnly ? 0 : (deliveryQuote.totalDeliveryFee ?? 0);
+    const totalCalculatedFee = isDigitalOnly ? new Prisma.Decimal(0) : TaxMath.toDecimal(deliveryQuote.totalDeliveryFee);
 
     // Check Mega Campaign / Free Delivery threshold & platform subsidy (§18)
-    let deliverySubsidy = 0;
-    let deliveryDiscount = 0;
+    let deliverySubsidy = new Prisma.Decimal(0);
+    let deliveryDiscount = new Prisma.Decimal(0);
     let fundingSource: 'PLATFORM' | 'SELLER' | 'CUSTOMER' = 'CUSTOMER';
 
     if (
       !isDigitalOnly &&
       !deliveryQuote.isHeavyDelivery &&
-      totalCalculatedFee > 0 &&
-      cartValidation.subtotal >= config.marketplace.freeDeliveryThreshold
+      totalCalculatedFee.gt(0) &&
+      TaxMath.toDecimal(cartValidation.subtotal).gte(TaxMath.toDecimal(config.marketplace.freeDeliveryThreshold))
     ) {
       deliverySubsidy = totalCalculatedFee;
       deliveryDiscount = totalCalculatedFee;
       fundingSource = 'PLATFORM';
     }
 
-    const customerDeliveryCharge = Math.max(0, totalCalculatedFee - deliverySubsidy);
-    const finalTotal = Math.max(0, cartValidation.subtotal - cartValidation.discountAmount + customerDeliveryCharge);
+    const customerDeliveryCharge = TaxMath.nonNegativeExact(TaxMath.subtractExact(totalCalculatedFee, deliverySubsidy));
+    const finalTotal = TaxMath.nonNegativeExact(
+      TaxMath.addExact(
+        TaxMath.subtractExact(cartValidation.subtotal, cartValidation.discountAmount),
+        customerDeliveryCharge
+      )
+    );
 
     // Available Payment methods
     const availablePaymentMethods = [
@@ -514,12 +534,12 @@ export class GuestService {
       financials: {
         subtotal: cartValidation.subtotal,
         discountAmount: cartValidation.discountAmount,
-        calculatedDeliveryFee: totalCalculatedFee,
-        deliveryDiscount,
-        deliverySubsidy,
-        customerDeliveryCharge,
+        calculatedDeliveryFee: TaxMath.toNumber(totalCalculatedFee),
+        deliveryDiscount: TaxMath.toNumber(deliveryDiscount),
+        deliverySubsidy: TaxMath.toNumber(deliverySubsidy),
+        customerDeliveryCharge: TaxMath.toNumber(customerDeliveryCharge),
         fundingSource,
-        total: finalTotal,
+        total: TaxMath.toNumber(finalTotal),
         currency: config.marketplace.currency,
       },
       warnings,
@@ -656,7 +676,7 @@ export class GuestService {
             wishlistId: userWishlist.id,
             productId: product.id,
             variantId: variant?.id || null,
-            addedPrice: wItem.addedPrice || currentPrice,
+            addedPrice: wItem.addedPrice && Number.isFinite(Number(wItem.addedPrice)) ? TaxMath.toDecimal(wItem.addedPrice) : currentPrice,
             currentPrice,
             priceCurrency: config.marketplace.currency,
           },

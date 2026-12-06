@@ -1,5 +1,6 @@
 import { prisma } from '../../database/prisma';
 import { WishlistService } from './wishlist.service';
+import { TaxMath } from '../tax/tax.math';
 
 /**
  * Self-contained automated verification test suite for سوقناا Wishlist System
@@ -62,7 +63,7 @@ async function runWishlistTests() {
       alertPreferences: { priceDrop: true, backInStock: true },
     });
     assert(addedItem !== null && addedItem.productId === testProduct.id, 'Item added to wishlist with authoritative snapshot price');
-    assert(addedItem.addedPrice === testProduct.price, 'Snapshot addedPrice matches authoritative product price');
+    assert(TaxMath.toDecimal(addedItem.addedPrice).equals(TaxMath.toDecimal(testProduct.price)), 'Snapshot addedPrice matches authoritative product price');
 
     // ── Test 2: Duplicate Protection ──────────────────────────────────────────
     console.log('\n--- 2. Duplicate Protection ---');
@@ -93,7 +94,7 @@ async function runWishlistTests() {
     // Simulate a price drop: set addedPrice higher than current price
     await prisma.wishlistItem.update({
       where: { id: addedItem.id },
-      data: { addedPrice: testProduct.price + 50 },
+      data: { addedPrice: TaxMath.addExact(testProduct.price, 50) },
     });
 
     const wishlistQuery = await WishlistService.getWishlist(testUser.id, {
@@ -148,7 +149,7 @@ async function runWishlistTests() {
     await prisma.wishlistAlert.deleteMany({ where: { wishlistItemId: itemForAlert.id } });
     await prisma.wishlistItem.update({
       where: { id: itemForAlert.id },
-      data: { addedPrice: testProduct.price * 1.25, currentPrice: testProduct.price, lastNotifiedPrice: null },
+      data: { addedPrice: TaxMath.multiplyExact(testProduct.price, 1.25), currentPrice: testProduct.price, lastNotifiedPrice: null },
     });
 
     const alertResult = await WishlistService.evaluatePriceDrops({

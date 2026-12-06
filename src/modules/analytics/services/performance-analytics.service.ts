@@ -1,5 +1,7 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../../database/prisma';
 import { DateRange } from '../types/analytics.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export interface SellerPerformanceRow {
   sellerId: string;
@@ -80,33 +82,34 @@ export class PerformanceAnalyticsService {
       if (r.sellerId) refundCounts.set(r.sellerId, (refundCounts.get(r.sellerId) || 0) + 1);
     }
 
-    const settlementVolumeMap = new Map<string, number>();
+    const settlementVolumeMap = new Map<string, Prisma.Decimal>();
     for (const s of settlements) {
-      settlementVolumeMap.set(s.sellerId, (settlementVolumeMap.get(s.sellerId) || 0) + (s.netSettlementAmount || 0));
+      const prev = settlementVolumeMap.get(s.sellerId) ?? new Prisma.Decimal(0);
+      settlementVolumeMap.set(s.sellerId, TaxMath.addExact(prev, s.netSettlementAmount));
     }
 
     const sellerAggMap = new Map<string, {
-      grossSales: number;
+      grossSales: Prisma.Decimal;
       orders: number;
       units: number;
-      commission: number;
+      commission: Prisma.Decimal;
       delivered: number;
       cancelled: number;
     }>();
 
     for (const so of sellerOrders) {
       const cur = sellerAggMap.get(so.sellerId) || {
-        grossSales: 0,
+        grossSales: new Prisma.Decimal(0),
         orders: 0,
         units: 0,
-        commission: 0,
+        commission: new Prisma.Decimal(0),
         delivered: 0,
         cancelled: 0,
       };
 
-      cur.grossSales += so.subtotal || 0;
+      cur.grossSales = TaxMath.addExact(cur.grossSales, so.subtotal);
       cur.orders += 1;
-      cur.commission += so.commissionAmount || 0;
+      cur.commission = TaxMath.addExact(cur.commission, so.commissionAmount);
       cur.units += so.items.reduce((s, it) => s + (it.quantity || 0), 0);
 
       const st = String(so.status);
@@ -120,10 +123,10 @@ export class PerformanceAnalyticsService {
 
     for (const s of sellers) {
       const stats = sellerAggMap.get(s.id) || {
-        grossSales: 0,
+        grossSales: new Prisma.Decimal(0),
         orders: 0,
         units: 0,
-        commission: 0,
+        commission: new Prisma.Decimal(0),
         delivered: 0,
         cancelled: 0,
       };
@@ -131,13 +134,13 @@ export class PerformanceAnalyticsService {
       const grossSales = stats.grossSales;
       const totalOrders = stats.orders;
       const unitsSold = stats.units;
-      const aov = totalOrders > 0 ? grossSales / totalOrders : 0;
+      const aov = totalOrders > 0 ? TaxMath.divide(grossSales, totalOrders) : 0;
       const cancellationRate = totalOrders > 0 ? Number(((stats.cancelled / totalOrders) * 100).toFixed(1)) : 0;
       const refundCount = refundCounts.get(s.id) || 0;
       const refundRate = totalOrders > 0 ? Number(((refundCount / totalOrders) * 100).toFixed(1)) : 0;
       const fulfillmentRate = totalOrders > 0 ? Number(((stats.delivered / totalOrders) * 100).toFixed(1)) : 0;
       const customerRating = s.stores?.[0]?.rating || 5.0;
-      const settlementVolume = settlementVolumeMap.get(s.id) || 0;
+      const settlementVolume = settlementVolumeMap.get(s.id) ?? new Prisma.Decimal(0);
 
       const storeName = s.stores?.[0]?.name || 'متجر غير معنون';
       const ownerName = `${s.user?.firstName || ''} ${s.user?.lastName || ''}`.trim() || 'تاجر';
@@ -146,19 +149,19 @@ export class PerformanceAnalyticsService {
         sellerId: s.id,
         storeName,
         ownerName,
-        grossSales: Number(grossSales.toFixed(2)),
+        grossSales: TaxMath.toNumber(grossSales),
         totalOrders,
         ordersCount: totalOrders,
         unitsSold,
-        aov: Number(aov.toFixed(2)),
+        aov,
         cancellationRate,
         refundRate,
         customerRating,
         averageRating: customerRating,
         fulfillmentRate,
-        commissionGenerated: Number(stats.commission.toFixed(2)),
-        commissionAmount: Number(stats.commission.toFixed(2)),
-        settlementVolume: Number(settlementVolume.toFixed(2)),
+        commissionGenerated: TaxMath.toNumber(stats.commission),
+        commissionAmount: TaxMath.toNumber(stats.commission),
+        settlementVolume: TaxMath.toNumber(settlementVolume),
       });
     }
 

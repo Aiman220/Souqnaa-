@@ -68,8 +68,8 @@ export class CustomerWalletService {
       currency: account.currency,
       availableBalance: account.availableBalance,
       pendingBalance: account.pendingBalance,
-      totalCredits: totalCredits.toNumber(),
-      totalDebits: totalDebits.toNumber(),
+      totalCredits: TaxMath.toNumber(totalCredits),
+      totalDebits: TaxMath.toNumber(totalDebits),
       ledgerBalanceExact: ledgerBalance.toString(),
       balanceDifferenceExact: balanceDifference.toString(),
       totalTransactions,
@@ -271,7 +271,16 @@ export class CustomerWalletService {
         SELECT "id" FROM "WalletAccount" WHERE "id" = ${targetAccount.id} FOR UPDATE
       `;
       const lockedAccount = await tx.walletAccount.findUnique({ where: { id: targetAccount.id } });
-      if (!lockedAccount || !Number.isFinite(lockedAccount.availableBalance) || lockedAccount.availableBalance < 0) {
+      let balanceBefore: Prisma.Decimal;
+      try {
+        if (!lockedAccount || lockedAccount.availableBalance === null || lockedAccount.availableBalance === undefined) {
+          throw new Error('missing');
+        }
+        balanceBefore = TaxMath.toDecimal(lockedAccount.availableBalance);
+      } catch {
+        throw new AppError('رصيد محفظة العميل غير صالح؛ أوقف الاسترداد للمطابقة.', 409, 'WALLET_BALANCE_INVALID');
+      }
+      if (balanceBefore.isNegative()) {
         throw new AppError('رصيد محفظة العميل غير صالح؛ أوقف الاسترداد للمطابقة.', 409, 'WALLET_BALANCE_INVALID');
       }
 
@@ -292,11 +301,7 @@ export class CustomerWalletService {
         };
       }
 
-      const balanceBefore = lockedAccount.availableBalance;
-      const balanceAfter = new Prisma.Decimal(balanceBefore.toString())
-        .plus(new Prisma.Decimal(amount.toString()))
-        .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
-        .toNumber();
+      const balanceAfter = TaxMath.addExact(balanceBefore, amount);
       const refNumber = `WTX-REF-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
 
       // 3. Create Immutable Ledger Entry
@@ -386,23 +391,31 @@ export class CustomerWalletService {
         SELECT "id" FROM "WalletAccount" WHERE "id" = ${existingAccount.id} FOR UPDATE
       `;
       const account = await tx.walletAccount.findUnique({ where: { id: existingAccount.id } });
-      if (!account || !Number.isFinite(account.availableBalance) || account.availableBalance < 0) {
+      let currentAmount: Prisma.Decimal;
+      try {
+        if (!account || account.availableBalance === null || account.availableBalance === undefined) {
+          throw new Error('missing');
+        }
+        currentAmount = TaxMath.toDecimal(account.availableBalance);
+      } catch {
+        throw new AppError('رصيد المحفظة غير صالح؛ أوقف التسوية للمطابقة.', 409, 'WALLET_BALANCE_INVALID');
+      }
+      if (currentAmount.isNegative()) {
         throw new AppError('رصيد المحفظة غير صالح؛ أوقف التسوية للمطابقة.', 409, 'WALLET_BALANCE_INVALID');
       }
 
-      if (direction === 'DEBIT' && account.availableBalance < amount) {
+      const adjustmentAmount = TaxMath.toDecimal(amount);
+      if (direction === 'DEBIT' && currentAmount.lessThan(adjustmentAmount)) {
         throw new AppError(
-          `رصيد المحفظة الحالي (${account.availableBalance} ${account.currency}) غير كافٍ لخصم مبلغ (${amount} ${account.currency})`,
+          `رصيد المحفظة الحالي (${currentAmount.toFixed(2)} ${account.currency}) غير كافٍ لخصم مبلغ (${adjustmentAmount.toFixed(2)} ${account.currency})`,
           400
         );
       }
 
-      const balanceBefore = account.availableBalance;
-      const currentAmount = new Prisma.Decimal(balanceBefore.toString());
-      const adjustmentAmount = new Prisma.Decimal(amount.toString());
-      const balanceAfter = (direction === 'CREDIT'
-        ? currentAmount.plus(adjustmentAmount)
-        : currentAmount.minus(adjustmentAmount)).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toNumber();
+      const balanceBefore = currentAmount;
+      const balanceAfter = direction === 'CREDIT'
+        ? TaxMath.addExact(currentAmount, adjustmentAmount)
+        : TaxMath.subtractExact(currentAmount, adjustmentAmount);
       const txType = direction === 'CREDIT' ? WalletTxType.ADJUSTMENT_CREDIT : WalletTxType.ADJUSTMENT_DEBIT;
       const refNumber = `WTX-ADJ-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
 
@@ -482,8 +495,8 @@ export class CustomerWalletService {
     return await prisma.$transaction(async (tx) => {
       const account = await tx.walletAccount.findUnique({ where: { userId } });
       if (!account) throw new AppError('لم يتم العثور على حساب المحفظة', 404);
-      const effectiveAvailable = TaxMath.subtract(account.availableBalance, account.pendingBalance);
-      if (amount > effectiveAvailable) throw new AppError(`الرصيد المتاح للسحب (${effectiveAvailable.toFixed(0)} ر.ي) غير كافٍ`, 400);
+      const effectiveAvailable = TaxMath.subtractExact(account.availableBalance, account.pendingBalance);
+      if (TaxMath.toDecimal(amount).greaterThan(effectiveAvailable)) throw new AppError(`الرصيد المتاح للسحب (${effectiveAvailable.toFixed(0)} ر.ي) غير كافٍ`, 400);
       const savedWallet = await tx.customerSavedWallet.findFirst({ where: { id: savedWalletId, userId } });
       if (!savedWallet) throw new AppError('المحفظة الرقمية المحددة غير موجودة أو لا تخصك', 404);
       if (!savedWallet.walletNumberFull) throw new AppError('يرجى حذف هذه المحفظة وإعادة إضافتها لتفعيل السحب', 400);
@@ -568,8 +581,8 @@ export class CustomerWalletService {
         throw new AppError('الرصيد المحجوز غير كافٍ لإتمام طلب السحب.', 409, 'INSUFFICIENT_WALLET_BALANCE');
       }
       const accountId = accountRows[0].id as string;
-      const balanceAfter = Number(accountRows[0].availableBalance);
-      const balanceBefore = TaxMath.add(balanceAfter, wr.amount);
+      const balanceAfter = TaxMath.toDecimal(accountRows[0].availableBalance);
+      const balanceBefore = TaxMath.addExact(balanceAfter, wr.amount);
       await tx.walletLedgerEntry.create({
         data: {
           walletAccountId: accountId, type: WalletTxType.WITHDRAWAL_COMPLETED, direction: 'DEBIT',
@@ -592,7 +605,7 @@ export class CustomerWalletService {
           NotificationEventFactory.walletEvent({
             eventType: 'WITHDRAWAL_COMPLETED',
             recipientId: wr.userId,
-            amount: wr.amount,
+            amount: TaxMath.toNumber(wr.amount),
             currency: wr.currency,
             referenceId: wr.id,
             description: `تم تحويل ${wr.amount} ${wr.currency} إلى محفظة ${wr.walletProvider}`,
@@ -639,7 +652,7 @@ export class CustomerWalletService {
           NotificationEventFactory.walletEvent({
             eventType: 'WITHDRAWAL_REJECTED',
             recipientId: wr.userId,
-            amount: wr.amount,
+            amount: TaxMath.toNumber(wr.amount),
             currency: wr.currency,
             referenceId: wr.id,
             description: reason,
@@ -672,10 +685,12 @@ export class CustomerWalletService {
 
     const runner = async (tx: any) => {
       const account = await this.getOrCreateAccount(customerId, tx);
+      const availableForOrder = TaxMath.subtractExact(account.availableBalance, account.pendingBalance);
+      const debitAmountDec = TaxMath.toDecimal(amount);
 
-      if (account.availableBalance - account.pendingBalance < amount) {
+      if (availableForOrder.lessThan(debitAmountDec)) {
         throw new AppError(
-          `رصيد محفظتك المتاح للسحب والشراء (${(account.availableBalance - account.pendingBalance).toFixed(0)} ${account.currency}) غير كافٍ لإتمام الطلب بقيمة (${amount.toFixed(0)} ${currency})`,
+          `رصيد محفظتك المتاح للسحب والشراء (${availableForOrder.toFixed(0)} ${account.currency}) غير كافٍ لإتمام الطلب بقيمة (${debitAmountDec.toFixed(0)} ${currency})`,
           400
         );
       }
@@ -698,8 +713,8 @@ export class CustomerWalletService {
         };
       }
 
-      const balanceBefore = account.availableBalance;
-      const balanceAfter = TaxMath.subtract(balanceBefore, amount);
+      const balanceBefore = TaxMath.toDecimal(account.availableBalance);
+      const balanceAfter = TaxMath.subtractExact(balanceBefore, debitAmountDec);
       const refNumber = `WTX-ORD-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
 
       // 1. Create Ledger Entry
@@ -835,8 +850,8 @@ export class CustomerWalletService {
         };
       }
 
-      const balanceBefore = account.availableBalance;
-      const balanceAfter = TaxMath.add(balanceBefore, amount);
+      const balanceBefore = TaxMath.toDecimal(account.availableBalance);
+      const balanceAfter = TaxMath.addExact(balanceBefore, amount);
       const refNumber = `WTX-CRD-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
 
       // 1. Create Ledger Entry

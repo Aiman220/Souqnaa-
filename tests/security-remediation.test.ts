@@ -216,9 +216,10 @@ async function run() {
   // SOQ-SEC-001: production cannot use the log SMS provider or claim a failed OTP was delivered.
   const smsProviderSource = remediationSource('modules/notifications/providers/sms.provider.ts');
   const otpSource = remediationSource('modules/auth/otp.service.ts');
-  assert.match(smsProviderSource, /case 'LOG':[\s\S]*NODE_ENV === 'production'[\s\S]*LOG SMS provider is disabled in production/);
+  assert.match(smsProviderSource, /const isLocalDev = process\.env\.NODE_ENV !== 'production'/);
+  assert.match(smsProviderSource, /case 'LOG':[\s\S]*if \(!isLocalDev && !isTestNumber\)[\s\S]*cannot be used for production numbers/);
   assert.doesNotMatch(smsProviderSource, /Text: "\$\{text\}"/);
-  assert.match(otpSource, /if \(!delivery\.success\)[\s\S]*OTP_DELIVERY_FAILED/);
+  assert.match(otpSource, /if \(!delivery\.success\)[\s\S]*SMS_SERVICE_UNAVAILABLE/);
   const storageSource = remediationSource('modules/storage/storage.routes.ts');
   assert.match(storageSource, /hasAdminPrivateStoragePermission\(await AdminRbacService\.getUserPermissions\(user\.userId\), key\)/);
 

@@ -1,5 +1,6 @@
 import { assertIsolatedPostgresTarget, ISOLATED_TEST_DATABASE_URL } from './test-postgres-target';
 import { PrismaClient } from '@prisma/client';
+import { TaxMath } from '../src/modules/tax/tax.math';
 
 const DB_URL = ISOLATED_TEST_DATABASE_URL;
 
@@ -284,7 +285,7 @@ async function runRealPgConcurrencySuite() {
           SELECT id, "sellerPayout" FROM "SellerOrder" WHERE id = '${soId}' FOR UPDATE;
         `);
         await new Promise((r) => setTimeout(r, 120)); // hold lock
-        const newPayout = rows[0].sellerPayout - 8000;
+        const newPayout = TaxMath.subtract(rows[0].sellerPayout, 8000);
         await tx.$executeRawUnsafe(`
           UPDATE "SellerOrder" SET "sellerPayout" = ${newPayout} WHERE id = '${soId}';
         `);
@@ -311,8 +312,8 @@ async function runRealPgConcurrencySuite() {
 
     const [newPayout, settledAmount] = await Promise.all([runRefund(), runSettlement()]);
 
-    assert(newPayout === 10000, 'Refund deducted sellerPayout from 18,000 to 10,000 YER');
-    assert(settledAmount === 10000, 'Settlement worker waited for row lock and disbursed post-refund 10,000 YER (zero stale read)');
+    assert(Number(newPayout) === 10000, 'Refund deducted sellerPayout from 18,000 to 10,000 YER');
+    assert(Number(settledAmount) === 10000, 'Settlement worker waited for row lock and disbursed post-refund 10,000 YER (zero stale read)');
   });
 
   // -------------------------------------------------------------------------
@@ -434,7 +435,7 @@ async function runRealPgConcurrencySuite() {
 
     const [, finalPayout] = await Promise.all([runFailingTx(), runWaitingTx()]);
 
-    assert(finalPayout === 15000, 'PostgreSQL completely rolled back Tx 1; waiting Tx 2 observed uncorrupted 15,000 YER');
+    assert(Number(finalPayout) === 15000, 'PostgreSQL completely rolled back Tx 1; waiting Tx 2 observed uncorrupted 15,000 YER');
   });
 
   // -------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { DisputeService } from './dispute.service';
 import { DisputeStatus, RefundActorType, UserRoleType } from '@prisma/client';
+import { parseYERAmount } from '../../utils/non-negative-money.util';
 
 const router = Router();
 router.use(authenticate);
@@ -299,7 +300,7 @@ router.post('/:id/resolve', authorize(UserRoleType.ADMIN), async (req: Request, 
       adminUserId,
       decision,
       resolution,
-      refundAmount: refundAmount ? parseFloat(refundAmount) : 0,
+      refundAmount: refundAmount ? parseYERAmount(refundAmount, 'مبلغ الاسترداد') : 0,
       note,
     });
 

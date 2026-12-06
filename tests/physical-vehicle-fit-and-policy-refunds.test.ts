@@ -35,6 +35,8 @@ import {
   RefundPolicyEvaluatorService,
   APPROVED_SOUQNA_REFUND_POLICY_EXAMPLE,
 } from '../src/modules/refunds/services/refund-policy-evaluator.service';
+import { prisma } from '../src/database/prisma';
+import { redis } from '../src/database/redis';
 
 let passed = 0;
 let failed = 0;
@@ -605,11 +607,16 @@ async function runTestSuite() {
   console.log('============================================================\n');
 
   if (failed > 0) {
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-runTestSuite().catch((err) => {
-  console.error('Test execution error:', err);
-  process.exit(1);
-});
+runTestSuite()
+  .catch((err) => {
+    console.error('Test execution error:', err);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    await prisma.$disconnect().catch(() => {});
+    await redis.disconnect().catch(() => {});
+  });

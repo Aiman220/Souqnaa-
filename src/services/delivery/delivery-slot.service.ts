@@ -7,6 +7,7 @@
  */
 
 import { prisma } from '../../database/prisma';
+import { TaxMath } from '../../modules/tax/tax.math';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Types
@@ -164,7 +165,7 @@ export class DeliverySlotService {
         nameEn: slot.nameEn,
         startTime: slot.startTime,
         endTime: slot.endTime,
-        slotFee: slot.slotFee,
+        slotFee: TaxMath.toNumber(slot.slotFee),
         maxOrdersPerDay: slot.maxOrdersPerDay,
         booked,
         available,

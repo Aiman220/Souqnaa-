@@ -10,6 +10,8 @@ import { RemoteConfigService } from '../../modules/remote-config/remote-config.s
 import { config } from '../../config';
 import { deliverySlotService } from './delivery-slot.service';
 import { type HeavyProductShippingInput, type DeliverySubShipment } from './heavy-delivery.service';
+import { deliveryContextConfigService, type DeliveryContextType } from './delivery-context-config.service';
+import { TaxMath } from '../../modules/tax/tax.math';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Types
@@ -75,6 +77,9 @@ export interface QuoteRequest {
 export interface FullQuoteResponse {
   deliveryAvailable: boolean;
   reason?: string;
+  deliveryContext?: DeliveryContextType;
+  configVersion?: number;
+  quoteExpiresAt?: string;
   isDigitalOnly?: boolean;
   maxDistanceKm?: number;
   maxRadiusKm?: number;
@@ -294,6 +299,8 @@ export class DeliveryQuoteService {
     if (isDigitalOnlyOrder) {
       return {
         deliveryAvailable: true,
+        deliveryContext: 'CITY_DELIVERY',
+        configVersion: 1,
         isDigitalOnly: true,
         maxDistanceKm: 0,
         maxRadiusKm: 0,
@@ -341,7 +348,7 @@ export class DeliveryQuoteService {
           select: { id: true, nameAr: true, startTime: true, endTime: true, slotFee: true },
         });
         if (slot) {
-          slotFee = slot.slotFee;
+          slotFee = TaxMath.toNumber(slot.slotFee);
           timeSlot = slot;
         }
         if (deliveryDate) {
@@ -360,7 +367,7 @@ export class DeliveryQuoteService {
           select: { id: true, nameAr: true, startTime: true, endTime: true, slotFee: true },
         });
         if (defaultSlot) {
-          slotFee = defaultSlot.slotFee;
+          slotFee = TaxMath.toNumber(defaultSlot.slotFee);
           timeSlot = defaultSlot;
         }
       }
@@ -712,9 +719,21 @@ export class DeliveryQuoteService {
       unavailableReason = 'NO_DELIVERY_METHODS_AVAILABLE';
     }
 
+    const firstQuoteContext = sellerQuotes.find((q) => q.deliveryContext)?.deliveryContext;
+    const resolvedDeliveryContext: DeliveryContextType =
+      firstQuoteContext || (isInterGov ? 'GOVERNORATE_DELIVERY' : 'CITY_DELIVERY');
+    const resolvedConfigVersion =
+      sellerQuotes.find((q) => q.configVersion != null)?.configVersion ??
+      (await deliveryContextConfigService.getPublishedConfig()).configVersion;
+    const resolvedQuoteExpiresAt =
+      sellerQuotes.find((q) => q.quoteExpiresAt)?.quoteExpiresAt;
+
     return {
       deliveryAvailable: isAvailable,
       reason: unavailableReason,
+      deliveryContext: resolvedDeliveryContext,
+      configVersion: resolvedConfigVersion,
+      quoteExpiresAt: resolvedQuoteExpiresAt,
       maxDistanceKm: Math.max(...sellerQuotes.map((q) => q.distanceKm || 0), 0),
       sellerQuotes,
       totalDeliveryFee: multiResult.totalDeliveryFee,
@@ -834,10 +853,15 @@ export class DeliveryQuoteService {
     const effectiveFundedBy = scheduleInfo?.discountFundedBy || quote.discountFundedBy;
 
     const pricingBreakdown = {
+      deliveryContext: quote.deliveryContext || (quote.isInterGovernorate ? 'GOVERNORATE_DELIVERY' : 'CITY_DELIVERY'),
+      configVersion: quote.configVersion ?? 1,
+      quoteExpiresAt: quote.quoteExpiresAt || null,
+      pricingVersion: quote.pricingVersion,
+      shipmentClassification: quote.transportClass || (quote.isHeavyDelivery ? 'HEAVY' : 'NORMAL'),
       transportClass: quote.transportClass || (quote.isHeavyDelivery ? 'HEAVY' : 'NORMAL'),
-      vehicleCode: quote.vehicleClass || (quote.isHeavyDelivery ? 'HEAVY_TRUCK' : (quote.transportClass === 'MEDIUM' ? 'SMALL_VEHICLE' : 'MOTORCYCLE')),
-      vehicleNameAr: quote.vehicleClassNameAr || (quote.isHeavyDelivery ? 'شاحنة نقل ثقيل' : (quote.transportClass === 'MEDIUM' ? 'مركبة صغيرة / فان' : 'دراجة نارية')),
-      vehicleNameEn: quote.vehicleClassNameEn || (quote.isHeavyDelivery ? 'Heavy Truck' : (quote.transportClass === 'MEDIUM' ? 'Small Vehicle' : 'Motorcycle Delivery')),
+      vehicleCode: quote.vehicleClass || (quote.isHeavyDelivery ? 'HEAVY_TRUCK' : (quote.transportClass === 'MEDIUM' ? 'SMALL_VEHICLE' : (quote.isInterGovernorate ? 'INTERCITY_PARCEL' : 'MOTORCYCLE'))),
+      vehicleNameAr: quote.vehicleClassNameAr || (quote.isHeavyDelivery ? 'شاحنة نقل ثقيل' : (quote.transportClass === 'MEDIUM' ? 'مركبة صغيرة / فان' : (quote.isInterGovernorate ? 'طرد عادي بين المحافظات' : 'دراجة نارية'))),
+      vehicleNameEn: quote.vehicleClassNameEn || (quote.isHeavyDelivery ? 'Heavy Truck' : (quote.transportClass === 'MEDIUM' ? 'Small Vehicle' : (quote.isInterGovernorate ? 'Inter-Governorate Standard Parcel' : 'Motorcycle Delivery'))),
       tripsCount: quote.tripsCount || 1,
       utilizationPercent: quote.utilizationPercent || 0,
       palletCount: quote.palletCount || 0,

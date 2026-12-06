@@ -9,6 +9,9 @@ import { deliveryQuoteService } from '../../services/delivery/delivery-quote.ser
 import { deliverySlotService } from '../../services/delivery/delivery-slot.service';
 import { interGovernorateRouteService } from '../../services/delivery/inter-governorate-route.service';
 import { interGovernorateTrackingService } from '../../services/delivery/inter-governorate-tracking.service';
+import { deliveryContextConfigService } from '../../services/delivery/delivery-context-config.service';
+import { TaxMath } from '../tax/tax.math';
+import { parseYERAmount } from '../../utils/non-negative-money.util';
 
 const router = Router();
 
@@ -57,15 +60,21 @@ router.get('/methods', async (req: Request, res: Response, next: NextFunction) =
 /** GET /api/v1/delivery/settings */
 router.get('/settings', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const settings = await prisma.deliverySettings.findFirst();
-    ResponseUtil.success(res, settings ?? {
-      multiVendorPolicy: config.marketplace.multiVendorPolicy,
-      expressEnabled: true,
-      expressFeeFixed: config.marketplace.expressFeeFixed,
-      maxDeliveryRadiusKm: config.marketplace.maxDeliveryRadiusKm,
-      currency: config.marketplace.currency,
-      schedulingEnabled: true,
-      schedulingAdvanceDays: 7,
+    const [settings, contextConfig] = await Promise.all([
+      prisma.deliverySettings.findFirst(),
+      deliveryContextConfigService.getPublishedConfig(),
+    ]);
+    ResponseUtil.success(res, {
+      ...(settings ?? {
+        multiVendorPolicy: config.marketplace.multiVendorPolicy,
+        expressEnabled: true,
+        expressFeeFixed: config.marketplace.expressFeeFixed,
+        maxDeliveryRadiusKm: config.marketplace.maxDeliveryRadiusKm,
+        currency: config.marketplace.currency,
+        schedulingEnabled: true,
+        schedulingAdvanceDays: 7,
+      }),
+      contextConfig,
     });
   } catch (error) {
     next(error);
@@ -172,25 +181,29 @@ router.post('/calculate', async (req: Request, res: Response, next: NextFunction
       },
     });
 
-    let deliveryFee = method?.basePrice ?? config.marketplace.baseDeliveryFee;
-    const subtotal = parseFloat(String(cartSubtotal));
+    let deliveryFee = TaxMath.toDecimal(method?.basePrice ?? config.marketplace.baseDeliveryFee);
+    const subtotal = cartSubtotal !== undefined && cartSubtotal !== null && cartSubtotal !== ''
+      ? TaxMath.toDecimal(parseYERAmount(cartSubtotal, 'cartSubtotal'))
+      : TaxMath.toDecimal(0);
 
-    if (subtotal >= config.marketplace.freeDeliveryThreshold) {
-      deliveryFee = 0.0;
+    if (subtotal.gte(TaxMath.toDecimal(config.marketplace.freeDeliveryThreshold))) {
+      deliveryFee = TaxMath.toDecimal(0);
     } else if (method && method.rules.length > 0) {
       const rule = method.rules[0];
-      if (rule.freeDeliveryThreshold && subtotal >= rule.freeDeliveryThreshold) {
-        deliveryFee = 0.0;
+      if (rule.freeDeliveryThreshold && subtotal.gte(TaxMath.toDecimal(rule.freeDeliveryThreshold))) {
+        deliveryFee = TaxMath.toDecimal(0);
       } else {
-        deliveryFee = rule.fee;
+        deliveryFee = TaxMath.toDecimal(rule.fee);
       }
     }
 
+    const deliveryFeeNum = TaxMath.toNumber(deliveryFee);
+
     ResponseUtil.success(res, {
       deliveryMethod: method?.code || 'standard',
-      deliveryFee,
+      deliveryFee: deliveryFeeNum,
       currency: config.marketplace.currency,
-      isFreeDelivery: deliveryFee === 0,
+      isFreeDelivery: deliveryFeeNum === 0,
       estimatedHours: {
         min: method?.estimatedHoursMin ?? 24,
         max: method?.estimatedHoursMax ?? 48,
@@ -498,7 +511,9 @@ router.post('/quote', authenticate, async (req: Request, res: Response, next: Ne
       deliveryScheduleType,
       deliveryDate,
       deliveryTimeSlotId,
-      discountAmount: parseFloat(String(discountAmount)) || 0,
+      discountAmount: discountAmount !== undefined && discountAmount !== null && discountAmount !== ''
+        ? parseYERAmount(discountAmount, 'discountAmount')
+        : 0,
       discountFundedBy,
       destinationAreaId,
     });

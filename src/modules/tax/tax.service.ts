@@ -185,7 +185,7 @@ export class TaxEngine {
         ruleCode = rule.code;
         ruleName = rule.name;
         ruleVersion = rule.version;
-        taxRate = rule.rate;
+        taxRate = TaxMath.toNumber(rule.rate, 8);
         method = rule.calculationMethod;
         itemPriceIncludesTax = rule.priceIncludesTax || priceIncludesTax;
 
@@ -355,7 +355,7 @@ export class TaxEngine {
         );
 
     // Representative tax summary for simple client display
-    const dominantRate = itemBreakdowns.find((i) => i.taxRate > 0)?.taxRate || config.defaultRate;
+    const dominantRate = itemBreakdowns.find((i) => i.taxRate > 0)?.taxRate || TaxMath.toNumber(config.defaultRate, 8);
     const dominantName =
       itemBreakdowns.find((i) => i.ruleName)?.ruleName || 'ضريبة القيمة المضافة (VAT)';
 
@@ -398,8 +398,8 @@ export class TaxEngine {
     const authoritativeResult = await this.calculateCartTax(orderInput);
 
     if (clientTaxAmount !== undefined && clientTaxAmount !== null) {
-      const diff = Math.abs(authoritativeResult.totalTax - clientTaxAmount);
-      if (diff > 0.05) {
+      const diff = TaxMath.toDecimal(authoritativeResult.totalTax).minus(TaxMath.toDecimal(clientTaxAmount)).abs();
+      if (diff.gt(0.05)) {
         // Discrepancy beyond rounding epsilon indicates manipulation or stale cart state
         return {
           isValid: false,
@@ -531,81 +531,81 @@ export class TaxEngine {
       where: { orderId },
     });
 
-    const previouslyRefundedPerItem = new Map<string, number>();
+    const previouslyRefundedPerItem = new Map<string, Prisma.Decimal>();
     for (const record of pastRefundRecords) {
       if (record.orderItemId) {
-        const cur = previouslyRefundedPerItem.get(record.orderItemId) || 0;
+        const cur = previouslyRefundedPerItem.get(record.orderItemId) || new Prisma.Decimal(0);
         previouslyRefundedPerItem.set(
           record.orderItemId,
-          TaxMath.add(cur, record.refundedTax)
+          TaxMath.addExact(cur, record.refundedTax)
         );
       }
     }
 
     const itemResults: RefundTaxItemResult[] = [];
-    let totalItemRefundableTax = 0;
-    let totalItemRefundAmount = 0;
+    let totalItemRefundableTax = new Prisma.Decimal(0);
+    let totalItemRefundAmount = new Prisma.Decimal(0);
 
     for (const item of items) {
       const snapshot = snapshots.find((s) => s.orderItemId === item.orderItemId);
       if (!snapshot) continue;
 
-      const originalTax = TaxMath.nonNegative(snapshot.taxAmount);
-      const originalTaxable = TaxMath.nonNegative(snapshot.taxableAmount);
-      const prevRefunded = previouslyRefundedPerItem.get(item.orderItemId) || 0;
-      const remainingTax = Math.max(0, TaxMath.subtract(originalTax, prevRefunded));
+      const originalTax = TaxMath.nonNegativeExact(snapshot.taxAmount);
+      const originalTaxable = TaxMath.nonNegativeExact(snapshot.taxableAmount);
+      const prevRefunded = previouslyRefundedPerItem.get(item.orderItemId) || new Prisma.Decimal(0);
+      const remainingTax = TaxMath.nonNegativeExact(TaxMath.subtractExact(originalTax, prevRefunded));
 
       // Calculate proportional tax for the refunded portion
-      let itemTaxToRefund = 0;
-      if (originalTaxable > 0 && originalTax > 0) {
-        const ratio = Math.min(1.0, item.refundAmount / originalTaxable);
-        const calculatedTax = TaxMath.round(originalTax * ratio, RoundingStrategy.HALF_UP);
-        itemTaxToRefund = Math.min(remainingTax, calculatedTax);
+      let itemTaxToRefund = new Prisma.Decimal(0);
+      if (originalTaxable.gt(0) && originalTax.gt(0)) {
+        const rawRatio = TaxMath.toDecimal(item.refundAmount).div(originalTaxable);
+        const ratio = Prisma.Decimal.min(new Prisma.Decimal(1), rawRatio);
+        const calculatedTax = TaxMath.multiplyExact(originalTax, ratio, 2, RoundingStrategy.HALF_UP);
+        itemTaxToRefund = Prisma.Decimal.min(remainingTax, calculatedTax);
       }
 
-      totalItemRefundableTax = TaxMath.add(totalItemRefundableTax, itemTaxToRefund);
-      totalItemRefundAmount = TaxMath.add(totalItemRefundAmount, item.refundAmount);
+      totalItemRefundableTax = TaxMath.addExact(totalItemRefundableTax, itemTaxToRefund);
+      totalItemRefundAmount = TaxMath.addExact(totalItemRefundAmount, item.refundAmount);
 
       itemResults.push({
         orderItemId: item.orderItemId,
         productId: snapshot.metadata ? JSON.parse(snapshot.metadata).productId : '',
         sellerId: snapshot.sellerId || '',
-        originalTax,
-        previouslyRefundedTax: prevRefunded,
-        refundableTax: itemTaxToRefund,
-        remainingTax: TaxMath.subtract(remainingTax, itemTaxToRefund),
+        originalTax: TaxMath.toNumber(originalTax),
+        previouslyRefundedTax: TaxMath.toNumber(prevRefunded),
+        refundableTax: TaxMath.toNumber(itemTaxToRefund),
+        remainingTax: TaxMath.toNumber(TaxMath.subtractExact(remainingTax, itemTaxToRefund)),
       });
     }
 
     // Shipping tax refund handling
-    let shippingTaxRefund = 0;
-    if (refundShipping && shippingRefundAmount && shippingRefundAmount > 0) {
-      const shippingSnapshot = snapshots.find((s) => s.shippingTax > 0);
+    let shippingTaxRefund = new Prisma.Decimal(0);
+    if (refundShipping && shippingRefundAmount && TaxMath.toDecimal(shippingRefundAmount).gt(0)) {
+      const shippingSnapshot = snapshots.find((s) => TaxMath.toDecimal(s.shippingTax).gt(0));
       if (shippingSnapshot) {
         const pastShippingRefunds = pastRefundRecords
           .filter((r) => !r.orderItemId && r.calculationReference.includes('SHIPPING'))
-          .reduce((sum, r) => TaxMath.add(sum, r.refundedTax), 0);
+          .reduce((sum, r) => TaxMath.addExact(sum, r.refundedTax), new Prisma.Decimal(0));
 
-        const remainingShippingTax = Math.max(
-          0,
-          TaxMath.subtract(shippingSnapshot.shippingTax, pastShippingRefunds)
+        const remainingShippingTax = TaxMath.nonNegativeExact(
+          TaxMath.subtractExact(shippingSnapshot.shippingTax, pastShippingRefunds)
         );
 
-        shippingTaxRefund = Math.min(
-          remainingShippingTax,
+        const calculatedShippingTax = TaxMath.toDecimal(
           TaxMath.calculateExclusiveTax(shippingRefundAmount, shippingSnapshot.taxRate)
         );
+        shippingTaxRefund = Prisma.Decimal.min(remainingShippingTax, calculatedShippingTax);
       }
     }
 
-    const totalRefundableTax = TaxMath.add(totalItemRefundableTax, shippingTaxRefund);
-    const totalRefundableAmount = TaxMath.add(totalItemRefundAmount, shippingTaxRefund);
+    const totalRefundableTax = TaxMath.toNumber(TaxMath.addExact(totalItemRefundableTax, shippingTaxRefund));
+    const totalRefundableAmount = TaxMath.toNumber(TaxMath.addExact(totalItemRefundAmount, shippingTaxRefund));
 
     return {
       orderId,
       totalRefundableTax,
       totalRefundableAmount,
-      shippingTaxRefund,
+      shippingTaxRefund: TaxMath.toNumber(shippingTaxRefund),
       items: itemResults,
       calculationReference: `REFUND_TAX_CALC_${new Date().getTime()}`,
       currency: snapshots[0].currency,
@@ -1265,11 +1265,12 @@ export class TaxEngine {
         s.orderCount += 1;
       }
 
-      const ruleKey = `${snap.taxName}_${snap.taxRate}`;
+      const snapTaxRate = TaxMath.toNumber(snap.taxRate, 8);
+      const ruleKey = `${snap.taxName}_${snapTaxRate}`;
       if (!ruleSummary[ruleKey]) {
         ruleSummary[ruleKey] = {
           taxName: snap.taxName,
-          taxRate: snap.taxRate,
+          taxRate: snapTaxRate,
           totalTax: 0,
           count: 0,
         };

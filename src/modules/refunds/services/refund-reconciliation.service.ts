@@ -33,7 +33,7 @@ export class RefundReconciliationService {
     isBalanced: boolean;
     discrepancy: number;
   } {
-    const diff = Math.abs(credits - debits);
+    const diff = Math.abs(TaxMath.subtract(credits, debits));
     return {
       isBalanced: diff < 0.01,
       discrepancy: diff,
@@ -126,12 +126,13 @@ export class RefundReconciliationService {
           select: { approvedAmount: true, requestedAmount: true },
         });
 
-        const totalRefundedSum = allCompletedForOrder.reduce(
-          (sum, ref) => sum + (ref.approvedAmount ?? ref.requestedAmount),
-          0
+        const totalRefundedSum = TaxMath.sumExact(
+          allCompletedForOrder.map((ref) => ref.approvedAmount ?? ref.requestedAmount)
         );
 
-        if (totalRefundedSum > r.order.total + 0.01) {
+        if (totalRefundedSum.greaterThan(TaxMath.addExact(r.order.total, '0.01'))) {
+          const totalRefundedNum = TaxMath.toNumber(totalRefundedSum);
+          const orderTotalNum = TaxMath.toNumber(r.order.total);
           anomalies.push({
             type: 'REFUND_EXCEEDS_ORDER_TOTAL',
             severity: 'CRITICAL',
@@ -139,9 +140,9 @@ export class RefundReconciliationService {
             refundNumber: r.refundNumber,
             orderId: r.orderId,
             orderNumber: r.order.orderNumber,
-            descriptionAr: `إجمالي المبالغ المستردة (${totalRefundedSum}) يتجاوز إجمالي قيمة الطلب الأصلية (${r.order.total})`,
-            descriptionEn: `Total refunded amount (${totalRefundedSum}) exceeds captured order total (${r.order.total})`,
-            details: { totalRefundedSum, orderTotal: r.order.total },
+            descriptionAr: `إجمالي المبالغ المستردة (${totalRefundedNum}) يتجاوز إجمالي قيمة الطلب الأصلية (${orderTotalNum})`,
+            descriptionEn: `Total refunded amount (${totalRefundedNum}) exceeds captured order total (${orderTotalNum})`,
+            details: { totalRefundedSum: totalRefundedNum, orderTotal: orderTotalNum },
           });
         }
       }
@@ -187,16 +188,16 @@ export class RefundReconciliationService {
     });
 
     for (const out of allOutstandings) {
-      const expectedRemaining = Math.max(0, TaxMath.subtract(out.amount, out.paidAmount));
-      const actualRemaining = TaxMath.round(out.remainingAmount);
-      if (Math.abs(expectedRemaining - actualRemaining) > 0.05) {
+      const expectedRemaining = TaxMath.nonNegativeExact(TaxMath.subtractExact(out.amount, out.paidAmount));
+      const actualRemaining = TaxMath.toDecimal(out.remainingAmount);
+      if (expectedRemaining.minus(actualRemaining).abs().greaterThan('0.05')) {
         anomalies.push({
           type: 'SELLER_DEBT_INVARIANT_VIOLATION',
           severity: 'HIGH',
           sellerId: out.sellerId,
           descriptionAr: `خلل في معادلة المديونية للمطالبة [${out.id}]: الأصل (${out.amount}) - المسدد (${out.paidAmount}) لا يساوي المتبقي (${out.remainingAmount})`,
           descriptionEn: `Mathematical debt conservation violated in liability record [${out.id}]`,
-          details: { id: out.id, amount: out.amount, paidAmount: out.paidAmount, remainingAmount: out.remainingAmount, expectedRemaining },
+          details: { id: out.id, amount: out.amount, paidAmount: out.paidAmount, remainingAmount: out.remainingAmount, expectedRemaining: TaxMath.toNumber(expectedRemaining) },
         });
       }
     }

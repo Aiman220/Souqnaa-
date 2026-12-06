@@ -17,6 +17,7 @@ import { AnalyticsCacheService } from './analytics-cache.service';
 import { AnalyticsExportService } from './analytics-export.service';
 import { DeliveryAnalyticsService } from './delivery-analytics.service';
 import { AnalyticsPeriod } from '../types/analytics.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export class SellerAnalyticsService {
   /**
@@ -333,8 +334,8 @@ export class SellerAnalyticsService {
         });
       } else if (type === 'financials') {
         tableHeaders = ['البند المالي', 'القيمة الحالية (ر.ي)', 'القيمة السابقة (ر.ي)', 'نسبة التغير'];
-        const commCurrent = Math.max(0, overview.kpis.grossSales.currentValue - overview.kpis.netEarnings.currentValue);
-        const commPrevious = Math.max(0, overview.kpis.grossSales.previousValue - overview.kpis.netEarnings.previousValue);
+        const commCurrent = TaxMath.nonNegative(TaxMath.subtractExact(overview.kpis.grossSales.currentValue, overview.kpis.netEarnings.currentValue));
+        const commPrevious = TaxMath.nonNegative(TaxMath.subtractExact(overview.kpis.grossSales.previousValue, overview.kpis.netEarnings.previousValue));
         tableRows = [
           ['إجمالي مبيعات البضائع (Gross Sales)', `${overview.kpis.grossSales.currentValue} ر.ي`, `${overview.kpis.grossSales.previousValue} ر.ي`, `${overview.kpis.grossSales.percentageChange}%`],
           ['صافي أرباح المتجر (Net Earnings)', `${overview.kpis.netEarnings.currentValue} ر.ي`, `${overview.kpis.netEarnings.previousValue} ر.ي`, `${overview.kpis.netEarnings.percentageChange}%`],
@@ -349,7 +350,7 @@ export class SellerAnalyticsService {
         tableRows = (overview.timeSeries || []).map((t: any) => [
           t.date,
           `${t.grossSales} ر.ي`,
-          `${t.netSales || (t.grossSales * 0.95)} ر.ي`,
+          `${t.netSales || TaxMath.multiply(t.grossSales, 0.95)} ر.ي`,
           t.ordersCount || t.orders || 0,
           t.unitsSold || 0,
         ]);
@@ -412,8 +413,8 @@ export class SellerAnalyticsService {
     }
 
     if (type === 'financials') {
-      const commCurrent = Math.max(0, overview.kpis.grossSales.currentValue - overview.kpis.netEarnings.currentValue);
-      const commPrevious = Math.max(0, overview.kpis.grossSales.previousValue - overview.kpis.netEarnings.previousValue);
+      const commCurrent = TaxMath.nonNegative(TaxMath.subtractExact(overview.kpis.grossSales.currentValue, overview.kpis.netEarnings.currentValue));
+      const commPrevious = TaxMath.nonNegative(TaxMath.subtractExact(overview.kpis.grossSales.previousValue, overview.kpis.netEarnings.previousValue));
       const headers = ['البند المالي', 'القيمة الحالية (ر.ي)', 'القيمة السابقة (ر.ي)', 'نسبة التغير %', 'العملة'];
       const rows = [
         ['إجمالي مبيعات البضائع (Gross Sales)', overview.kpis.grossSales.currentValue, overview.kpis.grossSales.previousValue, `${overview.kpis.grossSales.percentageChange}%`, 'YER'],
@@ -431,10 +432,10 @@ export class SellerAnalyticsService {
     const rows = (overview.timeSeries || []).map((t: any) => [
       t.date,
       t.grossSales,
-      t.netSales || Number((t.grossSales * 0.95).toFixed(2)),
+      t.netSales || TaxMath.multiply(t.grossSales, 0.95),
       t.ordersCount || t.orders || 0,
       t.unitsSold || 0,
-      t.aov || (t.ordersCount > 0 ? Number((t.grossSales / t.ordersCount).toFixed(2)) : 0),
+      t.aov || (t.ordersCount > 0 ? TaxMath.divide(t.grossSales, t.ordersCount) : 0),
       'YER',
     ]);
 

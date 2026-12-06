@@ -1,4 +1,5 @@
 import { prisma } from '../../../database/prisma';
+import { TaxMath } from '../../tax/tax.math';
 import { CampaignStatus, CampaignType, CampaignProductStatus } from '@prisma/client';
 import { AppError } from '../../../middleware/error.middleware';
 import { bannerCacheService } from './banner-cache.service';
@@ -1354,7 +1355,9 @@ class CampaignService {
       throw new AppError('المنتج غير نشط أو موقوف مؤقتاً', 400);
     }
 
-    if (input.campaignPrice <= 0 || input.campaignPrice >= product.price) {
+    const campaignPriceDec = TaxMath.toDecimal(input.campaignPrice);
+    const productPriceDec = TaxMath.toDecimal(product.price);
+    if (campaignPriceDec.lte(0) || campaignPriceDec.gte(productPriceDec)) {
       throw new AppError('سعر الحملة يجب أن يكون أقل من السعر الأصلي للمنتج', 400);
     }
 
@@ -1362,7 +1365,10 @@ class CampaignService {
       throw new AppError('الكمية المخصصة للحملة يجب أن تكون أكبر من صفر', 400);
     }
 
-    const discountPercent = Number((((product.price - input.campaignPrice) / product.price) * 100).toFixed(1));
+    const discountPercent = TaxMath.toNumber(
+      productPriceDec.minus(campaignPriceDec).div(productPriceDec).mul(100),
+      1
+    );
 
     // Ensure seller is registered for campaign
     await this.applySellerToCampaign(input.campaignId, input.sellerId, input.storeId || product.storeId);

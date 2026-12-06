@@ -4,6 +4,7 @@ import { authenticate, authorize } from '../../../middleware/auth.middleware';
 import { ResponseUtil } from '../../../utils/response.util';
 import { AppError } from '../../../middleware/error.middleware';
 import { CoinCampaignStatus, RewardFundingSource } from '../rewards.types';
+import { TaxMath } from '../../tax/tax.math';
 
 const router = Router();
 router.use(authenticate);
@@ -77,9 +78,14 @@ router.get('/budget', async (req: Request, res: Response, next: NextFunction) =>
 router.post('/budget/allocate', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sellerId = await getSellerId(req.user!.userId);
-    const amount = parseFloat(String(req.body.amount || req.body.budget || 0));
+    let amountDec;
+    try {
+      amountDec = TaxMath.toDecimal(String(req.body.amount || req.body.budget || 0));
+    } catch {
+      throw new AppError('يرجى تحديد مبلغ صالح للميزانية (أكبر من 0)', 400);
+    }
 
-    if (isNaN(amount) || amount <= 0) {
+    if (amountDec.lte(0)) {
       throw new AppError('يرجى تحديد مبلغ صالح للميزانية (أكبر من 0)', 400);
     }
 
@@ -91,17 +97,17 @@ router.post('/budget/allocate', async (req: Request, res: Response, next: NextFu
       budget = await prisma.sellerRewardBudget.create({
         data: {
           sellerId,
-          allocatedBudget: amount,
+          allocatedBudget: amountDec,
           spentBudget: 0,
-          remainingBudget: amount,
+          remainingBudget: amountDec,
         },
       });
     } else {
       budget = await prisma.sellerRewardBudget.update({
         where: { sellerId },
         data: {
-          allocatedBudget: { increment: amount },
-          remainingBudget: { increment: amount },
+          allocatedBudget: { increment: amountDec },
+          remainingBudget: { increment: amountDec },
         },
       });
     }
@@ -160,7 +166,7 @@ router.post('/campaigns', async (req: Request, res: Response, next: NextFunction
     } = req.body;
 
     const coinsToAward = parseInt(String(req.body.rewardCoins || req.body.bonusCoins || 50), 10);
-    const budgetReq = parseFloat(String(req.body.allocatedBudget || req.body.budget || 0));
+    const budgetReqDec = TaxMath.toDecimal(String(req.body.allocatedBudget || req.body.budget || 0));
 
     // Ensure budget record exists
     let budget = await prisma.sellerRewardBudget.findUnique({
@@ -171,18 +177,18 @@ router.post('/campaigns', async (req: Request, res: Response, next: NextFunction
       budget = await prisma.sellerRewardBudget.create({
         data: {
           sellerId,
-          allocatedBudget: budgetReq > 0 ? budgetReq : 0,
+          allocatedBudget: budgetReqDec.gt(0) ? budgetReqDec : 0,
           spentBudget: 0,
-          remainingBudget: budgetReq > 0 ? budgetReq : 0,
+          remainingBudget: budgetReqDec.gt(0) ? budgetReqDec : 0,
         },
       });
-    } else if (budgetReq > 0 && budget.remainingBudget < budgetReq) {
+    } else if (budgetReqDec.gt(0) && TaxMath.toDecimal(budget.remainingBudget).lt(budgetReqDec)) {
       // Auto-allocate budget to enable seller to launch their campaign seamlessly
       budget = await prisma.sellerRewardBudget.update({
         where: { sellerId },
         data: {
-          allocatedBudget: { increment: budgetReq - budget.remainingBudget },
-          remainingBudget: budgetReq,
+          allocatedBudget: { increment: TaxMath.subtractExact(budgetReqDec, budget.remainingBudget) },
+          remainingBudget: budgetReqDec,
         },
       });
     }
@@ -199,10 +205,10 @@ router.post('/campaigns', async (req: Request, res: Response, next: NextFunction
         sellerId,
         startAt: startAt ? new Date(startAt) : new Date(),
         endAt: endAt ? new Date(endAt) : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-        multiplier: parseFloat(String(multiplier)) || 1.0,
+        multiplier: TaxMath.toNumber(String(multiplier), 4) || 1.0,
         bonusCoins: coinsToAward,
-        minOrderAmount: minOrderAmount ? parseFloat(String(minOrderAmount)) : null,
-        allocatedBudget: budgetReq > 0 ? budgetReq : null,
+        minOrderAmount: minOrderAmount ? TaxMath.toDecimal(String(minOrderAmount)) : null,
+        allocatedBudget: budgetReqDec.gt(0) ? budgetReqDec : null,
         eligibleProducts: eligibleProducts ? JSON.stringify(eligibleProducts) : null,
         status: CoinCampaignStatus.ACTIVE,
       },

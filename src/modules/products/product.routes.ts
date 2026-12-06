@@ -19,7 +19,7 @@ import { deliveryServiceabilityService } from '../../services/delivery/delivery-
 import { RemoteConfigService } from '../remote-config/remote-config.service';
 import { digitalFulfillmentService } from '../../services/digital/digital-fulfillment.service';
 import { UrlSecurityUtil } from '../../utils/url-security.util';
-import { parseNonNegativeMoney } from '../../utils/non-negative-money.util';
+import { parseNonNegativeMoney, parseExactDecimal } from '../../utils/non-negative-money.util';
 import { FulfillmentType, DigitalDeliveryType } from '@prisma/client';
 
 const router = Router();
@@ -115,14 +115,8 @@ router.get('/', storefrontLimiter, optionalAuth, async (req: Request, res: Respo
     if (isFeatured !== undefined) where.isFeatured = isFeatured === 'true';
 
     if (minPrice != null || maxPrice != null) {
-      const pMin = minPrice !== undefined && String(minPrice).trim() !== '' ? parseFloat(String(minPrice)) : undefined;
-      const pMax = maxPrice !== undefined && String(maxPrice).trim() !== '' ? parseFloat(String(maxPrice)) : undefined;
-      if (pMin !== undefined && (isNaN(pMin) || pMin < 0)) {
-        throw new AppError('Minimum price must be a valid non-negative number', 400);
-      }
-      if (pMax !== undefined && (isNaN(pMax) || pMax < 0)) {
-        throw new AppError('Maximum price must be a valid non-negative number', 400);
-      }
+      const pMin = minPrice !== undefined && String(minPrice).trim() !== '' ? parseNonNegativeMoney(minPrice, 'Minimum price') : undefined;
+      const pMax = maxPrice !== undefined && String(maxPrice).trim() !== '' ? parseNonNegativeMoney(maxPrice, 'Maximum price') : undefined;
       if (pMin !== undefined && pMax !== undefined && pMin > pMax) {
         throw new AppError('Minimum price cannot exceed maximum price', 400);
       }
@@ -775,7 +769,7 @@ router.put('/:id', authenticate, requireSeller, async (req: Request, res: Respon
     if (isAdmin) {
       if (req.body.isFeatured !== undefined) updateData.isFeatured = Boolean(req.body.isFeatured);
       if (req.body.isSuspended !== undefined) updateData.isSuspended = Boolean(req.body.isSuspended);
-      if (req.body.commissionRate !== undefined) updateData.commissionRate = req.body.commissionRate !== null ? parseFloat(String(req.body.commissionRate)) : null;
+      if (req.body.commissionRate !== undefined) updateData.commissionRate = req.body.commissionRate !== null ? parseExactDecimal(req.body.commissionRate, 'Commission rate', { decimals: 8 }) : null;
     }
 
     const updated = await prisma.product.update({

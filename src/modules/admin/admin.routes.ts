@@ -7,6 +7,7 @@ import { AppError } from '../../middleware/error.middleware';
 import { storageService } from '../../services/storage/storage.service';
 import bcrypt from 'bcryptjs';
 import {
+  Prisma,
   SellerStatus,
   DisputeStatus,
   WithdrawalStatus,
@@ -47,7 +48,8 @@ import { SellerWithdrawalService } from '../withdrawals/seller-withdrawal.servic
 import { recommendationService } from '../recommendations/services/recommendation.service';
 import { CustomerCodEligibilityService } from '../payments/customer-cod-eligibility.service';
 import { broadcastCategoryUpdate } from '../categories/category.routes';
-import { parseNonNegativeMoney } from '../../utils/non-negative-money.util';
+import { parseNonNegativeMoney, parseYERAmount } from '../../utils/non-negative-money.util';
+import { TaxMath } from '../tax/tax.math';
 
 const router = Router();
 router.use(authenticate, requireAdmin);
@@ -358,25 +360,31 @@ router.get('/dashboard/revenue', async (req: Request, res: Response, next: NextF
       orderBy: { createdAt: 'asc' },
     });
 
-    const trendMap = new Map<string, { date: string; revenue: number; orders: number }>();
+    const trendMap = new Map<string, { date: string; revenue: Prisma.Decimal; orders: number }>();
     
     // Initialize continuous days
     for (let i = days - 1; i >= 0; i--) {
       const d = new Date();
       d.setDate(d.getDate() - i);
       const key = d.toISOString().split('T')[0];
-      trendMap.set(key, { date: key, revenue: 0, orders: 0 });
+      trendMap.set(key, { date: key, revenue: new Prisma.Decimal(0), orders: 0 });
     }
 
     for (const o of orders) {
       const dateKey = o.createdAt.toISOString().split('T')[0];
-      const existing = trendMap.get(dateKey) || { date: dateKey, revenue: 0, orders: 0 };
-      existing.revenue += o.total;
+      const existing = trendMap.get(dateKey) || { date: dateKey, revenue: new Prisma.Decimal(0), orders: 0 };
+      existing.revenue = TaxMath.addExact(existing.revenue, o.total);
       existing.orders += 1;
       trendMap.set(dateKey, existing);
     }
 
-    ResponseUtil.success(res, Array.from(trendMap.values()));
+    ResponseUtil.success(
+      res,
+      Array.from(trendMap.values()).map((d) => ({
+        ...d,
+        revenue: TaxMath.toNumber(d.revenue),
+      }))
+    );
   } catch (error) {
     next(error);
   }
@@ -2642,10 +2650,10 @@ router.post('/delivery/rules', async (req: Request, res: Response, next: NextFun
       data: {
         deliveryMethodId,
         deliveryZoneId: deliveryZoneId || null,
-        fee: fee ? parseFloat(fee) : 15.0,
-        freeDeliveryThreshold: freeDeliveryThreshold ? parseFloat(freeDeliveryThreshold) : null,
-        pricePerKm: pricePerKm ? parseFloat(pricePerKm) : null,
-        pricePerKg: pricePerKg ? parseFloat(pricePerKg) : null,
+        fee: fee ? TaxMath.toDecimal(parseYERAmount(fee, 'fee')) : new Prisma.Decimal(15),
+        freeDeliveryThreshold: freeDeliveryThreshold ? TaxMath.toDecimal(parseYERAmount(freeDeliveryThreshold, 'freeDeliveryThreshold')) : null,
+        pricePerKm: pricePerKm ? TaxMath.toDecimal(pricePerKm) : null,
+        pricePerKg: pricePerKg ? TaxMath.toDecimal(pricePerKg) : null,
         isActive: isActive !== undefined ? Boolean(isActive) : true,
       },
     });
@@ -2663,10 +2671,10 @@ router.put('/delivery/rules/:id', async (req: Request, res: Response, next: Next
     const rule = await prisma.deliveryRule.update({
       where: { id },
       data: {
-        fee: fee !== undefined ? parseFloat(fee) : undefined,
-        freeDeliveryThreshold: freeDeliveryThreshold !== undefined ? (freeDeliveryThreshold ? parseFloat(freeDeliveryThreshold) : null) : undefined,
-        pricePerKm: pricePerKm !== undefined ? (pricePerKm ? parseFloat(pricePerKm) : null) : undefined,
-        pricePerKg: pricePerKg !== undefined ? (pricePerKg ? parseFloat(pricePerKg) : null) : undefined,
+        fee: fee !== undefined ? TaxMath.toDecimal(parseYERAmount(fee, 'fee')) : undefined,
+        freeDeliveryThreshold: freeDeliveryThreshold !== undefined ? (freeDeliveryThreshold ? TaxMath.toDecimal(parseYERAmount(freeDeliveryThreshold, 'freeDeliveryThreshold')) : null) : undefined,
+        pricePerKm: pricePerKm !== undefined ? (pricePerKm ? TaxMath.toDecimal(pricePerKm) : null) : undefined,
+        pricePerKg: pricePerKg !== undefined ? (pricePerKg ? TaxMath.toDecimal(pricePerKg) : null) : undefined,
         isActive: isActive !== undefined ? Boolean(isActive) : undefined,
       },
     });
@@ -3083,7 +3091,7 @@ router.post('/returns/:id/approve', requirePermission('disputes:resolve', 'finan
         await RefundService.adminResolve({
           refundId: activeRefund.id,
           adminUserId: req.user!.userId,
-          decision: amount < returnReq.order.total ? 'APPROVE_PARTIAL' : 'APPROVE_FULL',
+          decision: TaxMath.toDecimal(amount).lt(returnReq.order.total) ? 'APPROVE_PARTIAL' : 'APPROVE_FULL',
           approvedAmount: amount,
           decisionReason: 'موافقة الإدارة على طلب الإرجاع والاسترداد المالي',
         });
@@ -3580,7 +3588,7 @@ router.post('/disputes/:id/resolve', requirePermission('disputes:resolve'), asyn
     });
     const orderNumber = relatedOrder?.orderNumber || dispute.orderId;
 
-    const parsedRefundAmount = refundAmount ? parseFloat(refundAmount) : 0.0;
+    const parsedRefundAmount = refundAmount ? parseYERAmount(refundAmount, 'refundAmount') : 0;
     const finalDecision = decision || 'FULL_REFUND';
     const isRejected = finalDecision === 'REJECTED' || finalDecision === 'SELLER_FAVOR';
     const finalStatus = isRejected ? DisputeStatus.REJECTED : DisputeStatus.RESOLVED;
@@ -4104,8 +4112,8 @@ router.get('/finance/transactions/:id', requirePermission('finance:view'), async
         type: sellerTx.type,
         status: 'COMPLETED',
         currency: sellerTx.sellerBalance.currency,
-        isCredit: sellerTx.amount > 0,
-        direction: sellerTx.amount > 0 ? 'CREDIT' : 'DEBIT',
+        isCredit: TaxMath.toDecimal(sellerTx.amount).gt(0),
+        direction: TaxMath.toDecimal(sellerTx.amount).gt(0) ? 'CREDIT' : 'DEBIT',
         description: sellerTx.description,
         referenceId: sellerTx.referenceId,
         seller: sellerTx.sellerBalance.seller,
@@ -4310,7 +4318,7 @@ router.post('/withdrawals/:id/complete', requirePermission('finance:withdrawals'
           NotificationEventFactory.walletEvent({
             eventType: 'WALLET_TRANSFER_COMPLETED',
             recipientId: result.sellerUserId,
-            amount: result.withdrawal.amount,
+            amount: TaxMath.toNumber(result.withdrawal.amount),
             currency: result.withdrawal.currency,
             referenceId: result.withdrawal.id,
             description: `تحويل إلى ${result.withdrawal.walletProvider || result.withdrawal.bankName || 'حسابك'}`,
@@ -4425,7 +4433,7 @@ router.post('/withdrawals/:id/reject', requirePermission('finance:withdrawals'),
             NotificationEventFactory.walletEvent({
               eventType: 'WALLET_TRANSFER_FAILED',
               recipientId: seller.userId,
-              amount: w.amount,
+              amount: TaxMath.toNumber(w.amount),
               currency: w.currency,
               referenceId: w.id,
               description: reason,
@@ -4761,7 +4769,7 @@ router.post('/deposits/:id/approve', requirePermission('finance:payments'), asyn
 
       // 1. Seller deposit approval & financial risk debt settlement
       if (deposit.userType === 'SELLER' && deposit.sellerId) {
-        const approvedAmount = req.body.approvedAmount !== undefined ? parseFloat(String(req.body.approvedAmount)) : undefined;
+        const approvedAmount = req.body.approvedAmount !== undefined ? parseYERAmount(req.body.approvedAmount, 'approvedAmount') : undefined;
         const approvalRes = await SellerFinancialRiskService.approveSellerDeposit(tx, {
           depositId: deposit.id,
           adminUserId: req.user!.userId,
@@ -4772,7 +4780,7 @@ router.post('/deposits/:id/approve', requirePermission('finance:payments'), asyn
       }
 
       // 2. Customer deposit approval
-      const effectiveApprovedAmount = resolveCustomerDepositApprovalAmount(deposit.amount, req.body.approvedAmount);
+      const effectiveApprovedAmount = resolveCustomerDepositApprovalAmount(TaxMath.toNumber(deposit.amount), req.body.approvedAmount);
       const lockResult = await tx.walletDeposit.updateMany({
         where: { id: deposit.id, status: 'PENDING' },
         data: {
@@ -4805,7 +4813,7 @@ router.post('/deposits/:id/approve', requirePermission('finance:payments'), asyn
       }
 
       const before = account.availableBalance;
-      const after = before + effectiveApprovedAmount;
+      const after = TaxMath.addExact(before, effectiveApprovedAmount);
 
       await tx.walletAccount.update({
         where: { id: account.id },
@@ -4924,7 +4932,7 @@ router.post('/deposits/:id/reject', requirePermission('finance:payments'), async
           NotificationEventFactory.walletEvent({
             eventType: 'WALLET_TOPUP_REJECTED',
             recipientId: deposit.userId,
-            amount: deposit.amount,
+            amount: TaxMath.toNumber(deposit.amount),
             currency: 'YER',
             referenceId: deposit.id,
             description: rejectionReason,
@@ -5123,7 +5131,7 @@ router.get('/finance/commissions', requirePermission('finance:view'), async (req
       }),
     ]);
 
-    const defaultRate = defaultSetting ? parseFloat(defaultSetting.value) : 0.10; // 10% default
+    const defaultRate = defaultSetting ? TaxMath.toNumber(defaultSetting.value, 6) : 0.10; // 10% default
 
     ResponseUtil.success(res, {
       defaultRate,
@@ -5140,7 +5148,7 @@ router.put('/finance/commissions/category/:categoryId', requirePermission('finan
   try {
     const categoryId = String(req.params.categoryId);
     const { commissionRate } = req.body;
-    const rate = commissionRate !== null && commissionRate !== undefined && commissionRate !== '' ? parseFloat(commissionRate) : null;
+    const rate = commissionRate !== null && commissionRate !== undefined && commissionRate !== '' ? TaxMath.toDecimal(commissionRate) : null;
 
     const updated = await prisma.category.update({
       where: { id: categoryId },
@@ -5158,7 +5166,7 @@ router.put('/finance/commissions/seller/:sellerId', requirePermission('finance:c
   try {
     const sellerId = String(req.params.sellerId);
     const { commissionRate } = req.body;
-    const rate = commissionRate !== null && commissionRate !== undefined && commissionRate !== '' ? parseFloat(commissionRate) : null;
+    const rate = commissionRate !== null && commissionRate !== undefined && commissionRate !== '' ? TaxMath.toDecimal(commissionRate) : null;
 
     const updated = await prisma.seller.update({
       where: { id: sellerId },
@@ -5176,7 +5184,7 @@ router.put('/finance/commissions/product/:productId', requirePermission('finance
   try {
     const productId = String(req.params.productId);
     const { commissionRate } = req.body;
-    const rate = commissionRate !== null && commissionRate !== undefined && commissionRate !== '' ? parseFloat(commissionRate) : null;
+    const rate = commissionRate !== null && commissionRate !== undefined && commissionRate !== '' ? TaxMath.toDecimal(commissionRate) : null;
 
     const updated = await prisma.product.update({
       where: { id: productId },
@@ -5231,11 +5239,11 @@ router.post('/coupons', async (req: Request, res: Response, next: NextFunction) 
       data: {
         code: code.trim().toUpperCase(),
         discountType: discountType || 'PERCENTAGE',
-        discountValue: parseFloat(discountValue),
+        discountValue: TaxMath.toDecimal(discountValue),
         validFrom: new Date(validFrom || Date.now()),
         validUntil: new Date(validUntil || Date.now() + 30 * 86400000),
-        minOrderValue: minOrderValue ? parseFloat(minOrderValue) : null,
-        maxDiscount: maxDiscount ? parseFloat(maxDiscount) : null,
+        minOrderValue: minOrderValue ? TaxMath.toDecimal(parseYERAmount(minOrderValue, 'minOrderValue')) : null,
+        maxDiscount: maxDiscount ? TaxMath.toDecimal(parseYERAmount(maxDiscount, 'maxDiscount')) : null,
         usageLimit: usageLimit ? parseInt(usageLimit) : null,
         isActive: isActive !== undefined ? Boolean(isActive) : true,
       },
@@ -5257,11 +5265,11 @@ router.put('/coupons/:id', async (req: Request, res: Response, next: NextFunctio
       data: {
         code: code ? code.trim().toUpperCase() : undefined,
         discountType: discountType || undefined,
-        discountValue: discountValue !== undefined ? parseFloat(discountValue) : undefined,
+        discountValue: discountValue !== undefined ? TaxMath.toDecimal(discountValue) : undefined,
         validFrom: validFrom ? new Date(validFrom) : undefined,
         validUntil: validUntil ? new Date(validUntil) : undefined,
-        minOrderValue: minOrderValue !== undefined ? (minOrderValue ? parseFloat(minOrderValue) : null) : undefined,
-        maxDiscount: maxDiscount !== undefined ? (maxDiscount ? parseFloat(maxDiscount) : null) : undefined,
+        minOrderValue: minOrderValue !== undefined ? (minOrderValue ? TaxMath.toDecimal(parseYERAmount(minOrderValue, 'minOrderValue')) : null) : undefined,
+        maxDiscount: maxDiscount !== undefined ? (maxDiscount ? TaxMath.toDecimal(parseYERAmount(maxDiscount, 'maxDiscount')) : null) : undefined,
         usageLimit: usageLimit !== undefined ? (usageLimit ? parseInt(usageLimit) : null) : undefined,
         isActive: isActive !== undefined ? Boolean(isActive) : undefined,
       },
@@ -5389,7 +5397,17 @@ router.post('/promotions/flash-sales/:id/products', async (req: Request, res: Re
 
     const parsedDiscountPrice = parseNonNegativeMoney(discountPrice, 'Discount price');
 
-    const calcPercent = discountPercent !== undefined ? parseFloat(discountPercent) : Math.max(0, Math.round(((product.price - parsedDiscountPrice) / product.price) * 100));
+    const calcPercent = discountPercent !== undefined
+      ? TaxMath.toNumber(discountPercent, 2)
+      : Math.max(
+          0,
+          Math.round(
+            TaxMath.multiply(
+              TaxMath.divideExact(TaxMath.subtractExact(product.price, parsedDiscountPrice), product.price, 6),
+              100
+            )
+          )
+        );
 
     const item = await prisma.flashSaleProduct.create({
       data: {

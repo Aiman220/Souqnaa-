@@ -21,6 +21,7 @@ import { JwtUtil } from '../src/utils/jwt.util';
 import { authenticate, optionalAuth } from '../src/middleware/auth.middleware';
 import { AppError } from '../src/middleware/error.middleware';
 import { Request, Response } from 'express';
+import { redis } from '../src/database/redis';
 
 async function runJwtAndAuthTests() {
   console.log('============================================================');
@@ -125,6 +126,7 @@ async function runJwtAndAuthTests() {
     };
 
     const tokens = JwtUtil.generateTokens(testPayload);
+    await redis.setAuthoritative(`active_session:${testPayload.userId}`, tokens.sessionId, 3600);
     assert(
       typeof tokens.accessToken === 'string' && tokens.accessToken.length > 50,
       'Generates valid format JWT access token'
@@ -219,6 +221,8 @@ async function runJwtAndAuthTests() {
     );
 
   } finally {
+    await redis.del(`active_session:${'test-user-uuid-12345'}`).catch(() => {});
+    await redis.disconnect().catch(() => {});
     // Restore original environment
     if (originalJwtSecret) {
       process.env.JWT_SECRET = originalJwtSecret;

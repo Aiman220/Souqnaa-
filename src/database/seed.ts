@@ -18,6 +18,7 @@ import { seedSupportData } from './seed_support';
 import { seedNotificationData } from './seed_notifications';
 import { seedCategoriesCatalog } from './seed_categories';
 import { seedMembershipTiers } from './seed_membership_tiers';
+import { TaxMath } from '../modules/tax/tax.math';
 
 const prisma = new PrismaClient();
 
@@ -535,7 +536,7 @@ async function main() {
   });
   for (const prod of sampleProducts) {
     const origPrice = prod.price;
-    const campPrice = Number((origPrice * 0.75).toFixed(0));
+    const campPrice = TaxMath.multiplyExact(origPrice, 0.75, 0);
     const discount = 25.0;
 
     const existingCp = await prisma.campaignProduct.findFirst({
@@ -683,7 +684,7 @@ async function main() {
           placementKey: pkgStore.placementKey,
           totalBudget: pkgStore.price,
           spentAmount: 8500,
-          remainingBudget: pkgStore.price - 8500,
+          remainingBudget: TaxMath.subtractExact(pkgStore.price, 8500),
           currency: pkgStore.currency,
           startAt: new Date(now.getTime() - 3 * 86400000),
           endAt: new Date(now.getTime() + 11 * 86400000),
@@ -727,7 +728,7 @@ async function main() {
           placementKey: pkgCategory.placementKey,
           totalBudget: pkgCategory.price,
           spentAmount: 4200,
-          remainingBudget: pkgCategory.price - 4200,
+          remainingBudget: TaxMath.subtractExact(pkgCategory.price, 4200),
           currency: pkgCategory.currency,
           startAt: new Date(now.getTime() - 1 * 86400000),
           endAt: new Date(now.getTime() + 6 * 86400000),

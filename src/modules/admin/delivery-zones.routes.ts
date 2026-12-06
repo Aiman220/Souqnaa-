@@ -14,6 +14,7 @@ import { config } from '../../config';
 import { deliveryFeeService } from '../../services/delivery/delivery-fee.service';
 import { heavyDeliveryService } from '../../services/delivery/heavy-delivery.service';
 import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
+import { deliveryContextConfigService } from '../../services/delivery/delivery-context-config.service';
 
 const router = Router();
 // Note: authenticate + requireAdmin is applied by the parent admin.routes.ts
@@ -171,7 +172,12 @@ router.get('/settings', async (req: Request, res: Response, next: NextFunction) 
         },
       });
     }
-    ResponseUtil.success(res, settings);
+    const contextConfigState = await deliveryContextConfigService.getAdminConfigState();
+    ResponseUtil.success(res, {
+      ...settings,
+      contextConfig: contextConfigState.published,
+      contextConfigState,
+    });
   } catch (error) {
     next(error);
   }
@@ -220,9 +226,27 @@ router.put('/settings', async (req: Request, res: Response, next: NextFunction) 
       settings = await prisma.deliverySettings.create({ data });
     }
 
+    if (req.body.contextConfig && typeof req.body.contextConfig === 'object') {
+      await deliveryContextConfigService.publishConfig(req.body.contextConfig, {
+        userId: req.user?.userId,
+        ipAddress: req.ip || req.socket?.remoteAddress,
+        userAgent: req.headers['user-agent'],
+        reason: 'Updated via admin delivery settings',
+      });
+    }
+
     deliveryFeeService.clearCache();
     void deliveryServiceabilityService.invalidateServiceabilityCache();
-    ResponseUtil.success(res, settings, 'تم تحديث إعدادات التوصيل بنجاح');
+    const contextConfigState = await deliveryContextConfigService.getAdminConfigState();
+    ResponseUtil.success(
+      res,
+      {
+        ...settings,
+        contextConfig: contextConfigState.published,
+        contextConfigState,
+      },
+      'تم تحديث إعدادات التوصيل بنجاح',
+    );
   } catch (error) {
     next(error);
   }
@@ -403,6 +427,56 @@ router.post('/heavy-quotes/:id/offer', async (req: Request, res: Response, next:
     });
 
     ResponseUtil.success(res, quote, 'تم تقديم عرض سعر الشحن الثقيل للعميل بنجاح');
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Unified City & Governorate Delivery Context Configuration (Draft/Publish/Audit)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/** GET /api/v1/admin/delivery/context-config */
+router.get('/context-config', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const state = await deliveryContextConfigService.getAdminConfigState();
+    ResponseUtil.success(res, state);
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** PUT /api/v1/admin/delivery/context-config/draft */
+router.put('/context-config/draft', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const draft = await deliveryContextConfigService.saveDraft(req.body, {
+      userId: req.user?.userId,
+      ipAddress: req.ip || req.socket?.remoteAddress,
+      userAgent: req.headers['user-agent'],
+      reason: req.body?.reason,
+    });
+    ResponseUtil.success(res, draft, 'تم حفظ مسودة إعدادات التوصيل بنجاح');
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** POST /api/v1/admin/delivery/context-config/publish */
+router.post('/context-config/publish', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const patch =
+      req.body && (req.body.cityDelivery || req.body.governorateDelivery || req.body.quoteTtlMinutes)
+        ? req.body
+        : null;
+    const published = await deliveryContextConfigService.publishConfig(patch, {
+      userId: req.user?.userId,
+      ipAddress: req.ip || req.socket?.remoteAddress,
+      userAgent: req.headers['user-agent'],
+      reason: req.body?.reason,
+    });
+    deliveryFeeService.clearCache();
+    void deliveryServiceabilityService.invalidateServiceabilityCache();
+    ResponseUtil.success(res, published, 'تم نشر وتفعيل إعدادات التوصيل المعتمدة بنجاح');
   } catch (error) {
     next(error);
   }

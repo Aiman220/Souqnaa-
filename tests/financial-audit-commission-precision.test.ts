@@ -1,7 +1,7 @@
 import assert from 'assert';
 import { RoundingStrategy } from '@prisma/client';
 import { TaxMath } from '../src/modules/tax/tax.math';
-import { parseNonNegativeMoney, parseYERAmount } from '../src/utils/non-negative-money.util';
+import { parseNonNegativeMoney, parseYERAmount, parseYERAmountDecimal } from '../src/utils/non-negative-money.util';
 
 // Regression invariant for ratio rates with more precision than two decimals.
 // Regression for the former behavior that rounded 0.105 to 0.11 before multiplication.
@@ -29,6 +29,11 @@ assert.strictEqual(parseYERAmount('1000.01'), 1000.01);
 assert.strictEqual(parseYERAmount('0'), 0);
 assert.strictEqual(parseNonNegativeMoney('17.25', 'Product price'), 17.25);
 assert.strictEqual(parseYERAmount(1000, 'Withdrawal', { minMinorUnits: 100000n }), 1000);
+assert.strictEqual(parseYERAmountDecimal('9999999999999999999999.99').toFixed(2), '9999999999999999999999.99');
+assert.strictEqual(parseYERAmountDecimal('1000.01').toFixed(2), '1000.01');
+assert.throws(() => parseYERAmountDecimal('1000.001'), /two decimal places/);
+assert.throws(() => parseYERAmountDecimal('1000', 'Withdrawal', { minMinorUnits: 100001n }), /below the permitted minimum/);
+assert.throws(() => parseYERAmountDecimal('10000000000000000000000.00'), /supported safe amount/);
 assert.throws(() => parseYERAmount('1000.001'), /two decimal places/);
 assert.throws(() => parseNonNegativeMoney('1.001', 'Product price'), /two decimal places/);
 assert.throws(() => parseYERAmount('9'.repeat(1000)), /supported safe amount/);
@@ -37,4 +42,4 @@ assert.throws(() => parseYERAmount('-1'), /two decimal places/);
 assert.throws(() => parseYERAmount('NaN'), /two decimal places/);
 assert.throws(() => parseYERAmount(Number.MAX_VALUE), /two decimal places/);
 
-console.log('Commission precision and YER amount validation regressions passed (21 assertions).');
+console.log('Commission precision and YER amount validation regressions passed (26 assertions).');

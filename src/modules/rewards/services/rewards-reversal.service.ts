@@ -1,4 +1,6 @@
 import { prisma } from '../../../database/prisma';
+import { Prisma } from '@prisma/client';
+import { TaxMath } from '../../tax/tax.math';
 import {
   RewardTxType,
   RewardTxSource,
@@ -135,8 +137,15 @@ export class RewardsReversalService {
       }
 
       // Calculate proportionate reversal based on eligible order subtotal
-      const refundRatio = order.subtotal > 0 ? Math.min(1.0, refundAmount / order.subtotal) : 1.0;
-      const coinsToReverse = Math.ceil(earnTx.coins * refundRatio);
+      const orderSubtotalDec = TaxMath.toDecimal(order.subtotal);
+      const refundRatioDec = orderSubtotalDec.gt(0)
+        ? Prisma.Decimal.min(
+            TaxMath.toDecimal(1),
+            TaxMath.toDecimal(refundAmount).div(orderSubtotalDec)
+          )
+        : TaxMath.toDecimal(1);
+      const refundRatio = TaxMath.toNumber(refundRatioDec, 6);
+      const coinsToReverse = TaxMath.toDecimal(earnTx.coins).mul(refundRatioDec).ceil().toNumber();
 
       if (coinsToReverse <= 0) return;
 

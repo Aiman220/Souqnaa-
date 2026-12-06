@@ -1,4 +1,5 @@
 import { prisma } from '../../../database/prisma';
+import { TaxMath } from '../../tax/tax.math';
 
 export class VoucherAnalyticsService {
   /**
@@ -36,13 +37,19 @@ export class VoucherAnalyticsService {
     ]);
 
     const totalRedemptionsCount = redemptions.length;
-    const totalDiscountAmount = redemptions.reduce((sum, r) => sum + r.discountAmount, 0);
-    const platformCost = redemptions
-      .filter((r) => r.fundingType === 'PLATFORM')
-      .reduce((sum, r) => sum + r.discountAmount, 0);
-    const sellerCost = redemptions
-      .filter((r) => r.fundingType === 'SELLER')
-      .reduce((sum, r) => sum + r.discountAmount, 0);
+    const totalDiscountAmount = TaxMath.toNumber(
+      TaxMath.sumExact(redemptions.map((r) => r.discountAmount))
+    );
+    const platformCost = TaxMath.toNumber(
+      TaxMath.sumExact(
+        redemptions.filter((r) => r.fundingType === 'PLATFORM').map((r) => r.discountAmount)
+      )
+    );
+    const sellerCost = TaxMath.toNumber(
+      TaxMath.sumExact(
+        redemptions.filter((r) => r.fundingType === 'SELLER').map((r) => r.discountAmount)
+      )
+    );
 
     const uniqueOrders = new Set(redemptions.map((r) => r.orderId)).size;
     const uniqueCustomers = new Set(redemptions.map((r) => r.customerId)).size;
@@ -100,7 +107,9 @@ export class VoucherAnalyticsService {
 
     const totalClaims = vouchers.reduce((sum, v) => sum + v.claimCount, 0);
     const totalRedemptions = redemptions.length;
-    const totalDiscountCost = redemptions.reduce((sum, r) => sum + r.discountAmount, 0);
+    const totalDiscountCost = TaxMath.toNumber(
+      TaxMath.sumExact(redemptions.map((r) => r.discountAmount))
+    );
     const ordersGenerated = new Set(redemptions.map((r) => r.orderId)).size;
     const uniqueCustomers = new Set(redemptions.map((r) => r.customerId)).size;
     const conversionRate = totalClaims > 0 ? (totalRedemptions / totalClaims) * 100 : 0;

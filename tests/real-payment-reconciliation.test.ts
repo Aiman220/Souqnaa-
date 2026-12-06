@@ -217,7 +217,7 @@ async function runRealPaymentReconciliationSuite() {
     });
 
     const walAfterPay = await prisma.walletAccount.findUnique({ where: { userId: custId } });
-    assert(walAfterPay?.availableBalance === 6000, 'Customer wallet debited 19,000 YER (25,000 -> 6,000)');
+    assert(walAfterPay?.availableBalance.eq(6000) === true, 'Customer wallet debited 19,000 YER (25,000 -> 6,000)');
 
     // Partial refund on Item 1 (5,000 YER -> commission reversal 500 -> seller net liability 4,500)
     const ref = await RefundService.createRefundRequest({
@@ -257,7 +257,7 @@ async function runRealPaymentReconciliationSuite() {
     const netCommission = TaxMath.subtractExact(2000, snap!.commissionReversal); // 2,000 - 500 = 1,500
 
     assert(captured.equals(ptxCaptured) && captured.equals(19000), 'Payment & PaymentTransaction agree at 19,000 YER captured');
-    assert(walFinal?.availableBalance === 11000, 'Customer wallet closes at 11,000 YER (6,000 + 5,000 refund; net spend = 14,000)');
+    assert(walFinal?.availableBalance.eq(11000) === true, 'Customer wallet closes at 11,000 YER (6,000 + 5,000 refund; net spend = 14,000)');
     assert(sellerPaid.equals(12500), 'Seller receives 12,500 YER (net item 11,500 + delivery 1,000)');
     assert(netCommission.equals(1500), 'Platform retains 1,500 YER net commission');
     assert(captured.equals(refunded.plus(sellerPaid).plus(netCommission)), 'Exact conservation: 19,000 captured = 5,000 refund + 12,500 seller payout + 1,500 net commission');
@@ -364,7 +364,7 @@ async function runRealPaymentReconciliationSuite() {
     const auditCount = await prisma.paymentVerificationAudit.count({ where: { orderId, newPaymentStatus: PaymentStatus.PAID } });
     const wal2 = await prisma.walletAccount.findUnique({ where: { userId: custId } });
     const pay2 = await prisma.payment.findUnique({ where: { id: 'pay-rec-2' } });
-    assert(auditCount === 1 && wal2?.availableBalance === 15000 && pay2?.status === PaymentStatus.REFUNDED, 'Verified manual capture + audit unlocked refund cleanly and reconciled to REFUNDED');
+    assert(auditCount === 1 && wal2?.availableBalance.eq(15000) === true && pay2?.status === PaymentStatus.REFUNDED, 'Verified manual capture + audit unlocked refund cleanly and reconciled to REFUNDED');
   });
 
   console.log('================================================================');

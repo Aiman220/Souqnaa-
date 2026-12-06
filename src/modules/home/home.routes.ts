@@ -6,6 +6,7 @@ import { formatProductForClient, formatProductsForClient } from '../../utils/pro
 import { storageService } from '../../services/storage/storage.service';
 import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
+import { TaxMath } from '../tax/tax.math';
 
 const router = Router();
 const HOME_CACHE_KEY = 'cache:home:feed';
@@ -146,7 +147,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
         const mappedProducts = eligibleItems.map((item) => {
           const p = item.product;
           const finalPrice =
-            item.flashSalePrice && item.flashSalePrice > 0
+            item.flashSalePrice && TaxMath.toDecimal(item.flashSalePrice).gt(0)
               ? item.flashSalePrice
               : item.originalPrice ?? p.price;
 

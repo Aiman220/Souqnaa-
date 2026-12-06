@@ -1,6 +1,7 @@
 import { prisma } from '../../../database/prisma';
 import { RecommendationEventType } from '@prisma/client';
 import { recommendationConfigManager } from '../config/recommendation.config';
+import { TaxMath } from '../../tax/tax.math';
 
 export class FeatureStoreService {
   /**
@@ -229,8 +230,15 @@ export class FeatureStoreService {
         sellerId: product.store?.sellerId || '',
         brandId: product.brandId || null,
         price: product.price,
-        discount: product.compareAtPrice && product.compareAtPrice > product.price
-          ? ((product.compareAtPrice - product.price) / product.compareAtPrice) * 100
+        discount: product.compareAtPrice && TaxMath.toDecimal(product.compareAtPrice).gt(product.price)
+          ? TaxMath.multiply(
+              TaxMath.divideExact(
+                TaxMath.subtractExact(product.compareAtPrice, product.price),
+                product.compareAtPrice,
+                6
+              ),
+              100
+            )
           : 0,
         rating: product.rating,
         reviewCount: product.reviewCount,

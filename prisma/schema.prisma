@@ -740,7 +740,7 @@ model Seller {
   crNumber       String?        // Commercial Registration / Freelance License
   taxNumber      String?
   status         SellerStatus   @default(PENDING_VERIFICATION)
-  commissionRate Float          @default(0.10) // 10%
+  commissionRate Decimal  @default(0.10) @db.Decimal(12, 8) // 10%
   idNumber          String?        // National ID / Iqama / Passport
   idFrontUrl        String?        // National ID front image URL
   idBackUrl         String?        // National ID back image URL
@@ -975,8 +975,8 @@ model DeliveryZonePricing {
   nameAr           String   @default("")
   minDistanceKm    Float    // inclusive lower bound
   maxDistanceKm    Float?   // null = open-ended (>= minDistanceKm)
-  baseFee          Float    // base delivery fee in currency
-  extraFeePerKm    Float    @default(0.0) // extra fee per km beyond minDistanceKm (for open zones)
+  baseFee          Decimal  @db.Decimal(24, 2) // base delivery fee in currency
+  extraFeePerKm    Decimal  @default(0.0) @db.Decimal(24, 8) // extra fee per km beyond minDistanceKm (for open zones)
   currency         String   @default("YER")
   isActive         Boolean  @default(true)
   priority         Int      @default(0) // lower priority = checked first
@@ -1000,14 +1000,14 @@ model DeliveryQuoteSnapshot {
   distanceKm            Float
   durationMinutes       Float?
   zoneName              String
-  baseFee               Float
-  extraSellerFee        Float                    @default(0.0)
-  weightFee             Float                    @default(0.0)
-  expressFee            Float                    @default(0.0)
-  slotFee               Float                    @default(0.0)   // Time-slot surcharge at booking time
-  deliveryDiscount      Float                    @default(0.0)
+  baseFee               Decimal  @db.Decimal(24, 2)
+  extraSellerFee        Decimal  @default(0.0) @db.Decimal(24, 2)
+  weightFee             Decimal  @default(0.0) @db.Decimal(24, 2)
+  expressFee            Decimal  @default(0.0) @db.Decimal(24, 2)
+  slotFee               Decimal  @default(0.0) @db.Decimal(24, 2) // Time-slot surcharge at booking time
+  deliveryDiscount      Decimal  @default(0.0) @db.Decimal(24, 2)
   discountFundedBy      DeliveryDiscountFundedBy?
-  deliveryFee           Float                    // final amount customer pays
+  deliveryFee           Decimal  @db.Decimal(24, 2) // final amount customer pays
   currency              String                   @default("YER")
   pricingVersion        String                   // e.g. "2026-08-28-v1"
   isExpress             Boolean                  @default(false)
@@ -1032,17 +1032,17 @@ model DeliveryQuoteSnapshot {
   packageWidthCm        Float?
   packageHeightCm       Float?
   roadDistanceKm        Float?
-  routeBaseFee          Float?
-  distanceCharge        Float?
-  weightSurcharge       Float?
-  oversizedSurcharge    Float?
-  deliveryMethodCharge  Float?
-  expressCharge         Float?
-  remoteAreaCharge      Float?
-  specialHandlingCharge Float?
-  carrierCost           Float?                   @default(0.0)
-  sellerContribution    Float?                   @default(0.0)
-  marketplaceSubsidy    Float?                   @default(0.0)
+  routeBaseFee          Decimal?  @db.Decimal(24, 2)
+  distanceCharge        Decimal?  @db.Decimal(24, 2)
+  weightSurcharge       Decimal?  @db.Decimal(24, 2)
+  oversizedSurcharge    Decimal?  @db.Decimal(24, 2)
+  deliveryMethodCharge  Decimal?  @db.Decimal(24, 2)
+  expressCharge         Decimal?  @db.Decimal(24, 2)
+  remoteAreaCharge      Decimal?  @db.Decimal(24, 2)
+  specialHandlingCharge Decimal?  @db.Decimal(24, 2)
+  carrierCost           Decimal?  @default(0.0) @db.Decimal(24, 2)
+  sellerContribution    Decimal?  @default(0.0) @db.Decimal(24, 2)
+  marketplaceSubsidy    Decimal?  @default(0.0) @db.Decimal(24, 2)
   pricingBreakdownJson  String?
   // Heavy & Bulky Delivery Extensions
   deliveryMode          String?                  // STANDARD_PARCEL | HEAVY_LOCAL | HEAVY_INTER_GOVERNORATE | OVERSIZED_SPECIAL | MANUAL_QUOTE
@@ -1052,11 +1052,11 @@ model DeliveryQuoteSnapshot {
   quoteType             String?                  // AUTOMATIC_QUOTE | MANUAL_QUOTE_REQUIRED
   quoteReason           String?
   palletCount           Int?
-  loadingFee            Float?                   @default(0.0)
-  unloadingFee          Float?                   @default(0.0)
-  forkliftFee           Float?                   @default(0.0)
-  craneFee              Float?                   @default(0.0)
-  accessSurcharge       Float?                   @default(0.0)
+  loadingFee            Decimal?  @default(0.0) @db.Decimal(24, 2)
+  unloadingFee          Decimal?  @default(0.0) @db.Decimal(24, 2)
+  forkliftFee           Decimal?  @default(0.0) @db.Decimal(24, 2)
+  craneFee              Decimal?  @default(0.0) @db.Decimal(24, 2)
+  accessSurcharge       Decimal?  @default(0.0) @db.Decimal(24, 2)
   requiresManualQuote   Boolean?                 @default(false)
   calculatedAt          DateTime                 @default(now())
 
@@ -1070,9 +1070,9 @@ model DeliverySettings {
   id                     String                    @id @default(uuid())
   multiVendorPolicy      MultiVendorDeliveryPolicy @default(PER_SELLER)
   expressEnabled         Boolean                   @default(true)
-  expressFeeFixed        Float                     @default(500.0)
+  expressFeeFixed        Decimal  @default(500.0) @db.Decimal(24, 2)
   maxDeliveryRadiusKm    Float                     @default(50.0)
-  freeDeliveryThreshold  Float?                    // order value above which delivery is free
+  freeDeliveryThreshold  Decimal?  @db.Decimal(24, 2) // order value above which delivery is free
   currency               String                    @default("YER")
   // Scheduled delivery settings
   schedulingEnabled      Boolean                   @default(true)
@@ -1090,7 +1090,7 @@ model DeliveryTimeSlot {
   nameEn          String                  // e.g. "Morning"
   startTime       String                  // HH:mm  (24-h)
   endTime         String                  // HH:mm  (24-h)
-  slotFee         Float                   @default(0.0)
+  slotFee         Decimal  @default(0.0) @db.Decimal(24, 2)
   maxOrdersPerDay Int                     @default(50)
   isActive        Boolean                 @default(true)
   priority        Int                     @default(0)  // lower = shown first
@@ -1139,7 +1139,7 @@ model DeliveryMethod {
   nameAr           String
   nameEn           String
   description      String?
-  basePrice        Float                   @default(15.0)
+  basePrice        Decimal  @default(15.0) @db.Decimal(24, 2)
   calculationType  DeliveryCalculationType @default(FLAT)
   estimatedHoursMin Int                    @default(24)
   estimatedHoursMax Int                    @default(72)
@@ -1157,10 +1157,10 @@ model DeliveryRule {
   deliveryMethod        DeliveryMethod @relation(fields: [deliveryMethodId], references: [id], onDelete: Cascade)
   deliveryZoneId        String?
   deliveryZone          DeliveryZone?  @relation(fields: [deliveryZoneId], references: [id])
-  fee                   Float          @default(15.0)
-  freeDeliveryThreshold Float?
-  pricePerKm            Float?
-  pricePerKg            Float?
+  fee                   Decimal  @default(15.0) @db.Decimal(24, 2)
+  freeDeliveryThreshold Decimal?  @db.Decimal(24, 2)
+  pricePerKm            Decimal?  @db.Decimal(24, 8)
+  pricePerKg            Decimal?  @db.Decimal(24, 8)
   isActive              Boolean        @default(true)
 
   @@index([deliveryMethodId])
@@ -1180,7 +1180,7 @@ model DeliveryOrder {
   originHubId         String?
   destinationHubId    String?
   currentHubId        String?
-  carrierCost         Float?    @default(0.0)
+  carrierCost         Decimal?  @default(0.0) @db.Decimal(24, 2)
   estimatedDeliveryAt DateTime?
   rescheduledAt       DateTime?
   failedReason        String?
@@ -1208,31 +1208,31 @@ model InterGovernorateRoute {
   direction                 RouteDirection               @default(BIDIRECTIONAL)
   isActive                  Boolean                      @default(false) // Default inactive until admin-approved
   pricingMode               RoutePricingMode             @default(FIXED)
-  baseFee                   Float                        // Fixed route base fee
-  ratePerKm                 Float                        @default(0.0) // Per km if distance-based
+  baseFee                   Decimal  @db.Decimal(24, 2) // Fixed route base fee
+  ratePerKm                 Decimal  @default(0.0) @db.Decimal(24, 8) // Per km if distance-based
   roadDistanceKm            Float?                       // Configured road distance in km
-  minDeliveryFee            Float?                       // Minimum delivery fee cap
-  maxDeliveryFee            Float?                       // Maximum delivery fee cap
+  minDeliveryFee            Decimal?  @db.Decimal(24, 2) // Minimum delivery fee cap
+  maxDeliveryFee            Decimal?  @db.Decimal(24, 2) // Maximum delivery fee cap
   includedWeightKg          Float                        @default(5.0)
-  extraWeightRatePerKg      Float                        @default(100.0)
+  extraWeightRatePerKg      Decimal  @default(100.0) @db.Decimal(24, 8)
   volumetricDivisor         Float                        @default(5000.0)
   oversizedMaxDimensionCm   Float?                       @default(100.0)
   oversizedMaxWeightKg      Float?                       @default(30.0)
-  oversizedSurcharge        Float                        @default(0.0)
+  oversizedSurcharge        Decimal  @default(0.0) @db.Decimal(24, 2)
   expressSupported          Boolean                      @default(true)
-  expressSurcharge          Float                        @default(500.0)
+  expressSurcharge          Decimal  @default(500.0) @db.Decimal(24, 2)
   estimatedHoursMin         Int                          @default(24)
   estimatedHoursMax         Int                          @default(72)
   expressHoursMin           Int?                         @default(12)
   expressHoursMax           Int?                         @default(24)
-  remoteAreaSurcharge       Float                        @default(0.0)
-  specialHandlingSurcharge  Float                        @default(0.0)
+  remoteAreaSurcharge       Decimal  @default(0.0) @db.Decimal(24, 2)
+  specialHandlingSurcharge  Decimal  @default(0.0) @db.Decimal(24, 2)
   allowedMethodCodes        String                       @default("[\"seller_managed\",\"third_party_courier\",\"marketplace_managed\",\"intercity_transport\",\"pickup_point\",\"hub_to_hub\"]")
   approvedProviderId        String?                      // "yemen_post", "al_mamoon", "al_barq", "local_fleet"
   approvedProviderName      String?
-  providerBaseCost          Float                        @default(0.0)
-  providerPerKmCost         Float                        @default(0.0)
-  providerPerKgCost         Float                        @default(0.0)
+  providerBaseCost          Decimal  @default(0.0) @db.Decimal(24, 2)
+  providerPerKmCost         Decimal  @default(0.0) @db.Decimal(24, 8)
+  providerPerKgCost         Decimal  @default(0.0) @db.Decimal(24, 8)
   version                   Int                          @default(1)
   effectiveFrom             DateTime?
   effectiveTo               DateTime?
@@ -1257,12 +1257,12 @@ model InterGovernorateRouteMethod {
   methodNameAr       String
   methodNameEn       String
   isAvailable        Boolean               @default(true)
-  methodSurcharge    Float                 @default(0.0)
+  methodSurcharge    Decimal  @default(0.0) @db.Decimal(24, 2)
   estimatedHoursMin  Int?
   estimatedHoursMax  Int?
   providerId         String?
   providerName       String?
-  carrierBaseCost    Float                 @default(0.0)
+  carrierBaseCost    Decimal  @default(0.0) @db.Decimal(24, 2)
   createdAt          DateTime              @default(now())
   updatedAt          DateTime              @updatedAt
 
@@ -1347,11 +1347,11 @@ model HeavyVehicleClass {
   maxLengthCm                Float     // Maximum cargo length in cm
   maxWidthCm                 Float     // Maximum cargo width in cm
   maxHeightCm                Float     // Maximum cargo height in cm
-  baseFee                    Float     // Local minimum base charge (YER)
-  ratePerKm                  Float     // Local per km charge after base radius (YER/km)
-  interGovernorateHireRate   Float     // Dedicated inter-governorate transport hire rate (YER)
-  loadingFee                 Float     @default(0.0) // Standard labor loading charge
-  unloadingFee               Float     @default(0.0) // Standard labor unloading charge
+  baseFee                    Decimal  @db.Decimal(24, 2) // Local minimum base charge (YER)
+  ratePerKm                  Decimal  @db.Decimal(24, 8) // Local per km charge after base radius (YER/km)
+  interGovernorateHireRate   Decimal  @db.Decimal(24, 2) // Dedicated inter-governorate transport hire rate (YER)
+  loadingFee                 Decimal  @default(0.0) @db.Decimal(24, 2) // Standard labor loading charge
+  unloadingFee               Decimal  @default(0.0) @db.Decimal(24, 2) // Standard labor unloading charge
   supportedCargoTypes        String?   // Comma-separated: TILES,MARBLE,MACHINERY,GENERATORS,SOLAR,DOORS,APPLIANCES,GENERAL_BULKY
   requiresCrane              Boolean   @default(false)
   requiresForklift           Boolean   @default(false)
@@ -1382,7 +1382,7 @@ model HeavyDeliveryQuote {
   palletCount            Int?
   specialEquipment       String?   // FORKLIFT, CRANE, LOWBED, FLATBED
   notes                  String?
-  quotedFee              Float?
+  quotedFee              Decimal?  @db.Decimal(24, 2)
   currency               String    @default("YER")
   validUntil             DateTime?
   reviewedBy             String?   // Admin User ID who provided the quote
@@ -1411,7 +1411,7 @@ model Category {
   icon        String?
   image       String?
   sortOrder   Int        @default(0)
-  commissionRate Float?
+  commissionRate Decimal?  @db.Decimal(12, 8)
   isActive    Boolean    @default(true)
   createdAt   DateTime   @default(now())
   updatedAt   DateTime   @updatedAt
@@ -1451,9 +1451,9 @@ model Product {
   slug           String             @unique
   descriptionAr  String?
   descriptionEn  String?
-  price          Float
-  compareAtPrice Float?
-  commissionRate Float?
+  price          Decimal  @db.Decimal(24, 2)
+  compareAtPrice Decimal?  @db.Decimal(24, 2)
+  commissionRate Decimal?  @db.Decimal(12, 8)
   currency       String             @default("SAR")
   sku            String?            @unique
   barcode        String?
@@ -1547,8 +1547,8 @@ model ProductVariant {
   nameAr         String
   nameEn         String
   sku            String?     @unique
-  price          Float
-  compareAtPrice Float?
+  price          Decimal  @db.Decimal(24, 2)
+  compareAtPrice Decimal?  @db.Decimal(24, 2)
   stockQuantity  Int         @default(0)
   image          String?
   createdAt      DateTime    @default(now())
@@ -1644,7 +1644,7 @@ model CartItem {
   isFlashSale Boolean        @default(false)
   flashSaleItemId String?
   flashSaleReservationId String?
-  flashSaleUnitPrice Float?
+  flashSaleUnitPrice Decimal?  @db.Decimal(24, 2)
   reservationExpiresAt DateTime?
   createdAt  DateTime        @default(now())
   updatedAt  DateTime        @updatedAt
@@ -1674,28 +1674,28 @@ model Order {
   deliveryMethod       DeliveryMethod?        @relation(fields: [deliveryMethodId], references: [id])
   status               OrderStatus            @default(PENDING)
   currency             String                 @default("YER")
-  subtotal             Float
-  deliveryFee          Float                  @default(0.0)
-  discountAmount       Float                  @default(0.0)
-  taxAmount            Float                  @default(0.0)
-  total                Float
+  subtotal             Decimal  @db.Decimal(24, 2)
+  deliveryFee          Decimal  @default(0.0) @db.Decimal(24, 2)
+  discountAmount       Decimal  @default(0.0) @db.Decimal(24, 2)
+  taxAmount            Decimal  @default(0.0) @db.Decimal(24, 2)
+  total                Decimal  @db.Decimal(24, 2)
   couponCode           String?
   notes                String?
   // Voucher fields
   voucherId            String?
   voucherCode          String?
-  platformDiscount     Float                  @default(0.0)
-  sellerDiscount       Float                  @default(0.0)
-  shippingDiscount     Float                  @default(0.0)
-  platformFunding      Float                  @default(0.0)
-  sellerFunding        Float                  @default(0.0)
+  platformDiscount     Decimal  @default(0.0) @db.Decimal(24, 2)
+  sellerDiscount       Decimal  @default(0.0) @db.Decimal(24, 2)
+  shippingDiscount     Decimal  @default(0.0) @db.Decimal(24, 2)
+  platformFunding      Decimal  @default(0.0) @db.Decimal(24, 2)
+  sellerFunding        Decimal  @default(0.0) @db.Decimal(24, 2)
   // First-order free shipping snapshot
-  originalShippingAmount      Float?                 @default(0.0)
-  shippingPromotionDiscount    Float?                 @default(0.0)
-  customerShippingCharge       Float?                 @default(0.0)
-  platformShippingSubsidy      Float?                 @default(0.0)
-  sellerShippingContribution   Float?                 @default(0.0)
-  sellerDeliveryReimbursement  Float?                 @default(0.0)
+  originalShippingAmount      Decimal?  @default(0.0) @db.Decimal(24, 2)
+  shippingPromotionDiscount    Decimal?  @default(0.0) @db.Decimal(24, 2)
+  customerShippingCharge       Decimal?  @default(0.0) @db.Decimal(24, 2)
+  platformShippingSubsidy      Decimal?  @default(0.0) @db.Decimal(24, 2)
+  sellerShippingContribution   Decimal?  @default(0.0) @db.Decimal(24, 2)
+  sellerDeliveryReimbursement  Decimal?  @default(0.0) @db.Decimal(24, 2)
   shippingCostBearer           String?
   shippingPromotionId          String?
   shippingPromotionType        String?
@@ -1711,8 +1711,8 @@ model Order {
   hasDigitalItems      Boolean                @default(false)
   // SOUQNAA Coins Snapshot (§82)
   coinsUsed            Int                    @default(0)
-  coinDiscount         Float                  @default(0.0)
-  coinConversionRate   Float                  @default(100.0)
+  coinDiscount         Decimal  @default(0.0) @db.Decimal(24, 2)
+  coinConversionRate   Decimal  @default(100.0) @db.Decimal(12, 8)
   rewardPolicyVersion  String?
   coinCampaignId       String?
   coinTransactionId    String?
@@ -1762,21 +1762,21 @@ model SellerOrder {
   deliveryMethodId     String?
   deliveryMethod       DeliveryMethod?        @relation(fields: [deliveryMethodId], references: [id])
   status               SellerOrderStatus      @default(PENDING)
-  subtotal             Float
-  deliveryFee          Float                  @default(0.0)
-  taxAmount            Float                  @default(0.0)
-  commissionAmount      Float                  @default(0.0)
-  sellerPayout          Float
-  voucherDiscountAmount Float                  @default(0.0)
-  sellerFundedDiscount  Float                  @default(0.0)
-  platformFundedDiscount Float                 @default(0.0)
+  subtotal             Decimal  @db.Decimal(24, 2)
+  deliveryFee          Decimal  @default(0.0) @db.Decimal(24, 2)
+  taxAmount            Decimal  @default(0.0) @db.Decimal(24, 2)
+  commissionAmount      Decimal  @default(0.0) @db.Decimal(24, 2)
+  sellerPayout          Decimal  @db.Decimal(24, 2)
+  voucherDiscountAmount Decimal  @default(0.0) @db.Decimal(24, 2)
+  sellerFundedDiscount  Decimal  @default(0.0) @db.Decimal(24, 2)
+  platformFundedDiscount Decimal  @default(0.0) @db.Decimal(24, 2)
   // Free Shipping Delivery Breakdown
-  originalDeliveryFee          Float?                 @default(0.0)
-  shippingPromotionDiscount    Float?                 @default(0.0)
-  customerDeliveryCharge       Float?                 @default(0.0)
-  platformShippingSubsidy      Float?                 @default(0.0)
-  sellerShippingContribution   Float?                 @default(0.0)
-  sellerDeliveryReimbursement  Float?                 @default(0.0)
+  originalDeliveryFee          Decimal?  @default(0.0) @db.Decimal(24, 2)
+  shippingPromotionDiscount    Decimal?  @default(0.0) @db.Decimal(24, 2)
+  customerDeliveryCharge       Decimal?  @default(0.0) @db.Decimal(24, 2)
+  platformShippingSubsidy      Decimal?  @default(0.0) @db.Decimal(24, 2)
+  sellerShippingContribution   Decimal?  @default(0.0) @db.Decimal(24, 2)
+  sellerDeliveryReimbursement  Decimal?  @default(0.0) @db.Decimal(24, 2)
   shippingCostBearer           String?
   // Delivery distance snapshot for this seller sub-order
   distanceKm           Float?
@@ -1786,7 +1786,7 @@ model SellerOrder {
   isInterGovernorate          Boolean                @default(false)
   interGovernorateRouteKey    String?
   trackingNumber              String?
-  carrierCost                 Float?                 @default(0.0)
+  carrierCost                 Decimal?  @default(0.0) @db.Decimal(24, 2)
   carrierName                 String?
   pickupPointId               String?
   deliveredAt          DateTime?              // Server-authoritative delivery timestamp
@@ -1854,20 +1854,20 @@ model OrderItem {
   variant       ProductVariant? @relation(fields: [variantId], references: [id])
   productNameAr String
   productNameEn String
-  unitPrice     Float
+  unitPrice     Decimal  @db.Decimal(24, 2)
   quantity      Int
-  totalPrice    Float
-  taxAmount     Float                  @default(0.0)
+  totalPrice    Decimal  @db.Decimal(24, 2)
+  taxAmount     Decimal  @default(0.0) @db.Decimal(24, 2)
   isFlashSale   Boolean         @default(false)
   campaignId    String?
   flashSaleItemId String?
-  originalPrice Float?
-  flashSalePrice Float?
+  originalPrice Decimal?  @db.Decimal(24, 2)
+  flashSalePrice Decimal?  @db.Decimal(24, 2)
   discountType  String?
-  discountValue Float?
-  discountAmount Float?
+  discountValue Decimal?  @db.Decimal(24, 8)
+  discountAmount Decimal?  @db.Decimal(24, 2)
   allocatedStock             Int?
-  voucherDiscountAmount      Float                  @default(0.0)
+  voucherDiscountAmount      Decimal  @default(0.0) @db.Decimal(24, 2)
   fulfillmentType            FulfillmentType        @default(PHYSICAL)
   digitalFulfillmentStatus   DigitalFulfillmentStatus?
   createdAt                  DateTime               @default(now())
@@ -2010,7 +2010,7 @@ model ReturnRequest {
   reason        String
   description   String?
   status        ReturnRequestStatus @default(PENDING)
-  refundAmount  Float?
+  refundAmount  Decimal?  @db.Decimal(24, 2)
   resolvedBy    String?             // userId
   resolvedAt    DateTime?
   createdAt     DateTime            @default(now())
@@ -2046,7 +2046,7 @@ model Payment {
   order         Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
   method        PaymentMethodType    @default(CASH_ON_DELIVERY)
   status        PaymentStatus        @default(PENDING)
-  amount        Float
+  amount        Decimal  @db.Decimal(24, 2)
   currency      String               @default("SAR")
   transactionId        String?
   paidAt               DateTime?
@@ -2070,7 +2070,7 @@ model PaymentTransaction {
   payment     Payment       @relation(fields: [paymentId], references: [id], onDelete: Cascade)
   gateway     String        // e.g. Mada, ApplePay, Stripe, HyperPay, Cash
   referenceId String?
-  amount      Float
+  amount      Decimal  @db.Decimal(24, 2)
   status      PaymentStatus
   rawResponse String?       // JSON response from payment gateway
   createdAt   DateTime      @default(now())
@@ -2086,9 +2086,9 @@ model Coupon {
   id            String       @id @default(uuid())
   code          String       @unique
   discountType  DiscountType @default(PERCENTAGE)
-  discountValue Float
-  minOrderValue Float?
-  maxDiscount   Float?
+  discountValue Decimal  @db.Decimal(24, 8)
+  minOrderValue Decimal?  @db.Decimal(24, 2)
+  maxDiscount   Decimal?  @db.Decimal(24, 2)
   usageLimit    Int?
   usageCount    Int          @default(0)
   validFrom     DateTime
@@ -2115,11 +2115,11 @@ model Voucher {
 
   voucherType             VoucherType         @default(DISCOUNT)
   discountType            VoucherDiscountType @default(PERCENTAGE)
-  discountValue           Float
-  maximumDiscount         Float?
+  discountValue           Decimal  @db.Decimal(24, 8)
+  maximumDiscount         Decimal?  @db.Decimal(24, 2)
 
-  minimumOrderAmount      Float?              @default(0.0)
-  minimumEligibleAmount   Float?              @default(0.0)
+  minimumOrderAmount      Decimal?  @default(0.0) @db.Decimal(24, 2)
+  minimumEligibleAmount   Decimal?  @default(0.0) @db.Decimal(24, 2)
 
   currency                String              @default("SAR")
 
@@ -2152,7 +2152,7 @@ model Voucher {
   fundingType             VoucherFundingType  @default(PLATFORM)
 
   freeShipping            Boolean             @default(false)
-  maximumShippingDiscount Float?
+  maximumShippingDiscount Decimal?  @db.Decimal(24, 2)
 
   createdBy               String?
   createdAt               DateTime            @default(now())
@@ -2252,9 +2252,9 @@ model VoucherRedemption {
   order          Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
   sellerId       String?
   seller         Seller?            @relation(fields: [sellerId], references: [id], onDelete: SetNull)
-  discountAmount Float
+  discountAmount Decimal  @db.Decimal(24, 2)
   fundingType    VoucherFundingType
-  eligibleAmount Float
+  eligibleAmount Decimal  @db.Decimal(24, 2)
   currency       String             @default("SAR")
   idempotencyKey String?
   redeemedAt     DateTime           @default(now())
@@ -2275,7 +2275,7 @@ model VoucherDiscountAllocation {
   orderItem      OrderItem?         @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
   sellerId       String?
   productId      String?
-  discountAmount Float
+  discountAmount Decimal  @db.Decimal(24, 2)
   fundingType    VoucherFundingType
   createdAt      DateTime           @default(now())
 
@@ -2305,12 +2305,12 @@ model Promotion {
 model FirstOrderFreeShippingConfig {
   id                          String                      @id @default(uuid())
   enabled                     Boolean                     @default(true)
-  minOrderAmount              Float                       @default(0.0)
-  maxDiscount                 Float?
+  minOrderAmount              Decimal  @default(0.0) @db.Decimal(24, 2)
+  maxDiscount                 Decimal?  @db.Decimal(24, 2)
   costBearer                  ShippingPromotionCostBearer @default(PLATFORM)
-  platformSubsidyLimit        Float?
-  sellerContributionLimit     Float?
-  sharedPlatformPercentage    Float?                      @default(70.0)
+  platformSubsidyLimit        Decimal?  @db.Decimal(24, 2)
+  sellerContributionLimit     Decimal?  @db.Decimal(24, 2)
+  sharedPlatformPercentage    Decimal?  @default(70.0) @db.Decimal(12, 8)
   allowedDeliveryMethods      String[]                    @default(["standard", "asap", "scheduled"])
   allowedZones                String[]                    @default([])
   allowedSellers              String[]                    @default([])
@@ -2318,8 +2318,8 @@ model FirstOrderFreeShippingConfig {
   endAt                       DateTime?
   usageLimit                  Int?
   customerLimit               Int                         @default(1)
-  platformBudget              Float?
-  consumedBudget              Float                       @default(0.0)
+  platformBudget              Decimal?  @db.Decimal(24, 2)
+  consumedBudget              Decimal  @default(0.0) @db.Decimal(24, 2)
   requireVerifiedPhone        Boolean                     @default(false)
   requireVerifiedEmail        Boolean                     @default(false)
   abuseProtectionEnabled      Boolean                     @default(true)
@@ -2342,10 +2342,10 @@ model PromotionReservation {
   cartId                      String?
   checkoutId                  String?
   status                      PromotionReservationStatus  @default(RESERVED)
-  originalShippingAmount      Float                       @default(0.0)
-  discountAmount              Float                       @default(0.0)
-  platformSubsidy             Float                       @default(0.0)
-  sellerContribution          Float                       @default(0.0)
+  originalShippingAmount      Decimal  @default(0.0) @db.Decimal(24, 2)
+  discountAmount              Decimal  @default(0.0) @db.Decimal(24, 2)
+  platformSubsidy             Decimal  @default(0.0) @db.Decimal(24, 2)
+  sellerContribution          Decimal  @default(0.0) @db.Decimal(24, 2)
   costBearer                  ShippingPromotionCostBearer @default(PLATFORM)
   reservedAt                  DateTime                    @default(now())
   expiresAt                   DateTime
@@ -2375,11 +2375,11 @@ model PromotionUsage {
   reservationId               String?
   reservation                 PromotionReservation?       @relation(fields: [reservationId], references: [id], onDelete: SetNull)
   costBearer                  ShippingPromotionCostBearer @default(PLATFORM)
-  originalShippingAmount      Float                       @default(0.0)
-  discountAmount              Float                       @default(0.0)
-  platformSubsidy             Float                       @default(0.0)
-  sellerContribution          Float                       @default(0.0)
-  sellerDeliveryReimbursement Float                       @default(0.0)
+  originalShippingAmount      Decimal  @default(0.0) @db.Decimal(24, 2)
+  discountAmount              Decimal  @default(0.0) @db.Decimal(24, 2)
+  platformSubsidy             Decimal  @default(0.0) @db.Decimal(24, 2)
+  sellerContribution          Decimal  @default(0.0) @db.Decimal(24, 2)
+  sellerDeliveryReimbursement Decimal  @default(0.0) @db.Decimal(24, 2)
   status                      String                      @default("CONSUMED")
   consumedAt                  DateTime                    @default(now())
   restoredAt                  DateTime?
@@ -2402,7 +2402,7 @@ model PromotionEligibilityAudit {
   status         FirstOrderEligibilityStatus
   reason         String?
   signals        String?
-  cartTotal      Float?
+  cartTotal      Decimal?  @db.Decimal(24, 2)
   ipAddress      String?
   userAgent      String?
   createdAt      DateTime                    @default(now())
@@ -2447,11 +2447,11 @@ model ShippingPromotion {
   startAt                     DateTime?
   endAt                       DateTime?
 
-  minimumOrderAmount          Float                           @default(0.0)
-  maximumDiscountAmount       Float?                          // null = full original delivery fee covered
+  minimumOrderAmount          Decimal  @default(0.0) @db.Decimal(24, 2)
+  maximumDiscountAmount       Decimal?  @db.Decimal(24, 2) // null = full original delivery fee covered
 
-  percentageDiscount          Float?                          @default(100.0) // 100% = full free shipping
-  fixedDiscount               Float?                          // fixed discount amount if not percentage
+  percentageDiscount          Decimal?  @default(100.0) @db.Decimal(12, 8) // 100% = full free shipping
+  fixedDiscount               Decimal?  @db.Decimal(24, 2) // fixed discount amount if not percentage
 
   customerEligibilityRules    Json?                           @default("{}")
   sellerEligibilityRules      Json?                           @default("{}")
@@ -2465,10 +2465,10 @@ model ShippingPromotion {
   allowedProducts             String[]                        @default([])
   allowedCategories           String[]                        @default([])
 
-  platformSubsidyRate         Float?                          @default(70.0)
-  sellerContributionRate      Float?                          @default(30.0)
-  platformSubsidyLimit        Float?
-  sellerContributionLimit     Float?
+  platformSubsidyRate         Decimal?  @default(70.0) @db.Decimal(12, 8)
+  sellerContributionRate      Decimal?  @default(30.0) @db.Decimal(12, 8)
+  platformSubsidyLimit        Decimal?  @db.Decimal(24, 2)
+  sellerContributionLimit     Decimal?  @db.Decimal(24, 2)
 
   customerUsageLimit          Int?                            @default(1)
   sellerUsageLimit            Int?
@@ -2478,9 +2478,9 @@ model ShippingPromotion {
   campaignId                  String?
   campaign                    Campaign?                       @relation(fields: [campaignId], references: [id], onDelete: SetNull)
 
-  campaignBudget              Float?
-  consumedBudget              Float                           @default(0.0)
-  remainingBudget             Float?
+  campaignBudget              Decimal?  @db.Decimal(24, 2)
+  consumedBudget              Decimal  @default(0.0) @db.Decimal(24, 2)
+  remainingBudget             Decimal?  @db.Decimal(24, 2)
 
   requiresVerifiedPhone       Boolean                         @default(false)
   requiresVerifiedEmail       Boolean                         @default(false)
@@ -2511,10 +2511,10 @@ model ShippingPromotionBudgetTransaction {
   promotion                   ShippingPromotion     @relation(fields: [promotionId], references: [id], onDelete: Cascade)
   orderId                     String?
   reservationId               String?
-  amount                      Float
+  amount                      Decimal  @db.Decimal(24, 2)
   type                        String                // RESERVATION, CONSUMPTION, RELEASE, RESTORATION, MANUAL_ADJUSTMENT
-  balanceBefore               Float
-  balanceAfter                Float
+  balanceBefore               Decimal  @db.Decimal(24, 2)
+  balanceAfter                Decimal  @db.Decimal(24, 2)
   reference                   String?
   createdAt                   DateTime              @default(now())
 
@@ -2558,8 +2558,8 @@ model FlashSaleProduct {
   flashSale      FlashSale @relation(fields: [flashSaleId], references: [id], onDelete: Cascade)
   productId      String
   product        Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
-  discountPrice  Float
-  discountPercent Float
+  discountPrice  Decimal  @db.Decimal(24, 2)
+  discountPercent Decimal  @db.Decimal(12, 8)
   limitPerUser   Int       @default(1)
   soldQuantity   Int       @default(0)
 
@@ -2596,7 +2596,7 @@ model FlashSaleCampaign {
   allowedCustomerSegments String?
   allowedCountries        String?
   allowedCities           String?
-  minimumOrderAmount      Float?
+  minimumOrderAmount      Decimal?  @db.Decimal(24, 2)
   maximumOrders           Int?
   publishedAt             DateTime?
   cancelledAt             DateTime?
@@ -2626,11 +2626,11 @@ model FlashSaleItem {
   variantId               String?
   variant                 ProductVariant?       @relation(fields: [variantId], references: [id], onDelete: SetNull)
   skuId                   String?
-  originalPrice           Float
-  flashSalePrice          Float
+  originalPrice           Decimal  @db.Decimal(24, 2)
+  flashSalePrice          Decimal  @db.Decimal(24, 2)
   discountType            FlashSaleDiscountType @default(PERCENTAGE)
-  discountValue           Float
-  maximumDiscount         Float?
+  discountValue           Decimal  @db.Decimal(24, 8)
+  maximumDiscount         Decimal?  @db.Decimal(24, 2)
   allocatedStock          Int
   reservedStock           Int                   @default(0)
   soldStock               Int                   @default(0)
@@ -2639,7 +2639,7 @@ model FlashSaleItem {
   minimumPurchaseQuantity Int                   @default(1)
   maximumPurchaseQuantity Int?
   status                  FlashSaleItemStatus   @default(ACTIVE)
-  sellerProposedPrice     Float?
+  sellerProposedPrice     Decimal?  @db.Decimal(24, 2)
   sellerProposedStock     Int?
   submittedAt             DateTime?
   reviewedAt              DateTime?
@@ -2669,7 +2669,7 @@ model FlashSaleSellerSubmission {
   product               Product                   @relation(fields: [productId], references: [id], onDelete: Cascade)
   variantId             String?
   variant               ProductVariant?           @relation(fields: [variantId], references: [id], onDelete: SetNull)
-  proposedPrice         Float
+  proposedPrice         Decimal  @db.Decimal(24, 2)
   proposedStock         Int
   proposedPurchaseLimit Int                       @default(1)
   notes                 String?
@@ -2698,8 +2698,8 @@ model FlashSaleReservation {
   checkoutId      String?
   orderId         String?
   quantity        Int
-  unitPrice       Float
-  totalAmount     Float
+  unitPrice       Decimal  @db.Decimal(24, 2)
+  totalAmount     Decimal  @db.Decimal(24, 2)
   status          FlashSaleReservationStatus @default(RESERVED)
   idempotencyKey  String?                    @unique
   expiresAt       DateTime
@@ -2748,12 +2748,12 @@ model WishlistItem {
   product                 Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
   variantId               String?
   variant                 ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
-  addedPrice              Float           @default(0.0)
-  currentPrice            Float           @default(0.0)
+  addedPrice              Decimal  @default(0.0) @db.Decimal(24, 2)
+  currentPrice            Decimal  @default(0.0) @db.Decimal(24, 2)
   priceCurrency           String          @default("SAR")
   priceDropAlertEnabled   Boolean         @default(true)
   backInStockAlertEnabled Boolean         @default(true)
-  lastNotifiedPrice       Float?
+  lastNotifiedPrice       Decimal?  @db.Decimal(24, 2)
   createdAt               DateTime        @default(now())
   updatedAt               DateTime        @default(now()) @updatedAt
 
@@ -2773,8 +2773,8 @@ model WishlistAlert {
   userId         String
   user           User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   alertType      WishlistAlertType
-  oldPrice       Float?
-  newPrice       Float?
+  oldPrice       Decimal?  @db.Decimal(24, 2)
+  newPrice       Decimal?  @db.Decimal(24, 2)
   currency       String              @default("SAR")
   threshold      Float?
   status         WishlistAlertStatus @default(PENDING)
@@ -3240,10 +3240,10 @@ model SellerBalance {
   id                    String              @id @default(uuid())
   sellerId              String              @unique
   seller                Seller              @relation(fields: [sellerId], references: [id], onDelete: Cascade)
-  availableBalance      Float               @default(0.0)
-  pendingBalance        Float               @default(0.0)
-  withdrawnBalance      Float               @default(0.0)
-  outstandingCommission Float               @default(0.0) // Platform commission liability owed by seller
+  availableBalance      Decimal  @default(0.0) @db.Decimal(24, 2)
+  pendingBalance        Decimal  @default(0.0) @db.Decimal(24, 2)
+  withdrawnBalance      Decimal  @default(0.0) @db.Decimal(24, 2)
+  outstandingCommission Decimal  @default(0.0) @db.Decimal(24, 2) // Platform commission liability owed by seller
   currency              String              @default("YER")
   updatedAt             DateTime            @updatedAt
 
@@ -3261,7 +3261,7 @@ model SellerTransaction {
   reversalOfTransactionId String?
   reversalOfTransaction SellerTransaction? @relation("SellerTransactionReversal", fields: [reversalOfTransactionId], references: [id], onDelete: Restrict)
   reversalEntries SellerTransaction[] @relation("SellerTransactionReversal")
-  amount          Float
+  amount          Decimal  @db.Decimal(24, 2)
   type            TransactionType
   referenceId     String?         // Order ID or Withdrawal ID
   idempotencyKey  String?         @unique
@@ -3278,7 +3278,7 @@ model Withdrawal {
   id                 String              @id @default(uuid())
   sellerId           String
   seller             Seller              @relation(fields: [sellerId], references: [id], onDelete: Cascade)
-  amount             Float
+  amount             Decimal  @db.Decimal(24, 2)
   currency           String              @default("YER")
   bankName           String?
   iban               String?
@@ -3319,10 +3319,10 @@ model WalletDeposit {
   user              User           @relation("UserDeposits", fields: [userId], references: [id], onDelete: Cascade)
   sellerId          String?
   seller            Seller?        @relation("SellerDeposits", fields: [sellerId], references: [id], onDelete: Cascade)
-  amount            Float
-  approvedAmount    Float?         // Authoritative amount verified/approved by Admin
-  outstandingBefore Float?         // Outstanding liability before deposit approval
-  outstandingAfter  Float?         // Outstanding liability after deposit approval
+  amount            Decimal  @db.Decimal(24, 2)
+  approvedAmount    Decimal?  @db.Decimal(24, 2) // Authoritative amount verified/approved by Admin
+  outstandingBefore Decimal?  @db.Decimal(24, 2) // Outstanding liability before deposit approval
+  outstandingAfter  Decimal?  @db.Decimal(24, 2) // Outstanding liability after deposit approval
   currency          String         @default("YER")
   walletProvider    String         // KURAIMI, CASHPAY, ONECASH, JAWALI, JAIB, YEMEN_WALLET, BANK_TRANSFER
   transferReference String         // Reference number from bank/wallet slip
@@ -3363,9 +3363,9 @@ model SellerOutstanding {
   seller          Seller            @relation("SellerOutstandings", fields: [sellerId], references: [id], onDelete: Cascade)
   sourceType      String            @default("ORDER_COMMISSION") // ORDER_COMMISSION, ADJUSTMENT, MANUAL, REFUND_LIABILITY
   sourceReference String?           // sellerOrderId or orderNumber
-  amount          Float             // Initial outstanding liability amount
-  paidAmount      Float             @default(0.0)
-  remainingAmount Float             // amount - paidAmount
+  amount          Decimal  @db.Decimal(24, 2) // Initial outstanding liability amount
+  paidAmount      Decimal  @default(0.0) @db.Decimal(24, 2)
+  remainingAmount Decimal  @db.Decimal(24, 2) // amount - paidAmount
   currency        String            @default("YER")
   status          OutstandingStatus @default(OPEN)
   warningLevel    String            @default("NORMAL") // NORMAL, WARNING, CRITICAL, RESTRICTED
@@ -3407,11 +3407,11 @@ model CodFinancialObligation {
   orderId               String?
   order                 Order?              @relation(fields: [orderId], references: [id], onDelete: SetNull)
   orderNumber           String
-  obligationAmount      Float
-  walletDeduction       Float               @default(0.0)
-  remainingObligation   Float
-  verifiedPaymentAmount Float               @default(0.0)
-  outstandingAmount     Float
+  obligationAmount      Decimal  @db.Decimal(24, 2)
+  walletDeduction       Decimal  @default(0.0) @db.Decimal(24, 2)
+  remainingObligation   Decimal  @db.Decimal(24, 2)
+  verifiedPaymentAmount Decimal  @default(0.0) @db.Decimal(24, 2)
+  outstandingAmount     Decimal  @db.Decimal(24, 2)
   currency              String              @default("YER")
   status                CodObligationStatus @default(PENDING_PAYMENT)
   walletTransactionId   String?
@@ -3483,13 +3483,13 @@ model SellerRiskProfile {
   seller                 Seller         @relation(fields: [sellerId], references: [id], onDelete: Cascade)
   riskTier               SellerRiskTier @default(NORMAL)
   riskScore              Float          @default(0.0) // 0 - 100
-  reservePercentage      Float          @default(0.10) // 10% baseline
+  reservePercentage      Decimal  @default(0.10) @db.Decimal(12, 8) // 10% baseline
   reserveHoldingDays     Int            @default(30)   // 30 days baseline
-  maxReservePercentage   Float          @default(0.30) // 30% cap
-  maxExposureLimit       Float          @default(50000.0)
-  totalReservedBalance   Float          @default(0.0)
-  totalUnsecuredExposure Float          @default(0.0)
-  totalDebtRecovered     Float          @default(0.0)
+  maxReservePercentage   Decimal  @default(0.30) @db.Decimal(12, 8) // 30% cap
+  maxExposureLimit       Decimal  @default(50000.0) @db.Decimal(24, 2)
+  totalReservedBalance   Decimal  @default(0.0) @db.Decimal(24, 2)
+  totalUnsecuredExposure Decimal  @default(0.0) @db.Decimal(24, 2)
+  totalDebtRecovered     Decimal  @default(0.0) @db.Decimal(24, 2)
   newOrdersPaused        Boolean        @default(false)
   withdrawalsRestricted  Boolean        @default(false)
   lastEvaluatedAt        DateTime       @default(now())
@@ -3518,9 +3518,9 @@ model SellerReserveAllocation {
   originatingSellerOrderId String?   @unique
   originatingSellerOrder SellerOrder? @relation(fields: [originatingSellerOrderId], references: [id], onDelete: SetNull)
   idempotencyKey    String?          @unique
-  amount             Float
+  amount             Decimal  @db.Decimal(24, 2)
   currency           String         @default("YER")
-  reservePercentage  Float          @default(0.10)
+  reservePercentage  Decimal  @default(0.10) @db.Decimal(12, 8)
   riskTier           String         @default("NORMAL")
   holdingDays        Int            @default(30)
   releaseEligibleAt  DateTime
@@ -3556,7 +3556,7 @@ model DebtRecoveryAllocation {
   deposit         WalletDeposit?     @relation(fields: [depositId], references: [id], onDelete: SetNull)
   outstandingId   String
   outstanding     SellerOutstanding  @relation(fields: [outstandingId], references: [id], onDelete: Cascade)
-  amount          Float
+  amount          Decimal  @db.Decimal(24, 2)
   currency        String             @default("YER")
   recoveredFrom   String             // SETTLEMENT, DEPOSIT, RESERVE
   transactionRef  String?
@@ -3599,9 +3599,9 @@ model ReconciliationRun {
   status               String                    @default("COMPLETED") // RUNNING, COMPLETED, FAILED, COMPLETED_WITH_EXCEPTIONS
   totalSellersChecked  Int                       @default(0)
   totalDiscrepancies   Int                       @default(0)
-  totalExposure        Float                     @default(0.0)
-  totalReserves        Float                     @default(0.0)
-  totalDebt            Float                     @default(0.0)
+  totalExposure        Decimal  @default(0.0) @db.Decimal(24, 2)
+  totalReserves        Decimal  @default(0.0) @db.Decimal(24, 2)
+  totalDebt            Decimal  @default(0.0) @db.Decimal(24, 2)
   startedAt            DateTime                  @default(now())
   completedAt          DateTime?
   summary              String?                   // JSON
@@ -3621,9 +3621,9 @@ model ReconciliationException {
   entityId           String?
   severity           String             @default("MEDIUM") // LOW, MEDIUM, HIGH, CRITICAL
   status             String             @default("OPEN")   // OPEN, INVESTIGATING, RESOLVED, ESCALATED
-  expectedAmount     Float?
-  actualAmount       Float?
-  discrepancy        Float?
+  expectedAmount     Decimal?  @db.Decimal(24, 2)
+  actualAmount       Decimal?  @db.Decimal(24, 2)
+  discrepancy        Decimal?  @db.Decimal(24, 2)
   description        String
   resolvedByAdminId  String?
   resolvedAt         DateTime?
@@ -3657,15 +3657,15 @@ model SellerSavedWallet {
 model Commission {
   id            String   @id @default(uuid())
   sellerOrderId String   @unique
-  rate          Float
-  amount        Float
+  rate          Decimal  @db.Decimal(12, 8)
+  amount        Decimal  @db.Decimal(24, 2)
   createdAt     DateTime @default(now())
 }
 
 model Refund {
   id        String   @id @default(uuid())
   orderId   String
-  amount    Float
+  amount    Decimal  @db.Decimal(24, 2)
   reason    String
   status    String   @default("COMPLETED")
   createdAt DateTime @default(now())
@@ -3685,7 +3685,7 @@ model Dispute {
   status      DisputeStatus @default(OPEN)
   resolution  String?
   decision    String?       // FULL_REFUND, PARTIAL_REFUND, REJECTED, SELLER_FAVOR
-  refundAmount Float?
+  refundAmount Decimal?  @db.Decimal(24, 2)
   adminNotes  String?
   createdAt   DateTime      @default(now())
   updatedAt   DateTime      @updatedAt
@@ -4006,7 +4006,7 @@ model Campaign {
   priority         Int                    @default(0)
   ownerType        String                 @default("ADMIN") // "ADMIN", "SELLER"
   ownerId          String?                // sellerId or storeId
-  budget           Float?                 @default(0)
+  budget           Decimal?  @default(0) @db.Decimal(24, 2)
   currency         String                 @default("YER")
   timezone         String                 @default("Asia/Aden")
   targetingEnabled Boolean                @default(false)
@@ -4284,7 +4284,7 @@ model CampaignAttribution {
   sessionId             String?
   orderId               String?
   touchpointType        String            @default("CLICK") // "CLICK", "IMPRESSION"
-  revenue               Float             @default(0.0)
+  revenue               Decimal  @default(0.0) @db.Decimal(24, 2)
   currency              String            @default("YER")
   attributionWindowDays Int               @default(7)
   convertedAt           DateTime          @default(now())
@@ -4342,9 +4342,9 @@ model CampaignProduct {
 
   status          CampaignProductStatus @default(SUBMITTED)
 
-  originalPrice   Float
-  campaignPrice   Float
-  discountPercent Float
+  originalPrice   Decimal  @db.Decimal(24, 2)
+  campaignPrice   Decimal  @db.Decimal(24, 2)
+  discountPercent Decimal  @db.Decimal(12, 8)
 
   campaignStock   Int                   @default(0)
   reservedStock   Int                   @default(0)
@@ -4430,7 +4430,7 @@ model SellerPromotionPackage {
   status                SellerPackageStatus @default(ACTIVE)
 
   // Pricing
-  price                 Float               // Total package price in currency
+  price                 Decimal  @db.Decimal(24, 2) // Total package price in currency
   currency              String              @default("YER")
 
   // Duration
@@ -4478,9 +4478,9 @@ model SellerPromotion {
   placementKey          String
 
   // Budget / spend tracking
-  totalBudget           Float                   // = package price at time of creation
-  spentAmount           Float                   @default(0.0)
-  remainingBudget       Float                   // = totalBudget - spentAmount (kept in sync)
+  totalBudget           Decimal  @db.Decimal(24, 2) // = package price at time of creation
+  spentAmount           Decimal  @default(0.0) @db.Decimal(24, 2)
+  remainingBudget       Decimal  @db.Decimal(24, 2) // = totalBudget - spentAmount (kept in sync)
   currency              String                  @default("YER")
 
   // Creative (optional — seller may upload or system auto-generates)
@@ -4503,7 +4503,7 @@ model SellerPromotion {
   clickCount            Int                     @default(0)
   conversionCount       Int                     @default(0)
   orderCount            Int                     @default(0)
-  revenue               Float                   @default(0.0)
+  revenue               Decimal  @default(0.0) @db.Decimal(24, 2)
 
   // Moderation
   adminNote             String?
@@ -4559,7 +4559,7 @@ model SellerPromotionPayment {
   sellerId          String
 
   // Amounts
-  amount            Float           // Charged or refunded (positive = charge, negative = refund)
+  amount            Decimal  @db.Decimal(24, 2) // Charged or refunded (positive = charge, negative = refund)
   currency          String          @default("YER")
 
   // References into SellerBalance / SellerTransaction
@@ -4593,8 +4593,8 @@ model PromotionDailyStats {
   clicks          Int             @default(0)
   addToCarts      Int             @default(0)
   orders          Int             @default(0)
-  revenue         Float           @default(0.0)
-  spend           Float           @default(0.0)
+  revenue         Decimal  @default(0.0) @db.Decimal(24, 2)
+  spend           Decimal  @default(0.0) @db.Decimal(24, 2)
   ctr             Float           @default(0.0) // clicks / impressions
   conversionRate  Float           @default(0.0) // orders / clicks
   roas            Float           @default(0.0) // revenue / spend
@@ -4797,7 +4797,7 @@ model RefundPolicyConfig {
   adminEscalationEnabled     Boolean  @default(true)
   manualWalletRefundEnabled  Boolean  @default(true)
   dualApprovalEnabled        Boolean  @default(false)
-  dualApprovalThresholdYER   Float    @default(50000.0)
+  dualApprovalThresholdYER   Decimal  @default(50000.0) @db.Decimal(24, 2)
   updatedBy                  String?
   updatedAt                  DateTime @updatedAt
   createdAt                  DateTime @default(now())
@@ -4819,8 +4819,8 @@ model RefundRequest {
   reason                 RefundReason?          @relation(fields: [reasonId], references: [id])
   reasonText             String
   description            String?
-  requestedAmount        Float
-  approvedAmount         Float?
+  requestedAmount        Decimal  @db.Decimal(24, 2)
+  approvedAmount         Decimal?  @db.Decimal(24, 2)
   currency               String                 @default("YER")
   refundMethod           RefundMethod?
   destination            RefundDestination?     @default(CUSTOMER_WALLET)
@@ -4865,7 +4865,7 @@ model SellerRefundDecision {
   seller      Seller        @relation(fields: [sellerId], references: [id], onDelete: Cascade)
   decision    String        // ACCEPT, REJECT
   reason      String?
-  amount      Float
+  amount      Decimal  @db.Decimal(24, 2)
   createdAt   DateTime      @default(now())
   createdBy   String
 
@@ -4905,9 +4905,9 @@ model RefundAdjustment {
   refund                  RefundRequest @relation(fields: [refundId], references: [id], onDelete: Cascade)
   adminId                 String
   admin                   User          @relation("AdminRefundAdjustments", fields: [adminId], references: [id])
-  originalRequestedAmount  Float
-  approvedAmount          Float
-  difference              Float
+  originalRequestedAmount  Decimal  @db.Decimal(24, 2)
+  approvedAmount          Decimal  @db.Decimal(24, 2)
+  difference              Decimal  @db.Decimal(24, 2)
   reason                  String
   createdAt               DateTime      @default(now())
 
@@ -4938,7 +4938,7 @@ model CustomerWalletWithdrawal {
   user                 User      @relation("CustomerWithdrawals", fields: [userId], references: [id], onDelete: Cascade)
   savedWalletId        String?
   savedWallet          CustomerSavedWallet? @relation(fields: [savedWalletId], references: [id], onDelete: SetNull)
-  amount               Float
+  amount               Decimal  @db.Decimal(24, 2)
   currency             String    @default("YER")
   status               String    @default("PENDING") // PENDING, APPROVED, COMPLETED, REJECTED
   // Snapshot at request time (in case saved wallet is later deleted)
@@ -4967,8 +4967,8 @@ model WalletAccount {
   userId           String              @unique
   user             User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   currency         String              @default("YER")
-  availableBalance Float               @default(0.0)
-  pendingBalance   Float               @default(0.0)
+  availableBalance Decimal  @default(0.0) @db.Decimal(24, 2)
+  pendingBalance   Decimal  @default(0.0) @db.Decimal(24, 2)
   createdAt        DateTime            @default(now())
   updatedAt        DateTime            @updatedAt
 
@@ -4984,10 +4984,10 @@ model WalletLedgerEntry {
   walletAccount   WalletAccount  @relation(fields: [walletAccountId], references: [id], onDelete: Cascade)
   type            WalletTxType
   direction       String         // CREDIT, DEBIT
-  amount          Float
+  amount          Decimal  @db.Decimal(24, 2)
   currency        String         @default("YER")
-  balanceBefore   Float
-  balanceAfter    Float
+  balanceBefore   Decimal  @db.Decimal(24, 2)
+  balanceAfter    Decimal  @db.Decimal(24, 2)
   referenceType   String         // REFUND, MANUAL_TRANSFER, ADJUSTMENT, WITHDRAWAL
   referenceId     String?
   status          WalletTxStatus @default(COMPLETED)
@@ -5009,7 +5009,7 @@ model WalletTransaction {
   refund                 RefundRequest? @relation(fields: [refundId], references: [id], onDelete: SetNull)
   type                   WalletTxType
   status                 WalletTxStatus @default(PENDING)
-  amount                 Float
+  amount                 Decimal  @db.Decimal(24, 2)
   currency               String         @default("YER")
   referenceNumber        String         @unique
   externalReference      String?
@@ -5036,7 +5036,7 @@ model ManualWalletTransferRequest {
   walletNumberMasked           String               // e.g. 77******123
   walletNumberEncrypted        String?              // Full wallet number storage for authorized financial admins
   holderName                   String?
-  amount                       Float
+  amount                       Decimal  @db.Decimal(24, 2)
   currency                     String               @default("YER")
   status                       ManualTransferStatus @default(REQUESTED)
   externalTransactionReference String?
@@ -5085,8 +5085,8 @@ model RefundRequestItem {
   variantId        String?
   variant          ProductVariant? @relation(fields: [variantId], references: [id])
   quantity         Int
-  requestedAmount  Float
-  approvedAmount   Float?
+  requestedAmount  Decimal  @db.Decimal(24, 2)
+  approvedAmount   Decimal?  @db.Decimal(24, 2)
   createdAt        DateTime      @default(now())
 
   @@index([refundRequestId])
@@ -5153,7 +5153,7 @@ model FinancialTransaction {
   refundRequest      RefundRequest?           @relation(fields: [refundRequestId], references: [id], onDelete: SetNull)
   sellerId           String?
   seller             Seller?                  @relation(fields: [sellerId], references: [id], onDelete: SetNull)
-  amount             Float
+  amount             Decimal  @db.Decimal(24, 2)
   currency           String                   @default("YER")
   direction          String                   // DEBIT, CREDIT
   referenceId        String?
@@ -5172,13 +5172,13 @@ model RefundSnapshot {
   id                   String        @id @default(uuid())
   refundRequestId      String        @unique
   refundRequest        RefundRequest @relation(fields: [refundRequestId], references: [id], onDelete: Cascade)
-  originalOrderAmount  Float
-  originalPaidAmount   Float
-  requestedAmount      Float
-  approvedAmount       Float
-  commissionAmount     Float
-  commissionReversal   Float
-  sellerAdjustment     Float
+  originalOrderAmount  Decimal  @db.Decimal(24, 2)
+  originalPaidAmount   Decimal  @db.Decimal(24, 2)
+  requestedAmount      Decimal  @db.Decimal(24, 2)
+  approvedAmount       Decimal  @db.Decimal(24, 2)
+  commissionAmount     Decimal  @db.Decimal(24, 2)
+  commissionReversal   Decimal  @db.Decimal(24, 2)
+  sellerAdjustment     Decimal  @db.Decimal(24, 2)
   refundMethod         String
   currency             String        @default("YER")
   pricingVersion       String?
@@ -5271,8 +5271,8 @@ model UserRecommendationProfile {
   sessionId                      String?  @unique
   favoriteCategories             String?  // JSON: [{ categoryId, score, count }]
   favoriteSellers                String?  // JSON: [{ sellerId, score, count }]
-  preferredPriceMin              Float?   @default(0.0)
-  preferredPriceMax              Float?   @default(1000000.0)
+  preferredPriceMin              Decimal?  @default(0.0) @db.Decimal(24, 2)
+  preferredPriceMax              Decimal?  @default(1000000.0) @db.Decimal(24, 2)
   frequentlyViewedBrands         String?  // JSON: [{ brandId, score }]
   frequentlyPurchasedCategories  String?  // JSON: [{ categoryId, count }]
   recentSearches                 String?  // JSON: [string]
@@ -5296,8 +5296,8 @@ model ProductFeature {
   subcategoryId    String?
   sellerId         String
   brandId          String?
-  price            Float
-  discount         Float    @default(0.0)
+  price            Decimal  @db.Decimal(24, 2)
+  discount         Decimal  @default(0.0) @db.Decimal(24, 8)
   rating           Float    @default(0.0)
   reviewCount      Int      @default(0)
   soldCount        Int      @default(0)
@@ -5412,7 +5412,7 @@ model RecommendationMetric {
   clicks              Int      @default(0)
   cartAdditions       Int      @default(0)
   purchases           Int      @default(0)
-  revenue             Float    @default(0.0)
+  revenue             Decimal  @default(0.0) @db.Decimal(24, 2)
   ctr                 Float    @default(0.0)
   conversionRate      Float    @default(0.0)
   coverage            Float    @default(0.0)
@@ -5925,8 +5925,8 @@ model CoinReservation {
   orderId        String?
   order          Order?                @relation(fields: [orderId], references: [id], onDelete: SetNull)
   coins          Int
-  discountAmount Float
-  conversionRate Float                 @default(100.0) // 100 coins = 1 YER
+  discountAmount Decimal  @db.Decimal(24, 2)
+  conversionRate Decimal  @default(100.0) @db.Decimal(12, 8) // 100 coins = 1 YER
   status         CoinReservationStatus @default(RESERVED)
   quoteVersion   String
   idempotencyKey String?               @unique
@@ -5944,20 +5944,20 @@ model CoinReservation {
 model RewardRuleConfig {
   id                     String   @id @default(uuid())
   key                    String   @unique @default("global_reward_rules")
-  purchaseRewardRate     Float    @default(0.01) // 1 coin per 100 YER spent (1%)
-  minPurchaseForReward   Float    @default(500.0)
+  purchaseRewardRate     Decimal  @default(0.01) @db.Decimal(12, 8) // 1 coin per 100 YER spent (1%)
+  minPurchaseForReward   Decimal  @default(500.0) @db.Decimal(24, 2)
   maxRewardPerOrder      Int      @default(5000)
   reviewTextReward       Int      @default(20)
   reviewPhotoReward      Int      @default(50)
   reviewVideoReward      Int      @default(100)
   referralReferrerReward Int      @default(100)
   referralRefereeReward  Int      @default(50)
-  referralMinOrderAmount Float    @default(1000.0)
-  redemptionRatio        Float    @default(100.0) // 100 coins = 1 currency unit
-  maxOrderPercentage     Float    @default(0.20)  // max 20% order subtotal
+  referralMinOrderAmount Decimal  @default(1000.0) @db.Decimal(24, 2)
+  redemptionRatio        Decimal  @default(100.0) @db.Decimal(12, 8) // 100 coins = 1 currency unit
+  maxOrderPercentage     Decimal  @default(0.20) @db.Decimal(12, 8) // max 20% order subtotal
   maxCoinsPerOrder       Int      @default(2000)
   minCoinsRequired       Int      @default(50)
-  minOrderAmount         Float    @default(200.0)
+  minOrderAmount         Decimal  @default(200.0) @db.Decimal(24, 2)
   defaultExpirationDays  Int      @default(180)
   warningDays            Int      @default(7)
   coinsCoverDelivery     Boolean  @default(false)
@@ -6053,7 +6053,7 @@ model ReferralRecord {
   referralCode        String
   status              ReferralRecordStatus @default(REGISTERED)
   firstOrderId        String?
-  firstOrderAmount    Float?
+  firstOrderAmount    Decimal?  @db.Decimal(24, 2)
   referrerRewardCoins Int                  @default(0)
   refereeRewardCoins  Int                  @default(0)
   referrerRewardTxId  String?
@@ -6085,10 +6085,10 @@ model CoinCampaign {
   endAt              DateTime
   multiplier         Float               @default(1.0) // 1.0x, 2.0x, 3.0x
   bonusCoins         Int                 @default(0)
-  minOrderAmount     Float?
+  minOrderAmount     Decimal?  @db.Decimal(24, 2)
   maxRewardPerOrder  Int?
-  allocatedBudget    Float?
-  spentBudget        Float               @default(0.0)
+  allocatedBudget    Decimal?  @db.Decimal(24, 2)
+  spentBudget        Decimal  @default(0.0) @db.Decimal(24, 2)
   totalCoinsIssued   Int                 @default(0)
   maxParticipants    Int?
   participantCount   Int                 @default(0)
@@ -6108,9 +6108,9 @@ model SellerRewardBudget {
   id                   String   @id @default(uuid())
   sellerId             String   @unique
   seller               Seller   @relation(fields: [sellerId], references: [id], onDelete: Cascade)
-  allocatedBudget      Float    @default(0.0)
-  spentBudget          Float    @default(0.0)
-  remainingBudget      Float    @default(0.0)
+  allocatedBudget      Decimal  @default(0.0) @db.Decimal(24, 2)
+  spentBudget          Decimal  @default(0.0) @db.Decimal(24, 2)
+  remainingBudget      Decimal  @default(0.0) @db.Decimal(24, 2)
   maxRewardPerCustomer Int      @default(500)
   maxRewardPerOrder    Int      @default(200)
   isActive             Boolean  @default(true)
@@ -6242,7 +6242,7 @@ model TaxRule {
   name                  String
   code                  String
   description           String?
-  rate                  Float                 // Rate in decimal, e.g. 0.05 for 5%, or fixed amount
+  rate                  Decimal  @db.Decimal(24, 8) // Rate in decimal, e.g. 0.05 for 5%, or fixed amount
   calculationMethod     TaxCalculationMethod  @default(PERCENTAGE)
   priceIncludesTax      Boolean               @default(false)
   appliesToProducts     Boolean               @default(true)
@@ -6307,14 +6307,14 @@ model OrderTaxSnapshot {
   taxRule           TaxRule?     @relation(fields: [taxRuleId], references: [id], onDelete: SetNull)
   taxRuleVersion    Int          @default(1)
   taxName           String
-  taxRate           Float
-  taxableAmount     Float
-  taxAmount         Float
+  taxRate           Decimal  @db.Decimal(12, 8)
+  taxableAmount     Decimal  @db.Decimal(24, 2)
+  taxAmount         Decimal  @db.Decimal(24, 2)
   calculationMethod String       @default("PERCENTAGE")
   priceIncludesTax  Boolean      @default(false)
-  discountAmount    Float        @default(0.0)
-  shippingTax       Float        @default(0.0)
-  feeTax            Float        @default(0.0)
+  discountAmount    Decimal  @default(0.0) @db.Decimal(24, 2)
+  shippingTax       Decimal  @default(0.0) @db.Decimal(24, 2)
+  feeTax            Decimal  @default(0.0) @db.Decimal(24, 2)
   currency          String       @default("YER")
   calculatedAt      DateTime     @default(now())
   metadata          String?      // JSON metadata for full breakdown and audit
@@ -6336,9 +6336,9 @@ model RefundTaxRecord {
   order                Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
   sellerOrderId        String?
   orderItemId          String?
-  originalTax          Float
-  refundedTax          Float
-  remainingTax         Float
+  originalTax          Decimal  @db.Decimal(24, 2)
+  refundedTax          Decimal  @db.Decimal(24, 2)
+  remainingTax         Decimal  @db.Decimal(24, 2)
   calculationReference String         // e.g. "ITEM_PRORATED", "FULL_ORDER", "MANUAL_ADJUSTMENT"
   createdAt            DateTime       @default(now())
 
@@ -6382,7 +6382,7 @@ model TaxConfiguration {
   roundingStrategy            RoundingStrategy      @default(HALF_UP)
   roundingLevel               RoundingLevel         @default(LINE_ITEM)
   defaultTaxRuleId            String?
-  defaultRate                 Float                 @default(0.05)
+  defaultRate                 Decimal  @default(0.05) @db.Decimal(12, 8)
   currency                    String                @default("YER")
   version                     Int                   @default(1)
   updatedBy                   String?
@@ -6458,19 +6458,19 @@ model Settlement {
   settlementDate        DateTime?
   currency              String             @default("YER")
   status                SettlementStatus   @default(PENDING)
-  grossSales            Float              @default(0.0)
-  discounts             Float              @default(0.0)
-  refunds               Float              @default(0.0)
-  commissionAmount      Float              @default(0.0)
-  taxAdjustments        Float              @default(0.0)
-  feeAmount             Float              @default(0.0)
-  authorizedAdjustments Float              @default(0.0)
-  deliveryReimbursementTotal  Float              @default(0.0)
-  sellerShippingContributionTotal Float          @default(0.0)
-  netSettlementAmount   Float              @default(0.0)
-  reserveAmount         Float              @default(0.0)
-  debtRecoveredAmount   Float              @default(0.0)
-  payableSettlementAmount Float            @default(0.0)
+  grossSales            Decimal  @default(0.0) @db.Decimal(24, 2)
+  discounts             Decimal  @default(0.0) @db.Decimal(24, 2)
+  refunds               Decimal  @default(0.0) @db.Decimal(24, 2)
+  commissionAmount      Decimal  @default(0.0) @db.Decimal(24, 2)
+  taxAdjustments        Decimal  @default(0.0) @db.Decimal(24, 2)
+  feeAmount             Decimal  @default(0.0) @db.Decimal(24, 2)
+  authorizedAdjustments Decimal  @default(0.0) @db.Decimal(24, 2)
+  deliveryReimbursementTotal  Decimal  @default(0.0) @db.Decimal(24, 2)
+  sellerShippingContributionTotal Decimal  @default(0.0) @db.Decimal(24, 2)
+  netSettlementAmount   Decimal  @default(0.0) @db.Decimal(24, 2)
+  reserveAmount         Decimal  @default(0.0) @db.Decimal(24, 2)
+  debtRecoveredAmount   Decimal  @default(0.0) @db.Decimal(24, 2)
+  payableSettlementAmount Decimal  @default(0.0) @db.Decimal(24, 2)
   paymentReference      String?
   payoutMethod          String?            // BANK_TRANSFER, WALLET, CASH
   withdrawalId          String?
@@ -6505,10 +6505,10 @@ model SettlementReversal {
   createdById       String
   reason            String
   idempotencyKey    String   @unique
-  payoutDebited     Float    @default(0.0)
-  payoutLiability   Float    @default(0.0)
-  debtRestored      Float    @default(0.0)
-  reserveReversed   Float    @default(0.0)
+  payoutDebited     Decimal  @default(0.0) @db.Decimal(24, 2)
+  payoutLiability   Decimal  @default(0.0) @db.Decimal(24, 2)
+  debtRestored      Decimal  @default(0.0) @db.Decimal(24, 2)
+  reserveReversed   Decimal  @default(0.0) @db.Decimal(24, 2)
   createdAt         DateTime @default(now())
   transactions      SellerTransaction[] @relation("SettlementReversalTransactions")
   reserveEntries    SellerReserveAllocation[] @relation("SettlementReversalReserveEntries")
@@ -6527,16 +6527,16 @@ model SettlementItem {
   orderId             String?
   orderNumber         String?
   orderDate           DateTime
-  grossSales          Float         @default(0.0)
-  discount            Float         @default(0.0)
-  refund              Float         @default(0.0)
-  tax                 Float         @default(0.0)
-  commission          Float         @default(0.0)
-  otherFees           Float         @default(0.0)
-  originalDeliveryFee Float         @default(0.0)
-  deliveryReimbursement Float       @default(0.0)
-  sellerShippingContribution Float  @default(0.0)
-  netSellerAmount     Float         @default(0.0)
+  grossSales          Decimal  @default(0.0) @db.Decimal(24, 2)
+  discount            Decimal  @default(0.0) @db.Decimal(24, 2)
+  refund              Decimal  @default(0.0) @db.Decimal(24, 2)
+  tax                 Decimal  @default(0.0) @db.Decimal(24, 2)
+  commission          Decimal  @default(0.0) @db.Decimal(24, 2)
+  otherFees           Decimal  @default(0.0) @db.Decimal(24, 2)
+  originalDeliveryFee Decimal  @default(0.0) @db.Decimal(24, 2)
+  deliveryReimbursement Decimal  @default(0.0) @db.Decimal(24, 2)
+  sellerShippingContribution Decimal  @default(0.0) @db.Decimal(24, 2)
+  netSellerAmount     Decimal  @default(0.0) @db.Decimal(24, 2)
   currency            String        @default("YER")
   createdAt           DateTime      @default(now())
 
@@ -6623,13 +6623,13 @@ model StatementLine {
   transactionId    String?
   type             StatementLineType
   description      String
-  grossAmount      Float              @default(0.0)
-  discountAmount   Float              @default(0.0)
-  taxAmount        Float              @default(0.0)
-  commissionAmount Float              @default(0.0)
-  adjustmentAmount Float              @default(0.0)
-  feeAmount        Float              @default(0.0)
-  netAmount        Float              @default(0.0)
+  grossAmount      Decimal  @default(0.0) @db.Decimal(24, 2)
+  discountAmount   Decimal  @default(0.0) @db.Decimal(24, 2)
+  taxAmount        Decimal  @default(0.0) @db.Decimal(24, 2)
+  commissionAmount Decimal  @default(0.0) @db.Decimal(24, 2)
+  adjustmentAmount Decimal  @default(0.0) @db.Decimal(24, 2)
+  feeAmount        Decimal  @default(0.0) @db.Decimal(24, 2)
+  netAmount        Decimal  @default(0.0) @db.Decimal(24, 2)
   currency         String             @default("YER")
   status           String             @default("COMPLETED")
   sourceType       String?
@@ -6735,6 +6735,12 @@ enum AnalyticsAlertType {
   ANOMALY_DETECTED
 }
 
+enum AnalyticsAlertValueSemantics {
+  UNKNOWN
+  YER
+  PERCENTAGE
+}
+
 enum AnalyticsRecommendationType {
   RESTOCK_RECOMMENDATION
   PRICE_REVIEW_RECOMMENDATION
@@ -6758,18 +6764,18 @@ model AnalyticsDailyMetric {
   id                String   @id @default(uuid())
   date              DateTime
   sellerId          String?  // null for platform-wide metrics
-  grossSales        Float    @default(0.0)
-  netSales          Float    @default(0.0)
+  grossSales        Decimal  @default(0.0) @db.Decimal(24, 2)
+  netSales          Decimal  @default(0.0) @db.Decimal(24, 2)
   totalOrders       Int      @default(0)
   completedOrders   Int      @default(0)
   cancelledOrders   Int      @default(0)
   refundedOrders    Int      @default(0)
   unitsSold         Int      @default(0)
-  aov               Float    @default(0.0)
-  commissionAmount  Float    @default(0.0)
-  taxAmount         Float    @default(0.0)
-  deliveryFeeAmount Float    @default(0.0)
-  discountAmount    Float    @default(0.0)
+  aov               Decimal  @default(0.0) @db.Decimal(24, 2)
+  commissionAmount  Decimal  @default(0.0) @db.Decimal(24, 2)
+  taxAmount         Decimal  @default(0.0) @db.Decimal(24, 2)
+  deliveryFeeAmount Decimal  @default(0.0) @db.Decimal(24, 2)
+  discountAmount    Decimal  @default(0.0) @db.Decimal(24, 2)
   currency          String   @default("YER")
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
@@ -6785,7 +6791,7 @@ model AnalyticsProductMetric {
   productId         String
   sellerId          String
   unitsSold         Int      @default(0)
-  revenue           Float    @default(0.0)
+  revenue           Decimal  @default(0.0) @db.Decimal(24, 2)
   ordersCount       Int      @default(0)
   viewsCount        Int      @default(0)
   cartAddsCount     Int      @default(0)
@@ -6809,8 +6815,15 @@ model AnalyticsAlert {
   sellerId        String?                // null for platform admin alerts
   metric          String
   threshold       Float
+  // Legacy mixed-unit columns. Active anomaly APIs use unit-explicit exact sibling values;
+  // preserve historical Float rows until a row-level migration can classify every record.
   observedValue   Float
   comparisonValue Float?
+  valueSemantics  AnalyticsAlertValueSemantics @default(UNKNOWN)
+  observedYERExact Decimal? @db.Decimal(24, 2)
+  comparisonYERExact Decimal? @db.Decimal(24, 2)
+  observedPercentageExact Decimal? @db.Decimal(12, 8)
+  comparisonPercentageExact Decimal? @db.Decimal(12, 8)
   severity        AnalyticsAlertSeverity @default(MEDIUM)
   status          AnalyticsAlertStatus   @default(NEW)
   titleAr         String
@@ -6826,6 +6839,7 @@ model AnalyticsAlert {
   resolvedBy      String?
 
   @@index([alertType])
+  @@index([valueSemantics])
   @@index([sellerId])
   @@index([status])
   @@index([severity])
@@ -6961,8 +6975,8 @@ model CustomerMembership {
   gracePeriodEnd           DateTime?
   qualificationPeriodStart DateTime?
   qualificationPeriodEnd   DateTime?
-  lifetimeSpend            Float              @default(0)
-  periodSpend              Float              @default(0)
+  lifetimeSpend            Decimal  @default(0) @db.Decimal(24, 2)
+  periodSpend              Decimal  @default(0) @db.Decimal(24, 2)
   completedOrders          Int                @default(0)
   periodCompletedOrders    Int                @default(0)
   pointsBalance            Int                @default(0)
@@ -7418,7 +7432,7 @@ model CustomerCodQualifyingOrder {
   paymentMethod        PaymentMethodType
   paymentProvider      String?
   transactionReference String?
-  orderTotal           Float
+  orderTotal           Decimal  @db.Decimal(24, 2)
   deliveredAt          DateTime
   status               QualifyingOrderStatus  @default(ACTIVE)
   invalidationReason   String?
@@ -7469,7 +7483,7 @@ model PaymentVerificationAudit {
   customer              User          @relation("CustomerPaymentVerifications", fields: [customerId], references: [id])
   previousPaymentStatus PaymentStatus
   newPaymentStatus      PaymentStatus
-  amount                Float
+  amount                Decimal  @db.Decimal(24, 2)
   currency              String        @default("YER")
   note                  String?
   verificationTimestamp DateTime      @default(now())

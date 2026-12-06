@@ -1,10 +1,12 @@
 import { prisma } from '../../../database/prisma';
 import { redis } from '../../../database/redis';
 import {
+  Prisma,
   SellerPromotionStatus,
   SellerPromotionType,
   TransactionType,
 } from '@prisma/client';
+import { TaxMath } from '../../tax/tax.math';
 import { AppError } from '../../../middleware/error.middleware';
 import { bannerCacheService } from './banner-cache.service';
 import { SocketService } from '../../../services/websocket/socket.service';
@@ -261,15 +263,23 @@ class SellerPromotionService {
     }
 
     // 4. Calculate total fee based on product count and promotion mode
-    let totalFee = pkg.price;
+    let totalFeeDec = TaxMath.toDecimal(pkg.price);
     const productCount = productIds.length;
     if (productCount > 1) {
       if (promotionType === 'COLLECTION') {
         // Curated Collection bundle: Base package price + 25% per additional product
-        totalFee = Math.round(pkg.price + (productCount - 1) * (pkg.price * 0.25));
+        totalFeeDec = TaxMath.addExact(
+          pkg.price,
+          TaxMath.toDecimal(pkg.price).mul(0.25).mul(productCount - 1),
+          0
+        );
       } else {
         // Multi-product promotion: Base package price + 50% per additional product
-        totalFee = Math.round(pkg.price + (productCount - 1) * (pkg.price * 0.50));
+        totalFeeDec = TaxMath.addExact(
+          pkg.price,
+          TaxMath.toDecimal(pkg.price).mul(0.50).mul(productCount - 1),
+          0
+        );
       }
     }
 
@@ -281,9 +291,9 @@ class SellerPromotionService {
         promotionType,
         status: 'DRAFT',
         placementKey: pkg.placementKey,
-        totalBudget: totalFee,
+        totalBudget: totalFeeDec,
         spentAmount: 0,
-        remainingBudget: totalFee,
+        remainingBudget: totalFeeDec,
         currency: pkg.currency,
         mobileImageUrl: input.mobileImageUrl,
         tabletImageUrl: input.tabletImageUrl,
@@ -353,10 +363,10 @@ class SellerPromotionService {
         },
       });
     }
-    const amount = Number(promotion.totalBudget || promotion.package.price);
-    if (balance.availableBalance < amount) {
+    const amountDec = TaxMath.toDecimal(promotion.totalBudget || promotion.package.price);
+    if (TaxMath.toDecimal(balance.availableBalance).lt(amountDec)) {
       throw new AppError(
-        `رصيد المحفظة غير كافٍ. الرصيد المتاح: ${balance.availableBalance} ${balance.currency}، والمطلوب: ${amount} ${promotion.currency}`,
+        `رصيد المحفظة غير كافٍ. الرصيد المتاح: ${balance.availableBalance} ${balance.currency}، والمطلوب: ${TaxMath.toNumber(amountDec)} ${promotion.currency}`,
         402,
       );
     }
@@ -375,13 +385,13 @@ class SellerPromotionService {
       prisma.sellerBalance.update({
         where: { sellerId },
         data: {
-          availableBalance: { decrement: amount },
+          availableBalance: { decrement: amountDec },
         },
       }),
       prisma.sellerTransaction.create({
         data: {
           sellerBalanceId: balance.id,
-          amount: -amount,
+          amount: amountDec.neg(),
           type: TransactionType.DEBIT,
           referenceId: promotionId,
           description: `ترويج مدفوع: ${promotion.package.nameAr}`,
@@ -391,7 +401,7 @@ class SellerPromotionService {
         data: {
           promotionId,
           sellerId,
-          amount,
+          amount: amountDec,
           currency: promotion.currency,
           sellerBalanceId: balance.id,
           paymentType: 'CHARGE',
@@ -650,15 +660,15 @@ class SellerPromotionService {
     }
 
     // Calculate refund: if not yet paid, refund 100%; if active, refund remaining budget
-    const refundAmount =
+    const refundAmountDec =
       ['PAID', 'ADMIN_REVIEW', 'APPROVED', 'SCHEDULED'].includes(promotion.status)
-        ? promotion.totalBudget
+        ? TaxMath.toDecimal(promotion.totalBudget)
         : promotion.status === 'ACTIVE'
-        ? promotion.remainingBudget
-        : 0;
+        ? TaxMath.toDecimal(promotion.remainingBudget)
+        : TaxMath.toDecimal(0);
 
-    if (refundAmount > 0) {
-      await this._refundToWallet(promotionId, sellerId, refundAmount, sellerId);
+    if (refundAmountDec.gt(0)) {
+      await this._refundToWallet(promotionId, sellerId, refundAmountDec, sellerId);
     }
 
     const updated = await prisma.sellerPromotion.update({
@@ -684,15 +694,15 @@ class SellerPromotionService {
     });
     if (!promotion) throw new AppError('الحملة الإعلانية غير موجودة', 404);
 
-    const refundAmount =
+    const refundAmountDec =
       ['PAID', 'ADMIN_REVIEW', 'APPROVED', 'SCHEDULED'].includes(promotion.status)
-        ? promotion.totalBudget
+        ? TaxMath.toDecimal(promotion.totalBudget)
         : promotion.status === 'ACTIVE' || promotion.status === 'PAUSED'
-        ? promotion.remainingBudget
-        : 0;
+        ? TaxMath.toDecimal(promotion.remainingBudget)
+        : TaxMath.toDecimal(0);
 
-    if (refundAmount > 0 && adminId) {
-      await this._refundToWallet(promotionId, promotion.sellerId, refundAmount, adminId);
+    if (refundAmountDec.gt(0) && adminId) {
+      await this._refundToWallet(promotionId, promotion.sellerId, refundAmountDec, adminId);
     }
 
     const updated = await prisma.sellerPromotion.update({
@@ -796,9 +806,11 @@ class SellerPromotionService {
     const totalImpressions = recentStats.reduce((s, d) => s + d.impressions, 0);
     const totalClicks = recentStats.reduce((s, d) => s + d.clicks, 0);
     const totalOrders = recentStats.reduce((s, d) => s + d.orders, 0);
-    const totalRevenue = recentStats.reduce((s, d) => s + d.revenue, 0);
-    const spend = totalSpend._sum.spentAmount ?? 0;
-    const roas = spend > 0 ? totalRevenue / spend : 0;
+    const totalRevenueDec = TaxMath.sumExact(recentStats.map((d) => d.revenue));
+    const totalRevenue = TaxMath.toNumber(totalRevenueDec);
+    const spendDec = TaxMath.toDecimal(totalSpend._sum.spentAmount ?? 0);
+    const spend = TaxMath.toNumber(spendDec);
+    const roas = spendDec.gt(0) ? TaxMath.toNumber(totalRevenueDec.div(spendDec), 4) : 0;
 
     return {
       activeCount,
@@ -811,7 +823,7 @@ class SellerPromotionService {
       totalOrders,
       totalRevenue,
       roas,
-      walletBalance: balance?.availableBalance ?? 0,
+      walletBalance: TaxMath.toNumber(balance?.availableBalance ?? 0),
       currency: balance?.currency ?? 'YER',
       recentStats,
     };
@@ -851,18 +863,25 @@ class SellerPromotionService {
     });
 
     // Calculate budget consumption per event
-    let spendIncrement = 0;
+    const totalBudgetDec = TaxMath.toDecimal(promotion.totalBudget);
+    let spendIncrementDec = TaxMath.toDecimal(0);
     if (eventType === 'IMPRESSION') {
       if (promotion.package.impressionLimit && promotion.package.impressionLimit > 0) {
-        spendIncrement = promotion.totalBudget / promotion.package.impressionLimit;
+        spendIncrementDec = totalBudgetDec.div(promotion.package.impressionLimit);
       } else {
-        spendIncrement = Math.max(0.01, Number((promotion.totalBudget / 500).toFixed(4)));
+        spendIncrementDec = Prisma.Decimal.max(
+          TaxMath.toDecimal(0.01),
+          TaxMath.divideExact(totalBudgetDec, 500, 4)
+        );
       }
     } else if (eventType === 'CLICK') {
       if (promotion.package.clickLimit && promotion.package.clickLimit > 0) {
-        spendIncrement = promotion.totalBudget / promotion.package.clickLimit;
+        spendIncrementDec = totalBudgetDec.div(promotion.package.clickLimit);
       } else {
-        spendIncrement = Math.max(0.05, Number((promotion.totalBudget / 50).toFixed(4)));
+        spendIncrementDec = Prisma.Decimal.max(
+          TaxMath.toDecimal(0.05),
+          TaxMath.divideExact(totalBudgetDec, 50, 4)
+        );
       }
     }
 
@@ -873,12 +892,15 @@ class SellerPromotionService {
       PURCHASE: 'orderCount',
     }[eventType];
 
-    const currentSpent = promotion.spentAmount || 0;
-    const newSpent = Math.min(promotion.totalBudget, Number((currentSpent + spendIncrement).toFixed(2)));
-    const newRemaining = Math.max(0, Number((promotion.totalBudget - newSpent).toFixed(2)));
+    const currentSpentDec = TaxMath.toDecimal(promotion.spentAmount || 0);
+    const newSpentDec = Prisma.Decimal.min(
+      totalBudgetDec,
+      currentSpentDec.plus(spendIncrementDec).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+    );
+    const newRemainingDec = TaxMath.nonNegativeExact(totalBudgetDec.minus(newSpentDec));
 
     const isExhausted =
-      newSpent >= promotion.totalBudget ||
+      newSpentDec.gte(totalBudgetDec) ||
       (promotion.package.impressionLimit != null &&
         eventType === 'IMPRESSION' &&
         promotion.impressionCount + 1 >= promotion.package.impressionLimit) ||
@@ -887,8 +909,8 @@ class SellerPromotionService {
         promotion.clickCount + 1 >= promotion.package.clickLimit);
 
     const updateData: any = {
-      spentAmount: newSpent,
-      remainingBudget: newRemaining,
+      spentAmount: newSpentDec,
+      remainingBudget: newRemainingDec,
     };
 
     if (counterField) {
@@ -896,7 +918,7 @@ class SellerPromotionService {
     }
 
     if (eventType === 'PURCHASE' && input.revenue) {
-      updateData.revenue = { increment: Number(input.revenue) || 0 };
+      updateData.revenue = { increment: TaxMath.toDecimal(input.revenue) };
     }
 
     if (isExhausted) {
@@ -1002,8 +1024,18 @@ class SellerPromotionService {
 
     // Ranking: weighted by (remainingBudget / totalBudget) * impressionCount-factor
     const ranked = available.sort((a, b) => {
-      const scoreA = (a.remainingBudget / (a.totalBudget || 1)) * 100 - a.impressionCount * 0.01;
-      const scoreB = (b.remainingBudget / (b.totalBudget || 1)) * 100 - b.impressionCount * 0.01;
+      const totalA = TaxMath.toDecimal(a.totalBudget);
+      const totalB = TaxMath.toDecimal(b.totalBudget);
+      const scoreA = TaxMath.toDecimal(a.remainingBudget)
+        .div(totalA.gt(0) ? totalA : 1)
+        .mul(100)
+        .minus(a.impressionCount * 0.01)
+        .toNumber();
+      const scoreB = TaxMath.toDecimal(b.remainingBudget)
+        .div(totalB.gt(0) ? totalB : 1)
+        .mul(100)
+        .minus(b.impressionCount * 0.01)
+        .toNumber();
       return scoreB - scoreA;
     });
 
@@ -1106,25 +1138,27 @@ class SellerPromotionService {
   private async _refundToWallet(
     promotionId: string,
     sellerId: string,
-    amount: number,
+    amount: Prisma.Decimal | number,
     actorId: string,
   ) {
     const balance = await prisma.sellerBalance.findUnique({ where: { sellerId } });
     if (!balance) return;
 
-    const idempotencyKey = `promo-refund-${promotionId}-${actorId}-${amount}`;
+    const amountDec = TaxMath.toDecimal(amount);
+    const amountNum = TaxMath.toNumber(amountDec);
+    const idempotencyKey = `promo-refund-${promotionId}-${actorId}-${amountNum}`;
     const existing = await prisma.sellerPromotionPayment.findUnique({ where: { idempotencyKey } });
     if (existing) return; // Already refunded
 
     await prisma.$transaction([
       prisma.sellerBalance.update({
         where: { sellerId },
-        data: { availableBalance: { increment: amount } },
+        data: { availableBalance: { increment: amountDec } },
       }),
       prisma.sellerTransaction.create({
         data: {
           sellerBalanceId: balance.id,
-          amount,
+          amount: amountDec,
           type: TransactionType.REFUND,
           referenceId: promotionId,
           description: `استرداد: إلغاء حملة ترويجية`,
@@ -1134,7 +1168,7 @@ class SellerPromotionService {
         data: {
           promotionId,
           sellerId,
-          amount,
+          amount: amountDec,
           currency: balance.currency,
           sellerBalanceId: balance.id,
           paymentType: 'REFUND',

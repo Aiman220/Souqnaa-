@@ -44,7 +44,7 @@ async function run(): Promise<void> {
     const persisted = await prisma.walletAccount.findUniqueOrThrow({ where: { id: walletId } });
     assert(result.ledgerConsistent === false, 'Ledger reconciliation reports a 5 YER cached-balance difference');
     assert(result.ledgerBalanceExact === '150' && result.balanceDifferenceExact === '5', 'Exact ledger reconstruction and discrepancy are returned as decimal strings');
-    assert(result.availableBalance === 155 && persisted.availableBalance === 155, 'Read-only reconciliation does not change the persisted cached balance');
+    assert(result.availableBalance.eq(155) && persisted.availableBalance.eq(155), 'Read-only reconciliation does not change the persisted cached balance');
     console.log('Wallet reconciliation: persisted mismatch detected without automatic correction.');
   } finally {
     await prisma.walletLedgerEntry.deleteMany({ where: { walletAccountId: walletId } });

@@ -1,5 +1,6 @@
 import { prisma } from '../../../database/prisma';
 import { DateRange, PromotionAnalyticsItem } from '../types/analytics.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export class PromotionAnalyticsService {
   /**
@@ -27,9 +28,9 @@ export class PromotionAnalyticsService {
       });
 
       const usageCount = redemptions.length;
-      const discountCost = redemptions.reduce((s, r) => s + (r.discountAmount || 0), 0);
-      const revenueGenerated = redemptions.reduce((s, r) => s + (r.eligibleAmount || 0), 0);
-      const aov = usageCount > 0 ? revenueGenerated / usageCount : 0;
+      const discountCost = TaxMath.sumExact(redemptions.map((r) => r.discountAmount));
+      const revenueGenerated = TaxMath.sumExact(redemptions.map((r) => r.eligibleAmount));
+      const aov = usageCount > 0 ? TaxMath.divide(revenueGenerated, usageCount) : 0;
 
       results.push({
         id: v.id,
@@ -40,11 +41,11 @@ export class PromotionAnalyticsService {
         status: v.status,
         usageCount,
         ordersGenerated: usageCount,
-        revenueGenerated: Number(revenueGenerated.toFixed(2)),
-        attributedSales: Number(revenueGenerated.toFixed(2)),
-        discountCost: Number(discountCost.toFixed(2)),
-        commissionImpact: Number((discountCost * 0.1).toFixed(2)),
-        aov: Number(aov.toFixed(2)),
+        revenueGenerated: TaxMath.toNumber(revenueGenerated),
+        attributedSales: TaxMath.toNumber(revenueGenerated),
+        discountCost: TaxMath.toNumber(discountCost),
+        commissionImpact: TaxMath.multiply(discountCost, 0.1),
+        aov,
         conversionRate: v.usageCount > 0 ? Number(((usageCount / v.usageCount) * 100).toFixed(1)) : 0,
         refundRate: 0,
         observedChangePercentage: 0,

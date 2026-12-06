@@ -13,6 +13,7 @@ import { FirstOrderFreeShippingEligibilityService } from '../services/first-orde
 import { FirstOrderPromotionReservationService } from '../services/first-order-reservation.service';
 import { FirstOrderAnalyticsService } from '../services/first-order-analytics.service';
 import { FirstOrderEligibilityStatus } from '../first-order-shipping.types';
+import { TaxMath } from '../../tax/tax.math';
 
 const router = Router();
 
@@ -41,7 +42,7 @@ router.get(
         });
       }
 
-      const cartSubtotal = req.query.cartSubtotal ? parseFloat(req.query.cartSubtotal as string) : 0;
+      const cartSubtotal = req.query.cartSubtotal ? TaxMath.toNumber(String(req.query.cartSubtotal)) : 0;
       const deliveryMethod = req.query.deliveryMethod as string | undefined;
       const deliveryZoneId = req.query.deliveryZoneId as string | undefined;
       const deliveryZoneName = req.query.deliveryZoneName as string | undefined;

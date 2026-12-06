@@ -8,6 +8,7 @@ import { RewardsLedgerService } from '../services/rewards-ledger.service';
 import { RewardsExpirationService } from '../services/rewards-expiration.service';
 import { RewardsNotificationService } from '../services/rewards-notification.service';
 import { remoteConfigService } from '../../remote-config/remote-config.service';
+import { TaxMath } from '../../tax/tax.math';
 import {
   RewardTxType,
   RewardTxSource,
@@ -64,8 +65,8 @@ router.get('/overview', async (req: Request, res: Response, next: NextFunction) 
     const totalExpired = aggregates._sum.lifetimeExpired || 0;
     const currentInCirculation = aggregates._sum.availableCoins || 0;
     const totalReversed = Math.abs(reversedAggregates._sum.coins || 0);
-    const redemptionRate = totalIssued > 0 ? parseFloat(((totalRedeemed / totalIssued) * 100).toFixed(1)) : 0;
-    const circulationValueInYER = parseFloat((currentInCirculation / (rules.redemptionRatio || 100)).toFixed(2));
+    const redemptionRate = totalIssued > 0 ? TaxMath.toNumber(TaxMath.toDecimal(totalRedeemed).div(totalIssued).mul(100), 1) : 0;
+    const circulationValueInYER = TaxMath.divide(currentInCirculation, rules.redemptionRatio || 100);
 
     ResponseUtil.success(res, {
       totalAccounts,
@@ -323,11 +324,11 @@ router.post('/campaigns', async (req: Request, res: Response, next: NextFunction
         sellerId,
         startAt: new Date(startAt),
         endAt: new Date(endAt),
-        multiplier: parseFloat(String(multiplier)) || 1.0,
+        multiplier: TaxMath.toNumber(String(multiplier), 4) || 1.0,
         bonusCoins: parseInt(String(bonusCoins), 10) || 0,
-        minOrderAmount: minOrderAmount ? parseFloat(String(minOrderAmount)) : null,
+        minOrderAmount: minOrderAmount ? TaxMath.toDecimal(String(minOrderAmount)) : null,
         maxRewardPerOrder: maxRewardPerOrder ? parseInt(String(maxRewardPerOrder), 10) : null,
-        allocatedBudget: allocatedBudget ? parseFloat(String(allocatedBudget)) : null,
+        allocatedBudget: allocatedBudget ? TaxMath.toDecimal(String(allocatedBudget)) : null,
         status,
       },
     });
@@ -378,13 +379,13 @@ router.post('/sellers/:id/budget', async (req: Request, res: Response, next: Nex
     const { allocatedBudget, maxRewardPerCustomer, maxRewardPerOrder, isActive = true } = req.body;
 
     const existing = await prisma.sellerRewardBudget.findUnique({ where: { sellerId } });
-    const additional = parseFloat(String(allocatedBudget || 0));
+    const additional = TaxMath.toDecimal(String(allocatedBudget || 0));
 
     const budget = await prisma.sellerRewardBudget.upsert({
       where: { sellerId },
       update: {
-        allocatedBudget: (existing?.allocatedBudget || 0) + additional,
-        remainingBudget: (existing?.remainingBudget || 0) + additional,
+        allocatedBudget: TaxMath.addExact(existing?.allocatedBudget, additional),
+        remainingBudget: TaxMath.addExact(existing?.remainingBudget, additional),
         maxRewardPerCustomer: maxRewardPerCustomer ? parseInt(String(maxRewardPerCustomer), 10) : undefined,
         maxRewardPerOrder: maxRewardPerOrder ? parseInt(String(maxRewardPerOrder), 10) : undefined,
         isActive,

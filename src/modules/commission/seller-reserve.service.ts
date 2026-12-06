@@ -6,6 +6,7 @@
  */
 
 import { prisma } from '../../database/prisma';
+import { Prisma } from '@prisma/client';
 import { AppError } from '../../middleware/error.middleware';
 import { SocketService } from '../../services/websocket/socket.service';
 import { notificationEventBus } from '../notifications/services/event-bus';
@@ -29,7 +30,10 @@ export class SellerReserveService {
   /**
    * Calculates required reserve with exact rounding: netSettlement * percentage
    */
-  public static calculateRequiredReserve(amount: number, percentage = 0.10): number {
+  public static calculateRequiredReserve(
+    amount: number | Prisma.Decimal,
+    percentage: number | Prisma.Decimal = 0.10
+  ): number {
     return TaxMath.multiply(amount, percentage, 2);
   }
 
@@ -86,8 +90,8 @@ export class SellerReserveService {
         allocationId: existing.id,
         sellerId: existing.sellerId,
         settlementId: existing.settlementId,
-        amount: existing.amount,
-        reservePercentage: existing.reservePercentage,
+        amount: TaxMath.toNumber(existing.amount),
+        reservePercentage: TaxMath.toNumber(existing.reservePercentage, 8),
         holdingDays: existing.holdingDays,
         releaseEligibleAt: existing.releaseEligibleAt,
         status: existing.status,
@@ -111,7 +115,7 @@ export class SellerReserveService {
         holdingDays,
         releaseEligibleAt,
         status: 'RESERVED',
-        reason: `استقطاع احتياطي مالي بنسبة ${(reservePercentage * 100).toFixed(0)}% لمدة ${holdingDays} يوماً لتغطية التزامات الاسترجاع المحتملة`,
+        reason: `استقطاع احتياطي مالي بنسبة ${TaxMath.multiply(reservePercentage, 100, 0)}% لمدة ${holdingDays} يوماً لتغطية التزامات الاسترجاع المحتملة`,
         metadata: JSON.stringify({
           eligibleSettlementAmount,
           settlementId,
@@ -206,8 +210,8 @@ export class SellerReserveService {
         allocationId: existing.id,
         sellerId: existing.sellerId,
         settlementId: existing.settlementId,
-        amount: existing.amount,
-        reservePercentage: existing.reservePercentage,
+        amount: TaxMath.toNumber(existing.amount),
+        reservePercentage: TaxMath.toNumber(existing.reservePercentage, 8),
         holdingDays: existing.holdingDays,
         releaseEligibleAt: existing.releaseEligibleAt,
         status: existing.status,
@@ -307,8 +311,8 @@ export class SellerReserveService {
     });
 
     let processedCount = 0;
-    let releasedAmount = 0;
-    let appliedToDebtAmount = 0;
+    let releasedAmountDec = new Prisma.Decimal(0);
+    let appliedToDebtAmountDec = new Prisma.Decimal(0);
     const processedAllocations: any[] = [];
 
     for (const alloc of matureAllocations) {
@@ -350,8 +354,8 @@ export class SellerReserveService {
           return;
         }
 
-        let remainingReserve = freshAlloc.amount;
-        let appliedDebt = 0;
+        let remainingReserveDec = TaxMath.toDecimal(freshAlloc.amount);
+        let appliedDebtDec = new Prisma.Decimal(0);
 
         const sellerBalance = await tx.sellerBalance.findUnique({
           where: { sellerId: freshAlloc.sellerId },
@@ -374,18 +378,20 @@ export class SellerReserveService {
 
         if (openDebts.length > 0) {
           for (const debt of openDebts) {
-            if (remainingReserve <= 0) break;
+            if (remainingReserveDec.lte(0)) break;
 
-            const payable = Math.min(remainingReserve, debt.remainingAmount);
-            const newPaid = debt.paidAmount + payable;
-            const newRemaining = debt.remainingAmount - payable;
-            const newStatus = newRemaining <= 0.001 ? 'PAID' : 'PARTIALLY_PAID';
+            const debtRemainingDec = TaxMath.toDecimal(debt.remainingAmount);
+            const payableDec = Prisma.Decimal.min(remainingReserveDec, debtRemainingDec);
+            const newPaidDec = TaxMath.addExact(debt.paidAmount, payableDec);
+            const newRemainingDec = TaxMath.subtractExact(debtRemainingDec, payableDec);
+            const newStatus = newRemainingDec.lte(0.001) ? 'PAID' : 'PARTIALLY_PAID';
+            const payable = TaxMath.toNumber(payableDec);
 
             await tx.sellerOutstanding.update({
               where: { id: debt.id },
               data: {
-                paidAmount: newPaid,
-                remainingAmount: Math.max(0, newRemaining),
+                paidAmount: newPaidDec,
+                remainingAmount: TaxMath.nonNegativeExact(newRemainingDec),
                 status: newStatus,
               },
             });
@@ -395,7 +401,7 @@ export class SellerReserveService {
               data: {
                 sellerId: freshAlloc.sellerId,
                 outstandingId: debt.id,
-                amount: payable,
+                amount: payableDec,
                 currency: freshAlloc.currency,
                 recoveredFrom: 'RESERVE',
                 transactionRef: freshAlloc.id,
@@ -409,7 +415,7 @@ export class SellerReserveService {
               await tx.sellerTransaction.create({
                 data: {
                   sellerBalanceId: sellerBalance.id,
-                  amount: payable,
+                  amount: payableDec,
                   type: 'OUTSTANDING_PAYMENT',
                   referenceId: freshAlloc.id,
                   idempotencyKey: `reserve:debt:${freshAlloc.id}:${debt.id}`,
@@ -420,31 +426,31 @@ export class SellerReserveService {
               await tx.sellerBalance.update({
                 where: { id: sellerBalance.id },
                 data: {
-                  outstandingCommission: { decrement: payable },
+                  outstandingCommission: { decrement: payableDec },
                 },
               });
             }
 
-            remainingReserve -= payable;
-            appliedDebt += payable;
+            remainingReserveDec = TaxMath.subtractExact(remainingReserveDec, payableDec);
+            appliedDebtDec = TaxMath.addExact(appliedDebtDec, payableDec);
           }
         }
 
         // Release remaining reserve to seller available balance
-        let released = 0;
-        if (remainingReserve > 0) {
-          released = remainingReserve;
+        let releasedDec = new Prisma.Decimal(0);
+        if (remainingReserveDec.gt(0)) {
+          releasedDec = remainingReserveDec;
           await tx.sellerBalance.update({
             where: { id: sellerBalance.id },
             data: {
-              availableBalance: { increment: released },
+              availableBalance: { increment: releasedDec },
             },
           });
 
           await tx.sellerTransaction.create({
             data: {
               sellerBalanceId: sellerBalance.id,
-              amount: released,
+              amount: releasedDec,
               type: 'CREDIT',
               referenceId: freshAlloc.id,
               idempotencyKey: `reserve:release:${freshAlloc.id}`,
@@ -453,15 +459,18 @@ export class SellerReserveService {
           });
         }
 
+        const appliedDebt = TaxMath.toNumber(appliedDebtDec);
+        const released = TaxMath.toNumber(releasedDec);
+
         // Update allocation record
         const updatedAlloc = await tx.sellerReserveAllocation.update({
           where: { id: freshAlloc.id },
           data: {
-            status: appliedDebt > 0 && remainingReserve <= 0 ? 'APPLIED_TO_DEBT' : 'RELEASED',
+            status: appliedDebtDec.gt(0) && remainingReserveDec.lte(0) ? 'APPLIED_TO_DEBT' : 'RELEASED',
             releasedAt: new Date(),
             releasedByAdminId: adminUserId || 'SYSTEM_AUTO_RELEASE',
-            appliedToDebtAt: appliedDebt > 0 ? new Date() : null,
-            reason: appliedDebt > 0
+            appliedToDebtAt: appliedDebtDec.gt(0) ? new Date() : null,
+            reason: appliedDebtDec.gt(0)
               ? `تم تطبيق ${appliedDebt} ر.ي لسداد المديونية والإفراج عن ${released} ر.ي للرصيد المتاح`
               : `إفراج دوري نظامي بعد اكتمال فترة الحجز (${freshAlloc.holdingDays} يوماً)`,
           },
@@ -472,7 +481,7 @@ export class SellerReserveService {
           where: { sellerId: freshAlloc.sellerId },
           data: {
             totalReservedBalance: { decrement: freshAlloc.amount },
-            totalDebtRecovered: { increment: appliedDebt },
+            totalDebtRecovered: { increment: appliedDebtDec },
             lastEvaluatedAt: new Date(),
           },
         });
@@ -481,12 +490,12 @@ export class SellerReserveService {
         await tx.auditLog.create({
           data: {
             userId: adminUserId || alloc.seller.user?.id || 'SYSTEM',
-            action: appliedDebt > 0 ? 'SELLER_RESERVE_APPLIED_AND_RELEASED' : 'SELLER_RESERVE_RELEASED_AUTO',
+            action: appliedDebtDec.gt(0) ? 'SELLER_RESERVE_APPLIED_AND_RELEASED' : 'SELLER_RESERVE_RELEASED_AUTO',
             resource: 'sellers',
             details: JSON.stringify({
               allocationId: freshAlloc.id,
               sellerId: freshAlloc.sellerId,
-              originalAmount: freshAlloc.amount,
+              originalAmount: TaxMath.toNumber(freshAlloc.amount),
               appliedDebt,
               releasedAmount: released,
               timestamp: new Date().toISOString(),
@@ -494,13 +503,13 @@ export class SellerReserveService {
           },
         });
 
-        if (appliedDebt > 0) {
+        if (appliedDebtDec.gt(0)) {
           await SellerFinancialRiskService.evaluateAndApplyRestrictions(tx, freshAlloc.sellerId);
         }
 
         processedCount++;
-        releasedAmount += released;
-        appliedToDebtAmount += appliedDebt;
+        releasedAmountDec = TaxMath.addExact(releasedAmountDec, releasedDec);
+        appliedToDebtAmountDec = TaxMath.addExact(appliedToDebtAmountDec, appliedDebtDec);
         processedAllocations.push(updatedAlloc);
         didProcess = true;
       });
@@ -511,7 +520,7 @@ export class SellerReserveService {
         if (didProcess && userId) {
           SocketService.get()?.emitToUser(userId, 'seller:reserve_released', {
             allocationId: alloc.id,
-            amount: alloc.amount,
+            amount: TaxMath.toNumber(alloc.amount),
             releasedAt: new Date().toISOString(),
           });
         }
@@ -520,8 +529,8 @@ export class SellerReserveService {
 
     return {
       processedCount,
-      releasedAmount,
-      appliedToDebtAmount,
+      releasedAmount: TaxMath.toNumber(releasedAmountDec),
+      appliedToDebtAmount: TaxMath.toNumber(appliedToDebtAmountDec),
       allocations: processedAllocations,
     };
   }

@@ -110,12 +110,12 @@ async function run(): Promise<void> {
         AND "referenceType" = 'REFUND' AND "direction" = 'CREDIT' AND "currency" = 'YER'
     `;
     assert(errors.length === 0, 'All five simultaneous valid refund allocations commit');
-    assert(sellerOrder.sellerPayout === 0 && sellerBalance.outstandingCommission === 0, 'Persisted seller proceeds are consumed exactly to zero with no unexplained debt');
-    assert(snapshots.length === 5 && snapshots.reduce((sum, row) => sum + row.commissionReversal, 0) === 30, 'Five refund snapshots persist exact 10% commission reversals totaling 30 YER');
-    assert(snapshots.reduce((sum, row) => sum + row.sellerAdjustment, 0) === 270, 'Persisted seller-funded refund amounts total the source payout, 270 YER');
-    assert(marketplaceFunding._sum.amount === 30, 'Persisted platform funding equals the 30 YER commission reversals');
-    assert(customerCredits.length === 5 && customerCredits.reduce((sum, row) => sum + row.amount, 0) === 300, 'Five distinct refunds create exactly 300 YER of customer wallet credits');
-    assert(customerWallet.availableBalance === 300, 'Persisted customer wallet balance equals the credited refund ledger');
+    assert(sellerOrder.sellerPayout.eq(0) && sellerBalance.outstandingCommission.eq(0), 'Persisted seller proceeds are consumed exactly to zero with no unexplained debt');
+    assert(snapshots.length === 5 && snapshots.reduce((sum, row) => sum + Number(row.commissionReversal), 0) === 30, 'Five refund snapshots persist exact 10% commission reversals totaling 30 YER');
+    assert(snapshots.reduce((sum, row) => sum + Number(row.sellerAdjustment), 0) === 270, 'Persisted seller-funded refund amounts total the source payout, 270 YER');
+    assert(marketplaceFunding._sum.amount?.eq(30) === true, 'Persisted platform funding equals the 30 YER commission reversals');
+    assert(customerCredits.length === 5 && customerCredits.reduce((sum, row) => sum + Number(row.amount), 0) === 300, 'Five distinct refunds create exactly 300 YER of customer wallet credits');
+    assert(customerWallet.availableBalance.eq(300), 'Persisted customer wallet balance equals the credited refund ledger');
     assert(independentLedger[0].count === 5 && independentLedger[0].total === 300 && independentLedger[0].lastBalance === 300 && independentLedger[0].deltaTotal === 300, 'Independent SQL confirms persisted refund credits and locked before/after balance deltas reconcile');
     console.log(`Refund allocation/credit: ${results.length - errors.length}/5 simultaneous transactions committed; persisted credits and source allocations reconcile.`);
   } finally {

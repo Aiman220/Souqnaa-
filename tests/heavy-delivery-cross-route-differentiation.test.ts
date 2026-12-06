@@ -26,6 +26,8 @@ import assert from 'node:assert/strict';
 import { heavyDeliveryService, HeavyProductShippingInput } from '../src/services/delivery/heavy-delivery.service';
 import { interGovernorateRouteService } from '../src/services/delivery/inter-governorate-route.service';
 import { deliveryFeeService } from '../src/services/delivery/delivery-fee.service';
+import { prisma } from '../src/database/prisma';
+import { redis } from '../src/database/redis';
 
 test('SOUQNA Heavy Delivery Cross-Route Differentiation & Isolation Suite', async (t) => {
 
@@ -202,15 +204,15 @@ test('SOUQNA Heavy Delivery Cross-Route Differentiation & Isolation Suite', asyn
     }]);
     const mediumMatch = await heavyDeliveryService.matchVehicle(mediumCargo);
 
-    // Massive cargo (20,000 kg) -> HEAVY_TRUCK_10T or FLATBED
+    // Massive cargo (20,000 kg) -> TRAILER_30T (cut rebar bundles 380x50x40cm = 0.76 m³/ton, distinct from FLATBED)
     const heavyCargo20T = heavyDeliveryService.analyzeShipmentCargo([{
       name: 'حديد تسليح وخرسانة',
       quantity: 20,
       sellingUnit: 'TON',
       weightKg: 1000,
-      lengthCm: 600,
-      widthCm: 200,
-      heightCm: 150,
+      lengthCm: 380,
+      widthCm: 50,
+      heightCm: 40,
     }]);
     const heavyMatch = await heavyDeliveryService.matchVehicle(heavyCargo20T);
 
@@ -285,14 +287,14 @@ test('SOUQNA Heavy Delivery Cross-Route Differentiation & Isolation Suite', asyn
 
   // ── 7. Multiple trips caused by vehicle capacity ───────────────────────────
   await t.test('7. Multiple trips caused by vehicle capacity (60 tons payload requires multiple trips)', async () => {
-    // 60 tons payload
+    // 60 tons payload (realistic 1-ton cement/block pallet dims: 120x100x80cm = 0.96 m³/ton)
     const cargo60T = heavyDeliveryService.analyzeShipmentCargo([{
       name: 'أسمنت وبلك إنشائي',
       quantity: 60,
       sellingUnit: 'TON',
-      lengthCm: 200,
-      widthCm: 150,
-      heightCm: 120,
+      lengthCm: 120,
+      widthCm: 100,
+      heightCm: 80,
     }]);
     const match60T = await heavyDeliveryService.matchVehicle(cargo60T);
     assert.ok(match60T.tripsCount >= 2, `Expected at least 2 trips, got ${match60T.tripsCount}`);
@@ -579,6 +581,12 @@ test('SOUQNA Heavy Delivery Cross-Route Differentiation & Isolation Suite', asyn
 
     assert.strictEqual(pdfDeliveryFee, orderDetailsShipmentFee);
     assert.strictEqual(typeof pdfDeliveryFee, 'number');
+  });
+
+  t.after(async () => {
+    deliveryFeeService.clearCache();
+    await prisma.$disconnect().catch(() => {});
+    await redis.disconnect().catch(() => {});
   });
 
 });

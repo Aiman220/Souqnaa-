@@ -157,10 +157,11 @@ export class SellerCodSettlementService {
     } = params;
 
     // Monetary precision: 2 decimal places in smallest unit
-    const obligationAmount = Math.max(0, Math.round(rawObligationAmount * 100) / 100);
+    const obligationAmountDec = TaxMath.nonNegativeExact(rawObligationAmount);
+    const obligationAmount = TaxMath.toNumber(obligationAmountDec);
 
     // Guard: Only COD transactions generate COD seller obligations
-    if (!isCod || obligationAmount <= 0) {
+    if (!isCod || obligationAmountDec.lte(0)) {
       const balance = await tx.sellerBalance.findUnique({ where: { sellerId } });
       const seller = await tx.seller.findUnique({ where: { id: sellerId } });
       return {
@@ -194,10 +195,10 @@ export class SellerCodSettlementService {
           obligationNumber: existing.obligationNumber,
           sellerId: existing.sellerId,
           orderNumber: existing.orderNumber,
-          obligationAmount: existing.obligationAmount,
-          walletDeduction: existing.walletDeduction,
-          remainingObligation: existing.remainingObligation,
-          outstandingAmount: existing.outstandingAmount,
+          obligationAmount: TaxMath.toNumber(existing.obligationAmount),
+          walletDeduction: TaxMath.toNumber(existing.walletDeduction),
+          remainingObligation: TaxMath.toNumber(existing.remainingObligation),
+          outstandingAmount: TaxMath.toNumber(existing.outstandingAmount),
           status: existing.status,
           isFullySettled: existing.status === CodObligationStatus.SETTLED,
           currency: existing.currency,
@@ -229,14 +230,15 @@ export class SellerCodSettlementService {
     // Reserves are held in SellerReserveAllocation and aggregated in SellerRiskProfile.
     // Available balance in SellerBalance is strictly liquid.
     // Never allow negative balance:
-    const availableBalance = Math.max(0, balance.availableBalance);
-    const eligibleWalletBalance = Math.round(availableBalance * 100) / 100;
+    const eligibleWalletBalanceDec = TaxMath.nonNegativeExact(balance.availableBalance);
 
     // Apply Authoritative Financial Rule:
     // walletDeduction = MIN(eligibleWalletBalance, obligationAmount)
     // remainingObligation = obligationAmount - walletDeduction
-    const walletDeduction = Math.round(Math.min(eligibleWalletBalance, obligationAmount) * 100) / 100;
-    const remainingObligation = Math.round(Math.max(0, obligationAmount - walletDeduction) * 100) / 100;
+    const walletDeductionDec = Prisma.Decimal.min(eligibleWalletBalanceDec, obligationAmountDec).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+    const remainingObligationDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(obligationAmountDec, walletDeductionDec));
+    const walletDeduction = TaxMath.toNumber(walletDeductionDec);
+    const remainingObligation = TaxMath.toNumber(remainingObligationDec);
 
     let deductionTransactionId: string | undefined = undefined;
 
@@ -408,10 +410,14 @@ export class SellerCodSettlementService {
       senderPhone,
     } = params;
 
-    const parsedAmount = Math.round(Number(amount) * 100) / 100;
-    if (!parsedAmount || isNaN(parsedAmount) || parsedAmount <= 0) {
+    if (amount === null || amount === undefined || !Number.isFinite(Number(amount))) {
       throw new AppError('مبلغ السداد المدخل غير صالح', 400);
     }
+    const parsedAmountDec = TaxMath.toDecimal(amount).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+    if (parsedAmountDec.lte(0)) {
+      throw new AppError('مبلغ السداد المدخل غير صالح', 400);
+    }
+    const parsedAmount = TaxMath.toNumber(parsedAmountDec);
 
     if (!walletProvider || typeof walletProvider !== 'string') {
       throw new AppError('يرجى تحديد مزود المحفظة أو البنك المحول منه', 400);
@@ -464,9 +470,9 @@ export class SellerCodSettlementService {
         throw new AppError('تمت تسوية هذا الالتزام المالي بالكامل مسبقاً', 400);
       }
 
-      if (parsedAmount > obligation.outstandingAmount) {
+      if (parsedAmountDec.gt(obligation.outstandingAmount)) {
         throw new AppError(
-          `المبلغ المدخل (${parsedAmount} ر.ي) يتجاوز المبلغ المتبقي المستحق (${obligation.outstandingAmount} ر.ي)`,
+          `المبلغ المدخل (${parsedAmount} ر.ي) يتجاوز المبلغ المتبقي المستحق (${TaxMath.toNumber(obligation.outstandingAmount)} ر.ي)`,
           400
         );
       }
@@ -565,30 +571,36 @@ export class SellerCodSettlementService {
         throw new AppError(`حالة الالتزام الحالية [${obligation.status}] لا تسمح بالاعتماد`, 400);
       }
 
-      const effectiveApprovedAmount =
-        rawApprovedAmount !== undefined && rawApprovedAmount > 0
-          ? Math.round(Number(rawApprovedAmount) * 100) / 100
-          : obligation.outstandingAmount;
+      const effectiveApprovedAmountDec =
+        rawApprovedAmount !== undefined && Number.isFinite(Number(rawApprovedAmount)) && TaxMath.toDecimal(rawApprovedAmount).gt(0)
+          ? TaxMath.toDecimal(rawApprovedAmount).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+          : TaxMath.toDecimal(obligation.outstandingAmount);
 
-      if (effectiveApprovedAmount <= 0) {
+      if (effectiveApprovedAmountDec.lte(0)) {
         throw new AppError('مبلغ الاعتماد يجب أن يكون أكبر من الصفر', 400);
       }
 
       // Handle overpayment policy: Applied amount capped at outstanding; surplus credited to available balance
-      const appliedToObligation = Math.round(Math.min(effectiveApprovedAmount, obligation.outstandingAmount) * 100) / 100;
-      const surplus = Math.round(Math.max(0, effectiveApprovedAmount - obligation.outstandingAmount) * 100) / 100;
+      const obligationOutstandingDec = TaxMath.toDecimal(obligation.outstandingAmount);
+      const appliedToObligationDec = Prisma.Decimal.min(effectiveApprovedAmountDec, obligationOutstandingDec).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+      const surplusDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(effectiveApprovedAmountDec, obligationOutstandingDec));
 
-      const newVerifiedPaymentTotal = Math.round((obligation.verifiedPaymentAmount + appliedToObligation) * 100) / 100;
-      const newOutstandingAmount = Math.round(Math.max(0, obligation.remainingObligation - newVerifiedPaymentTotal) * 100) / 100;
-      const isFullySettled = newOutstandingAmount <= 0.001;
+      const newVerifiedPaymentTotalDec = TaxMath.addExact(obligation.verifiedPaymentAmount, appliedToObligationDec);
+      const newOutstandingAmountDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(obligation.remainingObligation, newVerifiedPaymentTotalDec));
+      const isFullySettled = newOutstandingAmountDec.lte(0.001);
       const newStatus = isFullySettled ? CodObligationStatus.SETTLED : CodObligationStatus.PARTIALLY_SETTLED;
+
+      const effectiveApprovedAmount = TaxMath.toNumber(effectiveApprovedAmountDec);
+      const appliedToObligation = TaxMath.toNumber(appliedToObligationDec);
+      const surplus = TaxMath.toNumber(surplusDec);
+      const newOutstandingAmount = TaxMath.toNumber(newOutstandingAmountDec);
 
       // Update CodFinancialObligation
       const updatedObligation = await tx.codFinancialObligation.update({
         where: { id: obligation.id },
         data: {
-          verifiedPaymentAmount: newVerifiedPaymentTotal,
-          outstandingAmount: newOutstandingAmount,
+          verifiedPaymentAmount: newVerifiedPaymentTotalDec,
+          outstandingAmount: newOutstandingAmountDec,
           status: newStatus,
           verifiedByAdminId: adminUserId,
           verifiedAt: new Date(),
@@ -616,14 +628,14 @@ export class SellerCodSettlementService {
       if (obligation.outstandingId) {
         const out = await tx.sellerOutstanding.findUnique({ where: { id: obligation.outstandingId } });
         if (out) {
-          const newPaid = Math.round((out.paidAmount + appliedToObligation) * 100) / 100;
-          const newRemaining = Math.round(Math.max(0, out.remainingAmount - appliedToObligation) * 100) / 100;
+          const newPaidDec = TaxMath.addExact(out.paidAmount, appliedToObligationDec);
+          const newRemainingDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(out.remainingAmount, appliedToObligationDec));
           await tx.sellerOutstanding.update({
             where: { id: out.id },
             data: {
-              paidAmount: newPaid,
-              remainingAmount: newRemaining,
-              status: newRemaining <= 0.001 ? 'PAID' : 'PARTIALLY_PAID',
+              paidAmount: newPaidDec,
+              remainingAmount: newRemainingDec,
+              status: newRemainingDec.lte(0.001) ? 'PAID' : 'PARTIALLY_PAID',
             },
           });
 
@@ -841,7 +853,7 @@ export class SellerCodSettlementService {
       const balance = obligation.seller.balance;
 
       // 1. If wallet deduction occurred, refund deducted funds via compensating CREDIT transaction
-      if (obligation.walletDeduction > 0 && balance) {
+      if (TaxMath.toDecimal(obligation.walletDeduction).gt(0) && balance) {
         await tx.sellerBalance.update({
           where: { id: balance.id },
           data: { availableBalance: { increment: obligation.walletDeduction } },
@@ -853,7 +865,7 @@ export class SellerCodSettlementService {
             amount: obligation.walletDeduction,
             type: TransactionType.CREDIT,
             referenceId: obligation.obligationNumber,
-            description: `تسوية عكسية تعويضية لاستقطاع COD للطلب #${obligation.orderNumber} (${obligation.walletDeduction} ${obligation.currency}) - السبب: ${reason.trim()}`,
+            description: `تسوية عكسية تعويضية لاستقطاع COD للطلب #${obligation.orderNumber} (${TaxMath.toNumber(obligation.walletDeduction)} ${obligation.currency}) - السبب: ${reason.trim()}`,
           },
         });
       }
@@ -861,7 +873,7 @@ export class SellerCodSettlementService {
       // 2. If open debt was recorded, cancel the outstanding liability
       if (obligation.outstandingId && balance) {
         const out = await tx.sellerOutstanding.findUnique({ where: { id: obligation.outstandingId } });
-        if (out && out.remainingAmount > 0) {
+        if (out && TaxMath.toDecimal(out.remainingAmount).gt(0)) {
           await tx.sellerBalance.update({
             where: { id: balance.id },
             data: { outstandingCommission: { decrement: out.remainingAmount } },
@@ -899,8 +911,8 @@ export class SellerCodSettlementService {
           details: JSON.stringify({
             obligationId: obligation.id,
             obligationNumber: obligation.obligationNumber,
-            reversedWalletDeduction: obligation.walletDeduction,
-            reversedOutstanding: obligation.outstandingAmount,
+            reversedWalletDeduction: TaxMath.toNumber(obligation.walletDeduction),
+            reversedOutstanding: TaxMath.toNumber(obligation.outstandingAmount),
             reason: reason.trim(),
             adminUserId,
             timestamp: new Date().toISOString(),
@@ -938,30 +950,30 @@ export class SellerCodSettlementService {
       }),
     ]);
 
-    let totalObligationAmount = 0;
-    let totalWalletDeductions = 0;
-    let totalVerifiedPayments = 0;
-    let totalOutstanding = 0;
-    let totalReversals = 0;
+    let totalObligationAmountDec = new Prisma.Decimal(0);
+    let totalWalletDeductionsDec = new Prisma.Decimal(0);
+    let totalVerifiedPaymentsDec = new Prisma.Decimal(0);
+    let totalOutstandingDec = new Prisma.Decimal(0);
+    let totalReversalsDec = new Prisma.Decimal(0);
 
     for (const o of allObligations) {
       if (o.status === CodObligationStatus.REVERSED) {
-        totalReversals += o.obligationAmount;
+        totalReversalsDec = TaxMath.addExact(totalReversalsDec, o.obligationAmount);
       } else {
-        totalObligationAmount += o.obligationAmount;
-        totalWalletDeductions += o.walletDeduction;
-        totalVerifiedPayments += o.verifiedPaymentAmount;
-        totalOutstanding += o.outstandingAmount;
+        totalObligationAmountDec = TaxMath.addExact(totalObligationAmountDec, o.obligationAmount);
+        totalWalletDeductionsDec = TaxMath.addExact(totalWalletDeductionsDec, o.walletDeduction);
+        totalVerifiedPaymentsDec = TaxMath.addExact(totalVerifiedPaymentsDec, o.verifiedPaymentAmount);
+        totalOutstandingDec = TaxMath.addExact(totalOutstandingDec, o.outstandingAmount);
       }
     }
 
     return {
       totalCount,
-      totalObligationAmount: Math.round(totalObligationAmount * 100) / 100,
-      totalWalletDeductions: Math.round(totalWalletDeductions * 100) / 100,
-      totalVerifiedPayments: Math.round(totalVerifiedPayments * 100) / 100,
-      totalReversals: Math.round(totalReversals * 100) / 100,
-      totalOutstanding: Math.round(totalOutstanding * 100) / 100,
+      totalObligationAmount: TaxMath.toNumber(totalObligationAmountDec),
+      totalWalletDeductions: TaxMath.toNumber(totalWalletDeductionsDec),
+      totalVerifiedPayments: TaxMath.toNumber(totalVerifiedPaymentsDec),
+      totalReversals: TaxMath.toNumber(totalReversalsDec),
+      totalOutstanding: TaxMath.toNumber(totalOutstandingDec),
       obligations: allObligations,
     };
   }

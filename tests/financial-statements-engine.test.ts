@@ -39,6 +39,10 @@ import {
   StatementPeriodType,
   SettlementStatus,
   UserRoleType,
+  OrderStatus,
+  SellerOrderStatus,
+  PaymentStatus,
+  PaymentMethodType,
 } from '@prisma/client';
 
 let passed = 0;
@@ -132,7 +136,13 @@ async function runStatementsEngineTestSuite() {
 
     assert(Boolean(seller1.id && seller2.id), 'Test sellers provisioned');
 
-    // Clean existing test statements and settlements for clean test run
+    // Clean existing test statements, settlements, and orders for clean test run
+    await prisma.sellerTransaction.deleteMany({
+      where: { sellerBalance: { sellerId: { in: [seller1.id, seller2.id] } } },
+    });
+    await prisma.sellerBalance.deleteMany({
+      where: { sellerId: { in: [seller1.id, seller2.id] } },
+    });
     await prisma.statementLine.deleteMany({
       where: { statement: { sellerId: { in: [seller1.id, seller2.id] } } },
     });
@@ -150,6 +160,12 @@ async function runStatementsEngineTestSuite() {
     });
     await prisma.settlement.deleteMany({
       where: { sellerId: { in: [seller1.id, seller2.id] } },
+    });
+    await prisma.sellerOrder.deleteMany({
+      where: { sellerId: { in: [seller1.id, seller2.id] } },
+    });
+    await prisma.order.deleteMany({
+      where: { orderNumber: 'ORD-STMT-TEST-1' },
     });
 
     // ------------------------------------------------------------------------
@@ -217,10 +233,75 @@ async function runStatementsEngineTestSuite() {
     // ------------------------------------------------------------------------
     console.log(`\n--- [4/8] Testing Settlement Engine & SETTLEMENT_STATEMENT ---`);
 
-    // Create a mock settlement
+    // Create delivered order & sellerOrder source records so SettlementEngine builds real SettlementItems
     const now = new Date();
     const periodStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const periodEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
+    const deliveredTimestamp = new Date(now.getFullYear(), now.getMonth(), Math.max(1, Math.min(now.getDate(), 28)), 12, 0, 0);
+
+    const customerUser = await prisma.user.upsert({
+      where: { email: 'test_customer_stmt1@souqna.ye' },
+      create: {
+        email: 'test_customer_stmt1@souqna.ye',
+        phone: '+967771234599',
+        passwordHash: 'hashed_pw',
+        role: UserRoleType.CUSTOMER,
+        firstName: 'عميل',
+        lastName: 'اختبار',
+      },
+      update: {},
+    });
+
+    const sourceOrder = await prisma.order.create({
+      data: {
+        orderNumber: 'ORD-STMT-TEST-1',
+        userId: customerUser.id,
+        status: OrderStatus.DELIVERED,
+        subtotal: 100000,
+        deliveryFee: 0,
+        discountAmount: 0,
+        taxAmount: 0,
+        total: 100000,
+        currency: 'YER',
+        payment: {
+          create: {
+            amount: 100000,
+            currency: 'YER',
+            method: PaymentMethodType.WALLET,
+            status: PaymentStatus.PAID,
+            paidAt: deliveredTimestamp,
+          },
+        },
+      },
+    });
+
+    await prisma.sellerOrder.create({
+      data: {
+        orderId: sourceOrder.id,
+        sellerId: seller1.id,
+        status: SellerOrderStatus.DELIVERED,
+        subtotal: 100000,
+        deliveryFee: 0,
+        taxAmount: 0,
+        commissionAmount: 8000,
+        sellerPayout: 92000,
+        deliveredAt: deliveredTimestamp,
+        createdAt: deliveredTimestamp,
+      },
+    });
+
+    await prisma.sellerBalance.upsert({
+      where: { sellerId: seller1.id },
+      create: {
+        sellerId: seller1.id,
+        availableBalance: 0,
+        pendingBalance: 0,
+        withdrawnBalance: 0,
+        outstandingCommission: 0,
+        currency: 'YER',
+      },
+      update: {},
+    });
 
     const settlement = await SettlementEngine.createSettlement({
       sellerId: seller1.id,
@@ -238,15 +319,17 @@ async function runStatementsEngineTestSuite() {
       settlementId: settlement.id,
       targetStatus: SettlementStatus.PROCESSING,
     });
-    assert(processing.status === SettlementStatus.PROCESSING, 'Transitioned settlement to PROCESSING');
+    const processingStatus = 'status' in processing ? processing.status : processing.settlement.status;
+    assert(processingStatus === SettlementStatus.PROCESSING, 'Transitioned settlement to PROCESSING');
 
     const completed = await SettlementEngine.transitionStatus({
       settlementId: settlement.id,
       targetStatus: SettlementStatus.COMPLETED,
       paymentReference: 'REF-KUR-777888',
     });
-    assert(completed.status === SettlementStatus.COMPLETED, 'Transitioned settlement to COMPLETED');
-    assert(completed.paymentReference === 'REF-KUR-777888', 'Recorded payment reference on settlement');
+    const completedSettlement = 'status' in completed ? completed : completed.settlement;
+    assert(completedSettlement.status === SettlementStatus.COMPLETED, 'Transitioned settlement to COMPLETED');
+    assert(completedSettlement.paymentReference === 'REF-KUR-777888', 'Recorded payment reference on settlement');
 
     // Generate SETTLEMENT_STATEMENT
     const stmtResult = await SettlementStatementService.generateStatement({

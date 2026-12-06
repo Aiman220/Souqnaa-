@@ -87,7 +87,7 @@ export class FirstOrderAnalyticsService {
       averageOrderValue = TaxMath.round(orderSubtotals._avg.subtotal || 0);
     }
 
-    const averageShippingDiscount = totalOrders > 0 ? TaxMath.round(totalDiscount / totalOrders) : 0;
+    const averageShippingDiscount = totalOrders > 0 ? TaxMath.divide(totalDiscount, totalOrders) : 0;
 
     // Reservation counts mapping
     const resMap: Record<string, number> = {};
@@ -142,10 +142,10 @@ export class FirstOrderAnalyticsService {
 
     // Remaining budget calculation
     const remainingBudget = config.platformBudget !== null
-      ? Math.max(0, config.platformBudget - config.consumedBudget)
+      ? TaxMath.nonNegative(TaxMath.subtractExact(config.platformBudget, config.consumedBudget))
       : null;
     const budgetUtilization = config.platformBudget !== null && config.platformBudget > 0
-      ? TaxMath.round((config.consumedBudget / config.platformBudget) * 100)
+      ? TaxMath.round(TaxMath.toDecimal(config.consumedBudget).div(config.platformBudget).mul(100))
       : 0;
 
     // Cost Bearer breakdown

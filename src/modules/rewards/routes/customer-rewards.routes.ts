@@ -9,6 +9,7 @@ import { RewardsEarningService } from '../services/rewards-earning.service';
 import { RewardsConfigService } from '../services/rewards-config.service';
 import { CoinCampaignStatus, RewardTxType } from '../rewards.types';
 import { requireFeature } from '../../remote-config/remote-config.middleware';
+import { TaxMath } from '../../tax/tax.math';
 
 const router = Router();
 router.use(
@@ -292,7 +293,7 @@ router.post('/checkout/reserve', async (req: Request, res: Response, next: NextF
     const reservation = await RewardsQuoteService.reserveCoins({
       customerId: req.user!.userId,
       coins: parseInt(String(coins), 10),
-      discountAmount: parseFloat(String(discountAmount)),
+      discountAmount: TaxMath.toNumber(String(discountAmount)),
       quoteVersion: String(quoteVersion || '1.0.0'),
       orderId,
       idempotencyKey,

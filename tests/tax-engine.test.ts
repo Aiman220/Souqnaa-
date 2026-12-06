@@ -169,7 +169,7 @@ async function runTaxEngineTestSuite() {
       sellerId: 'seller_123',
     });
     assert(resSeller.rule?.id === sellerRule.id, 'Seller rule overrides default rule');
-    assert(resSeller.rule?.rate === 0.08, 'Seller tax rate is 8%');
+    assert(resSeller.rule?.rate.eq(0.08) === true, 'Seller tax rate is 8%');
 
     // 2.3 Category-specific Rule Override
     const resCat = await TaxRuleResolver.resolve({
@@ -178,7 +178,7 @@ async function runTaxEngineTestSuite() {
       sellerId: 'seller_123',
     });
     assert(resCat.rule?.id === categoryRule.id, 'Category rule overrides seller and default rules');
-    assert(resCat.rule?.rate === 0.10, 'Category tax rate is 10%');
+    assert(resCat.rule?.rate.eq(0.10) === true, 'Category tax rate is 10%');
 
     // 2.4 Product-specific Rule Override (Highest Specificity)
     const resProd = await TaxRuleResolver.resolve({
@@ -187,7 +187,7 @@ async function runTaxEngineTestSuite() {
       sellerId: 'seller_123',
     });
     assert(resProd.rule?.id === productRule.id, 'Product rule overrides category, seller, and default rules');
-    assert(resProd.rule?.rate === 0.15, 'Product tax rate is 15%');
+    assert(resProd.rule?.rate.eq(0.15) === true, 'Product tax rate is 15%');
 
     // 2.5 Effective Date Evaluation
     const now = new Date();
@@ -309,12 +309,61 @@ async function runTaxEngineTestSuite() {
     // ==========================================
     console.log('\n--- 4. Integration Tests: Checkout, Snapshots, & Invoices ---');
 
-    // Create a dummy test customer, seller, product, and order in DB
-    const testUser = await prisma.user.findFirst();
-    const testSeller = await prisma.seller.findFirst({ include: { stores: true } });
+    // Provision isolated dummy test customer, seller, store, category, and product in DB
+    const taxSuffix = Date.now();
+    const createdTaxUser = await prisma.user.create({
+      data: {
+        email: `tax.test.${taxSuffix}@souqnaa.local`,
+        passwordHash: 'test_hash',
+        firstName: 'Tax',
+        lastName: 'Tester',
+        role: 'CUSTOMER',
+      },
+    });
+    const createdTaxSellerUser = await prisma.user.create({
+      data: {
+        email: `tax.seller.${taxSuffix}@souqnaa.local`,
+        passwordHash: 'test_hash',
+        firstName: 'TaxSeller',
+        lastName: 'Tester',
+        role: 'SELLER',
+      },
+    });
+    const createdTaxSeller = await prisma.seller.create({
+      data: {
+        userId: createdTaxSellerUser.id,
+        businessType: 'INDIVIDUAL',
+        stores: {
+          create: {
+            name: `Tax Test Store ${taxSuffix}`,
+            slug: `tax-test-store-${taxSuffix}`,
+          },
+        },
+      },
+      include: { stores: true },
+    });
+    const createdTaxCategory = await prisma.category.create({
+      data: {
+        nameAr: 'تصنيف ضريبة',
+        nameEn: 'Tax Category',
+        slug: `tax-cat-${taxSuffix}`,
+      },
+    });
+    const createdTaxProduct = await prisma.product.create({
+      data: {
+        storeId: createdTaxSeller.stores[0].id,
+        categoryId: createdTaxCategory.id,
+        nameAr: 'منتج ضريبي',
+        nameEn: 'Tax Product',
+        slug: `tax-prod-${taxSuffix}`,
+        price: 300,
+      },
+    });
+    const testUser = createdTaxUser;
+    const testSeller = createdTaxSeller;
 
     if (testUser && testSeller) {
-      const orderNumber = `TEST-TAX-${Date.now()}`;
+      const orderNumber = `TEST-TAX-${taxSuffix}`;
       const createdOrder = await prisma.order.create({
         data: {
           orderNumber,
@@ -344,7 +393,7 @@ async function runTaxEngineTestSuite() {
       const orderItem = await prisma.orderItem.create({
         data: {
           sellerOrderId: sellerOrder.id,
-          productId: (await prisma.product.findFirst())?.id || 'prod_fallback',
+          productId: createdTaxProduct.id,
           productNameAr: 'منتج تجريبي للاختبار',
           productNameEn: 'Test Item for Tax',
           unitPrice: 300,
@@ -398,7 +447,7 @@ async function runTaxEngineTestSuite() {
         where: { orderId: createdOrder.id },
       });
       assert(snapshots.length > 0, 'Immutable OrderTaxSnapshot successfully persisted in DB');
-      assert(snapshots[0].taxAmount === 15.0, 'Snapshot preserves exact tax amount calculated at checkout');
+      assert(snapshots[0].taxAmount.eq(15.0), 'Snapshot preserves exact tax amount calculated at checkout');
 
       // 4.2 Immutable Historical Orders (Section 9 & 10)
       // If we alter the tax rule rate later, the historical order snapshot remains 15.0!
@@ -410,8 +459,8 @@ async function runTaxEngineTestSuite() {
       const historicalSnapshots = await prisma.orderTaxSnapshot.findMany({
         where: { orderId: createdOrder.id },
       });
-      assert(historicalSnapshots[0].taxAmount === 15.0, 'Historical order snapshot does NOT mutate when rule changes');
-      assert(historicalSnapshots[0].taxRate === 0.05, 'Historical tax rate remains at 5% snapshot');
+      assert(historicalSnapshots[0].taxAmount.eq(15.0), 'Historical order snapshot does NOT mutate when rule changes');
+      assert(historicalSnapshots[0].taxRate.eq(0.05), 'Historical tax rate remains at 5% snapshot');
 
       // 4.3 Tax-Aware Refund Calculation (Section 13)
       const refundCalc = await TaxEngine.calculateRefundTax({
@@ -450,7 +499,7 @@ async function runTaxEngineTestSuite() {
         where: { refundId: dummyRefundRequest.id },
       });
       assert(refundTaxRecords.length === 1, 'RefundTaxRecord successfully written to DB');
-      assert(refundTaxRecords[0].refundedTax === 7.5, 'RefundTaxRecord recorded 7.5 tax refund');
+      assert(refundTaxRecords[0].refundedTax.eq(7.5), 'RefundTaxRecord recorded 7.5 tax refund');
 
       // 4.5 Invoice Service Integration (Section 17)
       const fullOrderForInvoice = await prisma.order.findUnique({
@@ -469,9 +518,14 @@ async function runTaxEngineTestSuite() {
       assert(htmlReceipt.includes('المبلغ الخاضع للضريبة'), 'HTML receipt contains taxable base label');
       assert(htmlReceipt.includes('15 YER') || htmlReceipt.includes('15.0') || htmlReceipt.includes('15'), 'HTML receipt renders tax value');
 
-      // Clean up test order
+      // Clean up test order and isolated fixture entities
       await prisma.order.delete({ where: { id: createdOrder.id } });
     }
+    await prisma.product.delete({ where: { id: createdTaxProduct.id } });
+    await prisma.category.delete({ where: { id: createdTaxCategory.id } });
+    await prisma.store.deleteMany({ where: { sellerId: createdTaxSeller.id } });
+    await prisma.seller.delete({ where: { id: createdTaxSeller.id } });
+    await prisma.user.deleteMany({ where: { id: { in: [createdTaxUser.id, createdTaxSellerUser.id] } } });
 
     // ==========================================
     // SECTION 5: SECURITY TESTS

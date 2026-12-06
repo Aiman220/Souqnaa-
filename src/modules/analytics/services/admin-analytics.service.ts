@@ -18,6 +18,7 @@ import { ForecastService } from './forecast.service';
 import { AnalyticsCacheService } from './analytics-cache.service';
 import { AnalyticsExportService } from './analytics-export.service';
 import { AnalyticsPeriod } from '../types/analytics.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export class AdminAnalyticsService {
   /**
@@ -77,13 +78,13 @@ export class AdminAnalyticsService {
     // Anomaly Detection
     const anomalies = AnomalyDetectionService.detectAnomalies(
       {
-        grossSales: kpis.gmv.currentValue,
+        grossSales: kpis.gmv.currentValueExact!,
         totalOrders: kpis.totalOrders.currentValue,
         cancelledOrders: kpis.cancelledOrders.currentValue,
         refundedOrders: kpis.refundAmount.currentValue > 0 ? 2 : 0,
       },
       {
-        grossSales: kpis.gmv.previousValue,
+        grossSales: kpis.gmv.previousValueExact!,
         totalOrders: kpis.totalOrders.previousValue,
         cancelledOrders: kpis.cancelledOrders.previousValue,
         refundedOrders: kpis.refundAmount.previousValue > 0 ? 1 : 0,
@@ -364,7 +365,7 @@ export class AdminAnalyticsService {
                   : overview.timeSeries.map((t: any) => [
                       t.date,
                       `${t.grossSales} ر.ي`,
-                      `${t.netSales || (t.grossSales * 0.95)} ر.ي`,
+                      `${t.netSales || TaxMath.multiply(t.grossSales, 0.95)} ر.ي`,
                       t.ordersCount || t.orders,
                       t.unitsSold || 0,
                     ]))),
@@ -394,10 +395,10 @@ export class AdminAnalyticsService {
       const rows = overview.timeSeries.map((t: any) => [
         t.date,
         t.grossSales,
-        t.netSales || (t.grossSales * 0.95),
+        t.netSales || TaxMath.multiply(t.grossSales, 0.95),
         t.ordersCount || t.orders,
         t.unitsSold || 0,
-        t.aov || (t.ordersCount > 0 ? Number((t.grossSales / t.ordersCount).toFixed(2)) : 0),
+        t.aov || (t.ordersCount > 0 ? TaxMath.divide(t.grossSales, t.ordersCount) : 0),
         'YER',
       ]);
       return AnalyticsExportService.generateCsv(headers, rows);

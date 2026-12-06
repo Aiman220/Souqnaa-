@@ -15,6 +15,7 @@ import { FirstOrderShippingCalculationService } from './first-order-shipping-cal
 import { FirstOrderShippingConfigService } from './first-order-shipping-config.service';
 import { FirstOrderFreeShippingEligibilityService } from './first-order-eligibility.service';
 import { FirstOrderEligibilityStatus, FirstOrderShippingCalculation } from '../first-order-shipping.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export class FirstOrderPromotionReservationService {
   public static readonly DEFAULT_RESERVATION_TTL_MINUTES = 15;
@@ -134,7 +135,7 @@ export class FirstOrderPromotionReservationService {
 
       // 6. Check campaign budget
       if (config.platformBudget !== null && calculation.platformShippingSubsidy > 0) {
-        const remainingBudget = config.platformBudget - config.consumedBudget;
+        const remainingBudget = TaxMath.subtract(config.platformBudget, config.consumedBudget);
         if (remainingBudget < calculation.platformShippingSubsidy) {
           throw new AppError('عذراً، نفدت ميزانية الشحن المجاني الترويجي المخصصة للمنصة', 400);
         }

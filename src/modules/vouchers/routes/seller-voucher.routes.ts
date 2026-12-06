@@ -7,6 +7,7 @@ import { ResponseUtil } from '../../../utils/response.util';
 import { AppError } from '../../../middleware/error.middleware';
 import { VoucherService } from '../voucher.service';
 import { VoucherAnalyticsService } from '../services/voucher-analytics.service';
+import { TaxMath } from '../../tax/tax.math';
 import { randomUUID } from 'crypto';
 import { notificationDispatcher } from '../../notifications/services/notification-dispatcher';
 import { NotificationCategory, NotificationPriority, AppType } from '../../notifications/notification.types';
@@ -124,7 +125,12 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
 
     const code = String(rawCode).trim().toUpperCase();
     const name = String(rawName).trim();
-    const discountValue = parseFloat(rawDiscountValue);
+    let discountValue: number;
+    try {
+      discountValue = TaxMath.toNumber(String(rawDiscountValue));
+    } catch {
+      discountValue = NaN;
+    }
     if (isNaN(discountValue) || discountValue <= 0) {
       throw new AppError('قيمة الخصم يجب أن تكون رقماً أكبر من صفر', 400);
     }
@@ -172,9 +178,9 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       voucherType,
       discountType,
       discountValue,
-      maximumDiscount: rawMaxDiscount ? parseFloat(rawMaxDiscount) : undefined,
-      minimumOrderAmount: rawMinSpend ? parseFloat(rawMinSpend) : 0,
-      minimumEligibleAmount: rawMinEligible ? parseFloat(rawMinEligible) : 0,
+      maximumDiscount: rawMaxDiscount ? TaxMath.toNumber(String(rawMaxDiscount)) : undefined,
+      minimumOrderAmount: rawMinSpend ? TaxMath.toNumber(String(rawMinSpend)) : 0,
+      minimumEligibleAmount: rawMinEligible ? TaxMath.toNumber(String(rawMinEligible)) : 0,
       scopeType,
       isClaimable: true,
       usageLimit: usageLimit ? parseInt(usageLimit, 10) : undefined,

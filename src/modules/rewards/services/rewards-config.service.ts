@@ -1,6 +1,7 @@
 import { prisma } from '../../../database/prisma';
 import { redis } from '../../../database/redis';
 import { GlobalRewardRules, FeatureFlagsConfig } from '../rewards.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export const DEFAULT_FEATURE_FLAGS: FeatureFlagsConfig = {
   'rewards_coins.enabled': true,
@@ -68,29 +69,30 @@ export class RewardsConfigService {
         });
       }
 
-      this.rulesCache = {
-        purchaseRewardRate: config.purchaseRewardRate,
-        minPurchaseForReward: config.minPurchaseForReward,
+      const rules: GlobalRewardRules = {
+        purchaseRewardRate: TaxMath.toNumber(config.purchaseRewardRate, 8),
+        minPurchaseForReward: TaxMath.toNumber(config.minPurchaseForReward),
         maxRewardPerOrder: config.maxRewardPerOrder,
         reviewTextReward: config.reviewTextReward,
         reviewPhotoReward: config.reviewPhotoReward,
         reviewVideoReward: config.reviewVideoReward,
         referralReferrerReward: config.referralReferrerReward,
         referralRefereeReward: config.referralRefereeReward,
-        referralMinOrderAmount: config.referralMinOrderAmount,
-        redemptionRatio: config.redemptionRatio,
-        maxOrderPercentage: config.maxOrderPercentage,
+        referralMinOrderAmount: TaxMath.toNumber(config.referralMinOrderAmount),
+        redemptionRatio: TaxMath.toNumber(config.redemptionRatio, 8),
+        maxOrderPercentage: TaxMath.toNumber(config.maxOrderPercentage, 8),
         maxCoinsPerOrder: config.maxCoinsPerOrder,
         minCoinsRequired: config.minCoinsRequired,
-        minOrderAmount: config.minOrderAmount,
+        minOrderAmount: TaxMath.toNumber(config.minOrderAmount),
         defaultExpirationDays: config.defaultExpirationDays,
         warningDays: config.warningDays,
         coinsCoverDelivery: config.coinsCoverDelivery,
         negativeBalanceAllowed: config.negativeBalanceAllowed,
         version: config.version,
       };
+      this.rulesCache = rules;
       this.cacheExpiry = now + this.TTL_MS;
-      return this.rulesCache;
+      return rules;
     } catch (e) {
       console.error('[RewardsConfigService] Error loading rules:', e);
       return DEFAULT_REWARD_RULES;

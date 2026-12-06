@@ -1,5 +1,7 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../../database/prisma';
 import { DateRange } from '../types/analytics.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export interface TaxAnalyticsReport {
   taxableSales: number;
@@ -60,45 +62,47 @@ export class TaxAnalyticsService {
       select: { refundedTax: true },
     });
 
-    let taxableSales = 0;
-    let exemptSales = 0;
-    let taxCollected = 0;
+    let taxableSales = new Prisma.Decimal(0);
+    const exemptSales = new Prisma.Decimal(0);
+    let taxCollected = new Prisma.Decimal(0);
     const ruleVersions = new Set<string>();
 
-    const catTaxMap = new Map<string, { nameAr: string; taxable: number; tax: number }>();
+    const catTaxMap = new Map<string, { nameAr: string; taxable: Prisma.Decimal; tax: Prisma.Decimal }>();
 
     for (const snap of snapshots) {
-      taxableSales += snap.taxableAmount || 0;
-      taxCollected += snap.taxAmount || 0;
+      taxableSales = TaxMath.addExact(taxableSales, snap.taxableAmount);
+      taxCollected = TaxMath.addExact(taxCollected, snap.taxAmount);
       if (snap.taxRuleVersion) ruleVersions.add(String(snap.taxRuleVersion));
 
       // Category breakdown from linked order item if available
       const item = snap.orderItem;
       const catId = item?.product?.categoryId || 'general';
       const catName = item?.product?.category?.nameAr || 'السلع العامة والخاضعة للضريبة';
-      const cur = catTaxMap.get(catId) || { nameAr: catName, taxable: 0, tax: 0 };
-      cur.taxable += snap.taxableAmount || 0;
-      cur.tax += snap.taxAmount || 0;
+      const cur = catTaxMap.get(catId) || { nameAr: catName, taxable: new Prisma.Decimal(0), tax: new Prisma.Decimal(0) };
+      cur.taxable = TaxMath.addExact(cur.taxable, snap.taxableAmount);
+      cur.tax = TaxMath.addExact(cur.tax, snap.taxAmount);
       catTaxMap.set(catId, cur);
     }
 
-    const taxRefunded = refundTaxRecords.reduce((sum, r) => sum + (r.refundedTax || 0), 0);
-    const netTax = Math.max(0, taxCollected - taxRefunded);
-    const effectiveTaxRate = taxableSales > 0 ? Number(((taxCollected / taxableSales) * 100).toFixed(2)) : 0;
+    const taxRefunded = TaxMath.sumExact(refundTaxRecords.map((r) => r.refundedTax));
+    const netTax = TaxMath.nonNegativeExact(TaxMath.subtractExact(taxCollected, taxRefunded));
+    const effectiveTaxRate = taxableSales.gt(0)
+      ? TaxMath.multiply(TaxMath.divideExact(taxCollected, taxableSales, 6), 100)
+      : 0;
 
     const byCategory = Array.from(catTaxMap.entries()).map(([cId, d]) => ({
       categoryId: cId,
       categoryNameAr: d.nameAr,
-      taxableAmount: Number(d.taxable.toFixed(2)),
-      taxAmount: Number(d.tax.toFixed(2)),
+      taxableAmount: TaxMath.toNumber(d.taxable),
+      taxAmount: TaxMath.toNumber(d.tax),
     })).sort((a, b) => b.taxAmount - a.taxAmount);
 
     return {
-      taxableSales: Number(taxableSales.toFixed(2)),
-      exemptSales: Number(exemptSales.toFixed(2)),
-      taxCollected: Number(taxCollected.toFixed(2)),
-      taxRefunded: Number(taxRefunded.toFixed(2)),
-      netTax: Number(netTax.toFixed(2)),
+      taxableSales: TaxMath.toNumber(taxableSales),
+      exemptSales: TaxMath.toNumber(exemptSales),
+      taxCollected: TaxMath.toNumber(taxCollected),
+      taxRefunded: TaxMath.toNumber(taxRefunded),
+      netTax: TaxMath.toNumber(netTax),
       effectiveTaxRate,
       byCategory,
       authoritativeSource: 'TAX_ENGINE_SNAPSHOTS',

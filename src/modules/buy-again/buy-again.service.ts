@@ -1,6 +1,7 @@
 import { prisma } from '../../database/prisma';
 import { AppError } from '../../middleware/error.middleware';
 import { OrderStatus, SellerOrderStatus, SellerStatus, ReturnRequestStatus, RefundStatus } from '@prisma/client';
+import { TaxMath } from '../tax/tax.math';
 import {
   BuyAgainItem,
   BuyAgainItemVariantSummary,
@@ -157,7 +158,7 @@ export class BuyAgainService {
               lastQuantity: item.quantity,
               lastOrderId: order.id,
               lastOrderNumber: order.displayOrderNumber || order.orderNumber,
-              historicalPrice: item.unitPrice,
+              historicalPrice: TaxMath.toNumber(item.unitPrice),
               sellerId: sellerOrder.sellerId,
               storeId,
               storeName,
@@ -174,7 +175,7 @@ export class BuyAgainService {
               existing.lastQuantity = item.quantity;
               existing.lastOrderId = order.id;
               existing.lastOrderNumber = order.displayOrderNumber || order.orderNumber;
-              existing.historicalPrice = item.unitPrice;
+              existing.historicalPrice = TaxMath.toNumber(item.unitPrice);
             }
           }
         }
@@ -290,7 +291,7 @@ export class BuyAgainService {
         id: v.id,
         nameAr: v.nameAr,
         nameEn: v.nameEn,
-        price: v.price,
+        price: TaxMath.toNumber(v.price),
         stockQuantity: v.stockQuantity,
         sku: v.sku,
       }));
@@ -345,8 +346,8 @@ export class BuyAgainService {
         product.images[0]?.url ||
         null;
 
-      const priceChanged = Math.abs(currentPrice - record.historicalPrice) > 0.01;
-      const priceDifference = currentPrice - record.historicalPrice;
+      const priceChanged = TaxMath.subtractExact(currentPrice, record.historicalPrice).abs().gt(0.01);
+      const priceDifference = TaxMath.subtract(currentPrice, record.historicalPrice);
 
       buyAgainItems.push({
         productId: product.id,
@@ -370,8 +371,8 @@ export class BuyAgainService {
         lastOrderId: record.lastOrderId,
         lastOrderNumber: record.lastOrderNumber,
         historicalPrice: record.historicalPrice,
-        currentPrice,
-        compareAtPrice,
+        currentPrice: TaxMath.toNumber(currentPrice),
+        compareAtPrice: compareAtPrice !== null && compareAtPrice !== undefined ? TaxMath.toNumber(compareAtPrice) : null,
         currency: product.currency || 'YER',
         availableStock,
         isAvailable,
@@ -603,7 +604,7 @@ export class BuyAgainService {
       messageAr: 'تمت إضافة المنتج إلى سلة التسوق بنجاح',
       messageEn: 'Product added to cart successfully',
       cartItem: updatedCartItem,
-      currentPrice: authoritativeUnitPrice,
+      currentPrice: TaxMath.toNumber(authoritativeUnitPrice),
       availableStock,
     };
   }
@@ -743,7 +744,7 @@ export class BuyAgainService {
           productNameAr: p?.nameAr || 'منتج',
           productNameEn: p?.nameEn || 'Product',
           reorderCount: t._count.productId,
-          currentPrice: p?.price || 0,
+          currentPrice: p ? TaxMath.toNumber(p.price) : 0,
         };
       }),
     };

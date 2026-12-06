@@ -193,9 +193,9 @@ async function runTransactionDetailTests() {
     assert(detail1.id === walletTx1.id, 'Transaction ID matches');
     assert(detail1.referenceNumber === `TXN-TEST-${timestamp}`, 'Reference number matches');
     assert(detail1.externalReference === `EXT-BANK-${timestamp}`, 'External reference matches');
-    assert(detail1.amount === 25000, 'Transaction amount is 25,000 YER');
-    assert(detail1.balanceBefore === 0, 'Authoritative balanceBefore is 0');
-    assert(detail1.balanceAfter === 25000, 'Authoritative balanceAfter is 25,000');
+    assert(Number(detail1.amount) === 25000, 'Transaction amount is 25,000 YER');
+    assert(Number(detail1.balanceBefore) === 0, 'Authoritative balanceBefore is 0');
+    assert(Number(detail1.balanceAfter) === 25000, 'Authoritative balanceAfter is 25,000');
     assert(detail1.isCredit === true, 'Direction is correctly identified as CREDIT');
 
     // Test 2: Cross-user IDOR access attempt (Customer 2 attempts to fetch Customer 1 transaction)
@@ -228,7 +228,7 @@ async function runTransactionDetailTests() {
       },
     });
     assert(sTxOwner !== null, 'Seller 1 can access own seller transaction');
-    assert(sTxOwner?.amount === 80000, 'Seller transaction amount matches');
+    assert(Boolean(sTxOwner?.amount.eq(80000)), 'Seller transaction amount matches');
 
     // Test 5: Cross-seller IDOR access attempt (Seller 2 querying Seller 1 transaction)
     const sTxCross = await prisma.sellerTransaction.findFirst({

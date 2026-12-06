@@ -2,6 +2,7 @@ import { prisma } from '../../../database/prisma';
 import { CartEvaluationItem, VoucherCalculationResult } from '../voucher.types';
 import { VoucherCalculationService } from './voucher-calculation.service';
 import { VoucherValidationService } from './voucher-validation.service';
+import { TaxMath } from '../../tax/tax.math';
 
 export interface RecommendedVoucherOption {
   combinationName: string;
@@ -148,7 +149,7 @@ export class VoucherRecommendationService {
         currency,
       });
 
-      const totalSavings = calc.totalDiscount + calc.shippingDiscount;
+      const totalSavings = TaxMath.add(calc.totalDiscount, calc.shippingDiscount);
       if (totalSavings > 0 && calc.appliedVouchers.length > 0) {
         evaluatedResults.push({
           combination: calc.appliedVouchers,

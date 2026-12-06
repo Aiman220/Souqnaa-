@@ -8,6 +8,7 @@ import { VoucherRedemptionService } from './services/voucher-redemption.service'
 import { VoucherFundingService } from './services/voucher-funding.service';
 import { VoucherAnalyticsService } from './services/voucher-analytics.service';
 import { CartEvaluationItem, VoucherErrorCode } from './voucher.types';
+import { TaxMath } from '../tax/tax.math';
 
 export class VoucherService {
   /**
@@ -356,7 +357,9 @@ export class VoucherService {
     }
 
     if (items && items.length > 0) {
-      const subtotal = items.reduce((sum, it) => sum + it.unitPrice * it.quantity, 0);
+      const subtotal = TaxMath.toNumber(
+        TaxMath.sumExact(items.map((it) => TaxMath.multiplyExact(it.unitPrice, it.quantity)))
+      );
       const val = await VoucherValidationService.validateVoucherForCart({
         voucher,
         customerId,

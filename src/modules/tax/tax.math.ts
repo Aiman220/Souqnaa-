@@ -7,11 +7,15 @@
 import { Prisma, RoundingStrategy } from '@prisma/client';
 
 export type DecimalInput = Prisma.Decimal | number | string;
+export type NullableDecimalInput = DecimalInput | null | undefined;
 
 export class TaxMath {
   private static readonly DEFAULT_DECIMALS = 2;
 
-  public static toDecimal(value: DecimalInput): Prisma.Decimal {
+  public static toDecimal(value: NullableDecimalInput): Prisma.Decimal {
+    if (value === null || value === undefined) {
+      return new Prisma.Decimal(0);
+    }
     if (value instanceof Prisma.Decimal) {
       if (!value.isFinite()) {
         throw new RangeError('Financial calculations require finite decimal inputs.');
@@ -35,8 +39,8 @@ export class TaxMath {
   }
 
   public static addExact(
-    a: DecimalInput,
-    b: DecimalInput,
+    a: NullableDecimalInput,
+    b: NullableDecimalInput,
     decimals: number = this.DEFAULT_DECIMALS,
     strategy: RoundingStrategy = RoundingStrategy.HALF_UP
   ): Prisma.Decimal {
@@ -47,8 +51,8 @@ export class TaxMath {
   }
 
   public static subtractExact(
-    a: DecimalInput,
-    b: DecimalInput,
+    a: NullableDecimalInput,
+    b: NullableDecimalInput,
     decimals: number = this.DEFAULT_DECIMALS,
     strategy: RoundingStrategy = RoundingStrategy.HALF_UP
   ): Prisma.Decimal {
@@ -59,8 +63,8 @@ export class TaxMath {
   }
 
   public static multiplyExact(
-    a: DecimalInput,
-    b: DecimalInput,
+    a: NullableDecimalInput,
+    b: NullableDecimalInput,
     decimals: number = this.DEFAULT_DECIMALS,
     strategy: RoundingStrategy = RoundingStrategy.HALF_UP
   ): Prisma.Decimal {
@@ -71,8 +75,8 @@ export class TaxMath {
   }
 
   public static divideExact(
-    a: DecimalInput,
-    b: DecimalInput,
+    a: NullableDecimalInput,
+    b: NullableDecimalInput,
     decimals: number = this.DEFAULT_DECIMALS,
     strategy: RoundingStrategy = RoundingStrategy.HALF_UP
   ): Prisma.Decimal {
@@ -85,7 +89,7 @@ export class TaxMath {
   }
 
   public static sumExact(
-    values: DecimalInput[],
+    values: NullableDecimalInput[],
     decimals: number = this.DEFAULT_DECIMALS,
     strategy: RoundingStrategy = RoundingStrategy.HALF_UP
   ): Prisma.Decimal {
@@ -97,7 +101,7 @@ export class TaxMath {
     return acc.toDecimalPlaces(decimals, this.decimalRoundingMode(strategy));
   }
 
-  private static decimal(value: number): Prisma.Decimal {
+  private static decimal(value: NullableDecimalInput): Prisma.Decimal {
     return this.toDecimal(value);
   }
 
@@ -138,28 +142,28 @@ export class TaxMath {
   /**
    * Safe financial addition avoiding 0.1 + 0.2 = 0.30000000000000004
    */
-  public static add(a: number, b: number, decimals: number = this.DEFAULT_DECIMALS): number {
+  public static add(a: NullableDecimalInput, b: NullableDecimalInput, decimals: number = this.DEFAULT_DECIMALS): number {
     return this.toSafeNumber(this.decimal(a).plus(this.decimal(b)), decimals, RoundingStrategy.HALF_UP);
   }
 
   /**
    * Safe financial subtraction
    */
-  public static subtract(a: number, b: number, decimals: number = this.DEFAULT_DECIMALS): number {
+  public static subtract(a: NullableDecimalInput, b: NullableDecimalInput, decimals: number = this.DEFAULT_DECIMALS): number {
     return this.toSafeNumber(this.decimal(a).minus(this.decimal(b)), decimals, RoundingStrategy.HALF_UP);
   }
 
   /**
    * Safe financial multiplication
    */
-  public static multiply(a: number, b: number, decimals: number = this.DEFAULT_DECIMALS): number {
+  public static multiply(a: NullableDecimalInput, b: NullableDecimalInput, decimals: number = this.DEFAULT_DECIMALS): number {
     return this.toSafeNumber(this.decimal(a).mul(this.decimal(b)), decimals, RoundingStrategy.HALF_UP);
   }
 
   /**
    * Safe financial division
    */
-  public static divide(a: number, b: number, decimals: number = this.DEFAULT_DECIMALS): number {
+  public static divide(a: NullableDecimalInput, b: NullableDecimalInput, decimals: number = this.DEFAULT_DECIMALS): number {
     const divisor = this.decimal(b);
     if (divisor.isZero()) throw new RangeError('Financial division by zero is not valid.');
     return this.toSafeNumber(this.decimal(a).div(divisor), decimals, RoundingStrategy.HALF_UP);
@@ -169,7 +173,7 @@ export class TaxMath {
    * Deterministic financial rounding according to platform accounting strategy
    */
   public static round(
-    amount: number,
+    amount: NullableDecimalInput,
     strategy: RoundingStrategy = RoundingStrategy.HALF_UP,
     decimals: number = this.DEFAULT_DECIMALS
   ): number {
@@ -181,13 +185,15 @@ export class TaxMath {
    * Tax = taxableAmount * rate
    */
   public static calculateExclusiveTax(
-    taxableAmount: number,
-    rate: number,
+    taxableAmount: NullableDecimalInput,
+    rate: NullableDecimalInput,
     strategy: RoundingStrategy = RoundingStrategy.HALF_UP,
     decimals: number = this.DEFAULT_DECIMALS
   ): number {
-    if (taxableAmount <= 0 || rate <= 0) return 0;
-    const rawTax = this.decimal(taxableAmount).mul(this.decimal(rate));
+    const taxableDec = this.decimal(taxableAmount);
+    const rateDec = this.decimal(rate);
+    if (taxableDec.lte(0) || rateDec.lte(0)) return 0;
+    const rawTax = taxableDec.mul(rateDec);
     return this.toSafeNumber(rawTax, decimals, strategy);
   }
 
@@ -197,18 +203,21 @@ export class TaxMath {
    * Tax = grossAmount - Net
    */
   public static extractInclusiveTax(
-    grossAmount: number,
-    rate: number,
+    grossAmount: NullableDecimalInput,
+    rate: NullableDecimalInput,
     strategy: RoundingStrategy = RoundingStrategy.HALF_UP,
     decimals: number = this.DEFAULT_DECIMALS
   ): { netAmount: number; taxAmount: number } {
-    if (grossAmount <= 0 || rate <= 0) {
-      return { netAmount: Math.max(0, grossAmount), taxAmount: 0 };
+    const grossDec = this.decimal(grossAmount);
+    const rateDec = this.decimal(rate);
+    if (grossDec.lte(0) || rateDec.lte(0)) {
+      const floored = grossDec.lte(0) ? 0 : this.toSafeNumber(grossDec, decimals, strategy);
+      return { netAmount: floored, taxAmount: 0 };
     }
-    const divisor = new Prisma.Decimal(1).plus(this.decimal(rate));
-    const net = this.decimal(grossAmount).div(divisor);
+    const divisor = new Prisma.Decimal(1).plus(rateDec);
+    const net = grossDec.div(divisor);
     const roundedNet = this.toSafeNumber(net, decimals, strategy);
-    const roundedTax = this.subtract(grossAmount, roundedNet, decimals);
+    const roundedTax = this.subtract(grossDec, roundedNet, decimals);
     return {
       netAmount: roundedNet,
       taxAmount: Math.max(0, roundedTax),
@@ -218,7 +227,23 @@ export class TaxMath {
   /**
    * Clamp a monetary amount to non-negative
    */
-  public static nonNegative(amount: number): number {
+  public static nonNegative(amount: NullableDecimalInput): number {
     return Math.max(0, this.round(amount));
+  }
+
+  /** Clamp exact Prisma.Decimal to non-negative with explicit rounding scale */
+  public static nonNegativeExact(
+    amount: NullableDecimalInput,
+    decimals: number = this.DEFAULT_DECIMALS,
+    strategy: RoundingStrategy = RoundingStrategy.HALF_UP
+  ): Prisma.Decimal {
+    this.validateDecimals(decimals);
+    const rounded = this.toDecimal(amount).toDecimalPlaces(decimals, this.decimalRoundingMode(strategy));
+    return rounded.isNegative() ? new Prisma.Decimal(0) : rounded;
+  }
+
+  /** Safe legacy numeric projection helper for UI/chart/PDF boundaries where a JSON number is still contracted */
+  public static toNumber(value: NullableDecimalInput, decimals: number = this.DEFAULT_DECIMALS): number {
+    return this.toSafeNumber(this.toDecimal(value), decimals, RoundingStrategy.HALF_UP);
   }
 }

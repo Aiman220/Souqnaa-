@@ -1,9 +1,11 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../database/prisma';
 import { config } from '../../config';
 import {
   SyncBatchRequest,
   SyncBatchResponse,
 } from './sync.types';
+import { TaxMath } from '../tax/tax.math';
 
 // In-memory idempotency cache (with TTL cleanup) to avoid duplicate sync runs (§15)
 interface IdempotencyCacheEntry {
@@ -430,7 +432,8 @@ export class SyncService {
     });
 
     const storeMap: Record<string, { store: any; items: any[]; subtotal: number }> = {};
-    let subtotal = 0;
+    const storeSubtotals = new Map<string, Prisma.Decimal>();
+    let subtotal = new Prisma.Decimal(0);
     let itemCount = 0;
 
     if (updatedCart) {
@@ -440,7 +443,7 @@ export class SyncService {
           continue;
         }
 
-        const unitPrice = item.variant?.price ?? item.product.price;
+        const unitPrice = TaxMath.toDecimal(item.variant?.price ?? item.product.price);
         const availableStock = item.variant
           ? item.variant.stockQuantity
           : (item.product.inventory
@@ -465,8 +468,8 @@ export class SyncService {
           });
         }
 
-        const itemTotal = unitPrice * actualQty;
-        subtotal += itemTotal;
+        const itemTotal = TaxMath.multiplyExact(unitPrice, actualQty);
+        subtotal = TaxMath.addExact(subtotal, itemTotal);
         itemCount += actualQty;
 
         const storeId = item.product.storeId;
@@ -483,8 +486,8 @@ export class SyncService {
           productId: item.productId,
           variantId: item.variantId,
           quantity: actualQty,
-          unitPrice,
-          itemTotal,
+          unitPrice: TaxMath.toNumber(unitPrice),
+          itemTotal: TaxMath.toNumber(itemTotal),
           product: {
             id: item.product.id,
             name: item.product.nameEn,
@@ -494,19 +497,25 @@ export class SyncService {
           },
           variant: item.variant,
         });
-        storeMap[storeId].subtotal += itemTotal;
+        const nextStoreSubtotal = TaxMath.addExact(storeSubtotals.get(storeId) ?? 0, itemTotal);
+        storeSubtotals.set(storeId, nextStoreSubtotal);
+        storeMap[storeId].subtotal = TaxMath.toNumber(nextStoreSubtotal);
       }
     }
+
+    const discountAmount = updatedCart?.couponCode ? TaxMath.multiplyExact(subtotal, 0.10) : new Prisma.Decimal(0);
+    const deliveryFee = subtotal.gte(200) ? new Prisma.Decimal(0) : (itemCount > 0 ? new Prisma.Decimal(25) : new Prisma.Decimal(0));
+    const total = TaxMath.nonNegativeExact(TaxMath.addExact(TaxMath.subtractExact(subtotal, discountAmount), deliveryFee));
 
     const authoritativeCart = {
       cartId: updatedCart?.id || 'cart',
       stores: Object.values(storeMap),
       itemCount,
-      subtotal,
+      subtotal: TaxMath.toNumber(subtotal),
       couponCode: updatedCart?.couponCode,
-      discountAmount: updatedCart?.couponCode ? subtotal * 0.10 : 0.0,
-      deliveryFee: subtotal >= 200 ? 0.0 : (itemCount > 0 ? 25.0 : 0.0),
-      total: Math.max(0, subtotal - (updatedCart?.couponCode ? subtotal * 0.10 : 0.0) + (subtotal >= 200 ? 0.0 : (itemCount > 0 ? 25.0 : 0.0))),
+      discountAmount: TaxMath.toNumber(discountAmount),
+      deliveryFee: TaxMath.toNumber(deliveryFee),
+      total: TaxMath.toNumber(total),
     };
 
     // ── 5. AUTHORITATIVE WISHLIST SUMMARY (§20) ────────────────────────────────

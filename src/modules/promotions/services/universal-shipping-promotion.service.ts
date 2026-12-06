@@ -15,6 +15,7 @@ import {
 } from '../universal-shipping-promotion.types';
 import { ShippingPromotionCalculationEngine } from './shipping-promotion-calculation.engine';
 import { ShippingPromotionStackingEngine } from './shipping-promotion-stacking.engine';
+import { TaxMath } from '../../tax/tax.math';
 
 export class UniversalShippingPromotionService {
   /**
@@ -324,16 +325,21 @@ export class UniversalShippingPromotionService {
       promotion: promo,
       metrics: {
         totalOrders: usageAggregation._count.id ?? 0,
-        totalShippingDiscount: usageAggregation._sum.discountAmount ?? 0,
-        totalPlatformSubsidy: usageAggregation._sum.platformSubsidy ?? 0,
-        totalSellerContribution: usageAggregation._sum.sellerContribution ?? 0,
-        totalSellerReimbursement: usageAggregation._sum.sellerDeliveryReimbursement ?? 0,
-        totalOriginalShipping: usageAggregation._sum.originalShippingAmount ?? 0,
-        consumedBudget: promo.consumedBudget,
-        remainingBudget: promo.remainingBudget,
+        totalShippingDiscount: TaxMath.toNumber(usageAggregation._sum.discountAmount ?? 0),
+        totalPlatformSubsidy: TaxMath.toNumber(usageAggregation._sum.platformSubsidy ?? 0),
+        totalSellerContribution: TaxMath.toNumber(usageAggregation._sum.sellerContribution ?? 0),
+        totalSellerReimbursement: TaxMath.toNumber(
+          usageAggregation._sum.sellerDeliveryReimbursement ?? 0
+        ),
+        totalOriginalShipping: TaxMath.toNumber(usageAggregation._sum.originalShippingAmount ?? 0),
+        consumedBudget: TaxMath.toNumber(promo.consumedBudget),
+        remainingBudget: promo.remainingBudget !== null ? TaxMath.toNumber(promo.remainingBudget) : null,
         budgetUtilizationRate:
-          promo.campaignBudget && promo.campaignBudget > 0
-            ? Math.round((promo.consumedBudget / promo.campaignBudget) * 10000) / 100
+          promo.campaignBudget && TaxMath.toDecimal(promo.campaignBudget).gt(0)
+            ? TaxMath.toNumber(
+                TaxMath.toDecimal(promo.consumedBudget).div(promo.campaignBudget).mul(100),
+                2
+              )
             : 0,
       },
     };

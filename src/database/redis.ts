@@ -18,6 +18,7 @@ export interface LockResult {
 class RedisService {
   private client: Redis | null = null;
   private isConnected = false;
+  private connectPromise: Promise<void> | null = null;
   private memoryCache = new Map<string, { value: string; expiry: number }>();
   private memorySets = new Map<string, Set<string>>();
   private memoryCounters = new Map<string, number>();
@@ -46,7 +47,7 @@ class RedisService {
         this.client = new Redis(redisOptions);
       }
 
-      this.client.connect().then(() => {
+      this.connectPromise = this.client.connect().then(() => {
         this.isConnected = true;
         const targetType = (config.redis.url || config.redis.host).includes('upstash.io')
           ? 'Upstash Redis (TLS)'
@@ -118,9 +119,17 @@ class RedisService {
     }
   }
 
+  private async ensureAuthoritativeReady(): Promise<boolean> {
+    if (this.isConnected && this.client) return true;
+    if (this.connectPromise) {
+      await this.connectPromise;
+    }
+    return Boolean(this.isConnected && this.client);
+  }
+
   /** Read security state from shared Redis, bypassing the process-local cache. */
   async getAuthoritative(key: string): Promise<string | null> {
-    if (this.isConnected && this.client) return this.client.get(key);
+    if (await this.ensureAuthoritativeReady() && this.client) return this.client.get(key);
     if (config.env === 'development' || config.env === 'test') {
       const item = this.memoryCache.get(key);
       if (item && (!item.expiry || item.expiry > Date.now())) return item.value;
@@ -130,7 +139,7 @@ class RedisService {
   }
 
   async setAuthoritative(key: string, value: string, ttlSeconds = 0): Promise<void> {
-    if (this.isConnected && this.client) {
+    if (await this.ensureAuthoritativeReady() && this.client) {
       if (ttlSeconds > 0) await this.client.set(key, value, 'EX', ttlSeconds);
       else await this.client.set(key, value);
       this.memoryCache.set(key, { value, expiry: ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : 0 });
@@ -141,7 +150,7 @@ class RedisService {
   }
 
   async deleteAuthoritative(key: string): Promise<void> {
-    if (this.isConnected && this.client) await this.client.del(key);
+    if (await this.ensureAuthoritativeReady() && this.client) await this.client.del(key);
     else if (config.env !== 'development' && config.env !== 'test') {
       throw new Error('Shared Redis is unavailable for security-sensitive state');
     }
@@ -149,7 +158,7 @@ class RedisService {
   }
 
   async getAndDeleteAuthoritative(key: string): Promise<string | null> {
-    if (this.isConnected && this.client) {
+    if (await this.ensureAuthoritativeReady() && this.client) {
       const value = await this.client.getdel(key);
       this.memoryCache.delete(key);
       return value;

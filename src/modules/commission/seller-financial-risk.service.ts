@@ -7,6 +7,7 @@
  */
 
 import { prisma } from '../../database/prisma';
+import { Prisma } from '@prisma/client';
 import { AppError } from '../../middleware/error.middleware';
 import { SocketService } from '../../services/websocket/socket.service';
 import { notificationEventBus } from '../notifications/services/event-bus';
@@ -98,6 +99,7 @@ export interface SellerFinancialStanding {
   ordersCount?: number;
   availableBalance: number;
   withdrawableBalance: number;
+  withdrawableBalanceExact: string;
   pendingBalance: number;
   withdrawnBalance: number;
   outstandingCommission: number;
@@ -322,7 +324,7 @@ export class SellerFinancialRiskService {
     }
 
     // 3. Historical Refund Ratio Signal
-    const refundRatio = params.totalSales > 0 ? params.totalRefunded / params.totalSales : 0;
+    const refundRatio = params.totalSales > 0 ? TaxMath.divide(params.totalRefunded, params.totalSales, 6) : 0;
     let refundScore = 0;
     if (refundRatio > 0.15) {
       refundScore = 30;
@@ -361,7 +363,7 @@ export class SellerFinancialRiskService {
       reservePercentage = Math.min(thresholds.maxReservePercentage, 0.15);
     } else if (compositeScore <= 20 && params.completedOrdersCount >= 25 && params.accountAgeDays >= 60) {
       riskTier = 'LOW';
-      reservePercentage = Math.max(0.05, thresholds.baseReservePercentage * 0.5);
+      reservePercentage = Math.max(0.05, TaxMath.multiply(thresholds.baseReservePercentage, 0.5, 4));
     } else {
       riskTier = 'NORMAL';
       reservePercentage = thresholds.baseReservePercentage;
@@ -486,12 +488,20 @@ export class SellerFinancialRiskService {
     }
 
     // 3. Historical Refund Ratio Signal
-    const totalSales = completedOrders.reduce((sum: number, so: any) => sum + (so.subtotal || 0), 0);
+    const totalSalesDec = completedOrders.reduce(
+      (sum: Prisma.Decimal, so: any) => TaxMath.addExact(sum, so.subtotal || 0),
+      new Prisma.Decimal(0)
+    );
     const completedRefunds = seller.refundRequests.filter(
       (r: any) => r.status === 'REFUND_COMPLETED' || r.status === 'ADMIN_APPROVED'
     );
-    const totalRefunded = completedRefunds.reduce((sum: number, r: any) => sum + (r.requestedAmount || 0), 0);
-    const refundRatio = totalSales > 0 ? totalRefunded / totalSales : 0;
+    const totalRefundedDec = completedRefunds.reduce(
+      (sum: Prisma.Decimal, r: any) => TaxMath.addExact(sum, r.requestedAmount || 0),
+      new Prisma.Decimal(0)
+    );
+    const refundRatio = totalSalesDec.gt(0)
+      ? TaxMath.toNumber(TaxMath.divideExact(totalRefundedDec, totalSalesDec, 6), 6)
+      : 0;
     let refundScore = 0;
     if (refundRatio > 0.15) {
       refundScore = 30;
@@ -506,10 +516,11 @@ export class SellerFinancialRiskService {
     const disputeScore = Math.min(25, openDisputes * 15);
 
     // 5. Outstanding Debt Signal
-    const confirmedDebt = seller.outstandings.reduce(
-      (sum: number, o: any) => TaxMath.add(sum, o.remainingAmount || 0),
-      0
+    const confirmedDebtDec = seller.outstandings.reduce(
+      (sum: Prisma.Decimal, o: any) => TaxMath.addExact(sum, o.remainingAmount || 0),
+      new Prisma.Decimal(0)
     );
+    const confirmedDebt = TaxMath.toNumber(confirmedDebtDec);
     let debtScore = 0;
     if (confirmedDebt >= thresholds.blockThreshold) {
       debtScore = 40;
@@ -537,26 +548,31 @@ export class SellerFinancialRiskService {
       reservePercentage = Math.min(thresholds.maxReservePercentage, 0.15);
     } else if (compositeScore <= 20 && completedOrders.length >= 25 && daysSinceCreation >= 60) {
       riskTier = 'LOW';
-      reservePercentage = Math.max(0.05, thresholds.baseReservePercentage * 0.5); // 5% for low risk
+      reservePercentage = Math.max(0.05, TaxMath.multiply(thresholds.baseReservePercentage, 0.5, 4)); // 5% for low risk
     } else {
       riskTier = 'NORMAL';
       reservePercentage = thresholds.baseReservePercentage; // 10%
     }
 
     // Sum active reserves
-    const totalReservedBalance = seller.reserveAllocations.reduce(
-      (sum: number, r: any) => TaxMath.add(sum, r.amount || 0),
-      0
+    const totalReservedBalanceDec = seller.reserveAllocations.reduce(
+      (sum: Prisma.Decimal, r: any) => TaxMath.addExact(sum, r.amount || 0),
+      new Prisma.Decimal(0)
     );
+    const totalReservedBalance = TaxMath.toNumber(totalReservedBalanceDec);
 
     // Sum pending refund exposure
     const pendingRefunds = seller.refundRequests.filter(
       (r: any) => r.status === 'SUBMITTED' || r.status === 'UNDER_SELLER_REVIEW' || r.status === 'ADMIN_REVIEW'
     );
-    const pendingExposure = pendingRefunds.reduce((sum: number, r: any) => TaxMath.add(sum, r.requestedAmount || 0), 0);
-    const totalUnsecuredExposure = Math.max(
-      0,
-      TaxMath.subtract(TaxMath.add(confirmedDebt, pendingExposure), totalReservedBalance)
+    const pendingExposureDec = pendingRefunds.reduce(
+      (sum: Prisma.Decimal, r: any) => TaxMath.addExact(sum, r.requestedAmount || 0),
+      new Prisma.Decimal(0)
+    );
+    const totalUnsecuredExposure = TaxMath.toNumber(
+      TaxMath.nonNegativeExact(
+        TaxMath.subtractExact(TaxMath.addExact(confirmedDebtDec, pendingExposureDec), totalReservedBalanceDec)
+      )
     );
 
     const shouldPauseOrders =
@@ -699,9 +715,12 @@ export class SellerFinancialRiskService {
       where: { sellerId, status: { in: ['OPEN', 'PARTIALLY_PAID'] } },
       select: { remainingAmount: true },
     });
-    const totalRemaining = activeOutstandings.reduce(
-      (sum: number, o: { remainingAmount: number }) => sum + o.remainingAmount,
-      0
+    const totalRemaining = TaxMath.toNumber(
+      activeOutstandings.reduce(
+        (sum: Prisma.Decimal, o: { remainingAmount: Prisma.Decimal | number }) =>
+          TaxMath.addExact(sum, o.remainingAmount || 0),
+        new Prisma.Decimal(0)
+      )
     );
 
     // Recalculate risk profile
@@ -969,7 +988,10 @@ export class SellerFinancialRiskService {
     const authoritativeOutstanding = totalOutstandingLiabilities;
 
     // Sync SellerBalance if any drift exists
-    if (seller.balance && Math.abs(seller.balance.outstandingCommission - authoritativeOutstanding) > 0.01) {
+    if (
+      seller.balance &&
+      TaxMath.subtractExact(seller.balance.outstandingCommission, authoritativeOutstanding).abs().gt(0.01)
+    ) {
       await prisma.sellerBalance.update({
         where: { id: seller.balance.id },
         data: { outstandingCommission: authoritativeOutstanding },
@@ -977,9 +999,10 @@ export class SellerFinancialRiskService {
       seller.balance.outstandingCommission = authoritativeOutstanding;
     }
 
-    const availableBal = Math.max(0, seller.balance?.availableBalance ?? 0);
-    const pendingBal = Math.max(0, seller.balance?.pendingBalance ?? 0);
-    const withdrawnBal = Math.max(0, seller.balance?.withdrawnBalance ?? 0);
+    const availableBalanceExact = TaxMath.nonNegativeExact(seller.balance?.availableBalance ?? 0);
+    const availableBal = TaxMath.toNumber(availableBalanceExact);
+    const pendingBal = TaxMath.toNumber(TaxMath.nonNegativeExact(seller.balance?.pendingBalance ?? 0));
+    const withdrawnBal = TaxMath.toNumber(TaxMath.nonNegativeExact(seller.balance?.withdrawnBalance ?? 0));
     const currency = seller.balance?.currency || 'YER';
 
     // Calculate total reserved balance from active allocations
@@ -1050,7 +1073,10 @@ export class SellerFinancialRiskService {
 
     const riskTier = (seller.riskProfile?.riskTier as any) || (calculatedLevel === 'RESTRICTED' ? 'CRITICAL' : calculatedLevel);
     const riskScore = seller.riskProfile?.riskScore ?? 0;
-    const reservePercentage = seller.riskProfile?.reservePercentage ?? thresholds.baseReservePercentage;
+    const reservePercentage =
+      seller.riskProfile?.reservePercentage !== null && seller.riskProfile?.reservePercentage !== undefined
+        ? TaxMath.toNumber(seller.riskProfile.reservePercentage, 8)
+        : thresholds.baseReservePercentage;
     const reserveHoldingDays = seller.riskProfile?.reserveHoldingDays ?? thresholds.reserveHoldingDays;
     const newOrdersPaused = seller.riskProfile?.newOrdersPaused ?? isRestricted;
     const withdrawalsRestricted = seller.riskProfile?.withdrawalsRestricted ?? isRestricted;
@@ -1122,7 +1148,7 @@ export class SellerFinancialRiskService {
         triggeringRecords: commissionOutstandings.map((o: any) => ({
           type: 'COMMISSION_INVOICE',
           reference: o.sourceReference || o.id,
-          amount: o.remainingAmount,
+          amount: TaxMath.toNumber(o.remainingAmount),
           status: o.status,
           date: o.createdAt,
         })),
@@ -1150,7 +1176,7 @@ export class SellerFinancialRiskService {
         triggeringRecords: codOutstandings.map((o: any) => ({
           type: 'COD_OBLIGATION',
           reference: o.sourceReference || o.id,
-          amount: o.remainingAmount,
+          amount: TaxMath.toNumber(o.remainingAmount),
           status: o.status,
           date: o.createdAt,
         })),
@@ -1179,7 +1205,7 @@ export class SellerFinancialRiskService {
         triggeringRecords: refundOutstandings.map((o: any) => ({
           type: 'REFUND_LIABILITY',
           reference: o.sourceReference || o.id,
-          amount: o.remainingAmount,
+          amount: TaxMath.toNumber(o.remainingAmount),
           status: o.status,
           date: o.createdAt,
         })),
@@ -1243,7 +1269,7 @@ export class SellerFinancialRiskService {
         triggeringRecords: openOutstandings.map((o: any) => ({
           type: o.sourceType,
           reference: o.sourceReference || o.id,
-          amount: o.remainingAmount,
+          amount: TaxMath.toNumber(o.remainingAmount),
           status: o.status,
           date: o.createdAt,
         })),
@@ -1261,13 +1287,17 @@ export class SellerFinancialRiskService {
       ownerName,
       phone: seller.user?.phone || 'غير مسجل',
       email: seller.user?.email || null,
-      commissionRate: seller.commissionRate !== null && seller.commissionRate !== undefined ? seller.commissionRate : 0.10,
+      commissionRate:
+        seller.commissionRate !== null && seller.commissionRate !== undefined
+          ? TaxMath.toNumber(seller.commissionRate, 8)
+          : 0.10,
       totalSales,
       totalCommission,
       totalPayout,
       ordersCount: seller.sellerOrders.length,
       availableBalance: availableBal,
       withdrawableBalance,
+      withdrawableBalanceExact: availableBalanceExact.toFixed(2),
       pendingBalance: pendingBal,
       withdrawnBalance: withdrawnBal,
       outstandingCommission,
@@ -1308,9 +1338,9 @@ export class SellerFinancialRiskService {
       })),
       reserveAllocations: (seller.reserveAllocations || []).map((ra: any) => ({
         id: ra.id,
-        amount: ra.amount,
+        amount: TaxMath.toNumber(ra.amount),
         currency: ra.currency,
-        reservePercentage: ra.reservePercentage,
+        reservePercentage: TaxMath.toNumber(ra.reservePercentage, 8),
         riskTier: ra.riskTier,
         holdingDays: ra.holdingDays,
         releaseEligibleAt: ra.releaseEligibleAt,
@@ -1319,7 +1349,7 @@ export class SellerFinancialRiskService {
       })),
       debtRecoveryAllocations: (seller.debtRecoveryAllocations || []).map((dra: any) => ({
         id: dra.id,
-        amount: dra.amount,
+        amount: TaxMath.toNumber(dra.amount),
         currency: dra.currency,
         recoveredFrom: dra.recoveredFrom,
         createdAt: dra.createdAt,
@@ -1329,9 +1359,9 @@ export class SellerFinancialRiskService {
         id: o.id,
         sourceType: o.sourceType,
         sourceReference: o.sourceReference,
-        amount: o.amount,
-        paidAmount: o.paidAmount,
-        remainingAmount: o.remainingAmount,
+        amount: TaxMath.toNumber(o.amount),
+        paidAmount: TaxMath.toNumber(o.paidAmount),
+        remainingAmount: TaxMath.toNumber(o.remainingAmount),
         currency: o.currency,
         status: o.status,
         warningLevel: o.warningLevel,
@@ -1341,9 +1371,9 @@ export class SellerFinancialRiskService {
         id: o.id,
         sourceType: o.sourceType,
         sourceReference: o.sourceReference,
-        amount: o.amount,
-        paidAmount: o.paidAmount,
-        remainingAmount: o.remainingAmount,
+        amount: TaxMath.toNumber(o.amount),
+        paidAmount: TaxMath.toNumber(o.paidAmount),
+        remainingAmount: TaxMath.toNumber(o.remainingAmount),
         currency: o.currency,
         status: o.status,
         warningLevel: o.warningLevel,
@@ -1352,38 +1382,50 @@ export class SellerFinancialRiskService {
       recentOrders: seller.sellerOrders.slice(0, 15).map((so: any) => ({
         id: so.id,
         orderNumber: so.order?.orderNumber || '—',
-        subtotal: so.subtotal || 0,
-        commissionAmount: so.commissionAmount || 0,
-        sellerPayout: so.sellerPayout || 0,
+        subtotal: TaxMath.toNumber(so.subtotal || 0),
+        commissionAmount: TaxMath.toNumber(so.commissionAmount || 0),
+        sellerPayout: TaxMath.toNumber(so.sellerPayout || 0),
         paymentMethod: so.order?.paymentMethod || 'COD',
         status: so.status,
         createdAt: so.order?.createdAt,
       })),
-      totalCodObligations: (seller.codObligations || []).reduce(
-        (sum: number, o: any) => sum + (o.status !== 'REVERSED' ? o.obligationAmount : 0),
-        0
+      totalCodObligations: TaxMath.toNumber(
+        (seller.codObligations || []).reduce(
+          (sum: Prisma.Decimal, o: any) =>
+            o.status !== 'REVERSED' ? TaxMath.addExact(sum, o.obligationAmount) : sum,
+          new Prisma.Decimal(0)
+        )
       ),
-      totalCodWalletDeductions: (seller.codObligations || []).reduce(
-        (sum: number, o: any) => sum + (o.status !== 'REVERSED' ? o.walletDeduction : 0),
-        0
+      totalCodWalletDeductions: TaxMath.toNumber(
+        (seller.codObligations || []).reduce(
+          (sum: Prisma.Decimal, o: any) =>
+            o.status !== 'REVERSED' ? TaxMath.addExact(sum, o.walletDeduction) : sum,
+          new Prisma.Decimal(0)
+        )
       ),
-      totalCodVerifiedPayments: (seller.codObligations || []).reduce(
-        (sum: number, o: any) => sum + (o.status !== 'REVERSED' ? o.verifiedPaymentAmount : 0),
-        0
+      totalCodVerifiedPayments: TaxMath.toNumber(
+        (seller.codObligations || []).reduce(
+          (sum: Prisma.Decimal, o: any) =>
+            o.status !== 'REVERSED' ? TaxMath.addExact(sum, o.verifiedPaymentAmount) : sum,
+          new Prisma.Decimal(0)
+        )
       ),
-      totalCodOutstanding: (seller.codObligations || []).reduce(
-        (sum: number, o: any) => sum + (o.status !== 'REVERSED' ? o.outstandingAmount : 0),
-        0
+      totalCodOutstanding: TaxMath.toNumber(
+        (seller.codObligations || []).reduce(
+          (sum: Prisma.Decimal, o: any) =>
+            o.status !== 'REVERSED' ? TaxMath.addExact(sum, o.outstandingAmount) : sum,
+          new Prisma.Decimal(0)
+        )
       ),
       codObligations: (seller.codObligations || []).map((o: any) => ({
         id: o.id,
         obligationNumber: o.obligationNumber,
         orderNumber: o.orderNumber,
-        obligationAmount: o.obligationAmount,
-        walletDeduction: o.walletDeduction,
-        remainingObligation: o.remainingObligation,
-        verifiedPaymentAmount: o.verifiedPaymentAmount,
-        outstandingAmount: o.outstandingAmount,
+        obligationAmount: TaxMath.toNumber(o.obligationAmount),
+        walletDeduction: TaxMath.toNumber(o.walletDeduction),
+        remainingObligation: TaxMath.toNumber(o.remainingObligation),
+        verifiedPaymentAmount: TaxMath.toNumber(o.verifiedPaymentAmount),
+        outstandingAmount: TaxMath.toNumber(o.outstandingAmount),
         currency: o.currency,
         status: o.status,
         paymentMethod: o.paymentMethod,
@@ -1522,7 +1564,7 @@ export class SellerFinancialRiskService {
       const bal = await tx.sellerBalance.findUnique({ where: { sellerId } });
       const seller = await tx.seller.findUnique({ where: { id: sellerId } });
       return {
-        collectedAmount: existingCommission.amount,
+        collectedAmount: TaxMath.toNumber(existingCommission.amount),
         outstandingAmount: 0,
         sellerBalance: bal,
         isRestricted: seller?.isFinanciallyRestricted || false,
@@ -1643,10 +1685,13 @@ export class SellerFinancialRiskService {
     }
 
     const sellerId = deposit.sellerId;
-    const effectiveApprovedAmount =
-      approvedAmount !== undefined && approvedAmount > 0 ? approvedAmount : deposit.amount;
+    const depositAmountDec = TaxMath.toDecimal(deposit.amount);
+    const effectiveApprovedAmountDec =
+      approvedAmount !== undefined && approvedAmount > 0
+        ? TaxMath.toDecimal(approvedAmount)
+        : depositAmountDec;
 
-    if (effectiveApprovedAmount > deposit.amount) {
+    if (effectiveApprovedAmountDec.gt(depositAmountDec)) {
       throw new AppError('المبلغ المعتمد لا يمكن أن يتجاوز مبلغ الحوالة المقدم', 400);
     }
 
@@ -1673,27 +1718,29 @@ export class SellerFinancialRiskService {
       orderBy: { createdAt: 'asc' },
     });
 
-    const outstandingBefore = openOutstandings.reduce(
-      (sum: number, o: { remainingAmount: number }) => sum + o.remainingAmount,
-      0
+    const outstandingBeforeDec = openOutstandings.reduce(
+      (sum: Prisma.Decimal, o: { remainingAmount: Prisma.Decimal | number }) =>
+        TaxMath.addExact(sum, o.remainingAmount),
+      new Prisma.Decimal(0)
     );
 
-    let unallocatedAmount = effectiveApprovedAmount;
-    let totalDebtPaid = 0;
+    let unallocatedAmountDec = effectiveApprovedAmountDec;
+    let totalDebtPaidDec = new Prisma.Decimal(0);
 
     for (const out of openOutstandings) {
-      if (unallocatedAmount <= 0) break;
+      if (unallocatedAmountDec.lte(0)) break;
 
-      const toPay = Math.min(unallocatedAmount, out.remainingAmount);
-      const newPaid = out.paidAmount + toPay;
-      const newRemaining = out.remainingAmount - toPay;
-      const newStatus = newRemaining <= 0.001 ? 'PAID' : 'PARTIALLY_PAID';
+      const outRemainingDec = TaxMath.toDecimal(out.remainingAmount);
+      const toPayDec = Prisma.Decimal.min(unallocatedAmountDec, outRemainingDec);
+      const newPaidDec = TaxMath.addExact(out.paidAmount, toPayDec);
+      const newRemainingDec = TaxMath.subtractExact(outRemainingDec, toPayDec);
+      const newStatus = newRemainingDec.lte(0.001) ? 'PAID' : 'PARTIALLY_PAID';
 
       await tx.sellerOutstanding.update({
         where: { id: out.id },
         data: {
-          paidAmount: newPaid,
-          remainingAmount: Math.max(0, newRemaining),
+          paidAmount: newPaidDec,
+          remainingAmount: TaxMath.nonNegativeExact(newRemainingDec),
           status: newStatus,
           warningLevel: 'NORMAL',
         },
@@ -1705,7 +1752,7 @@ export class SellerFinancialRiskService {
           sellerId,
           depositId: deposit.id,
           outstandingId: out.id,
-          amount: toPay,
+          amount: toPayDec,
           currency: deposit.currency,
           recoveredFrom: 'DEPOSIT',
           transactionRef: deposit.transferReference,
@@ -1716,32 +1763,32 @@ export class SellerFinancialRiskService {
       await tx.sellerTransaction.create({
         data: {
           sellerBalanceId: balance.id,
-          amount: toPay,
+          amount: toPayDec,
           type: 'OUTSTANDING_PAYMENT',
           referenceId: deposit.id,
           description: `سداد مديونية عمولة منصة عبر إيداع محفظة (${deposit.walletProvider} - مرجع: ${deposit.transferReference})`,
         },
       });
 
-      totalDebtPaid += toPay;
-      unallocatedAmount -= toPay;
+      totalDebtPaidDec = TaxMath.addExact(totalDebtPaidDec, toPayDec);
+      unallocatedAmountDec = TaxMath.subtractExact(unallocatedAmountDec, toPayDec);
     }
 
-    let surplusCredited = 0;
-    if (unallocatedAmount > 0) {
-      surplusCredited = unallocatedAmount;
+    let surplusCreditedDec = new Prisma.Decimal(0);
+    if (unallocatedAmountDec.gt(0)) {
+      surplusCreditedDec = unallocatedAmountDec;
       balance = await tx.sellerBalance.update({
         where: { id: balance.id },
         data: {
-          availableBalance: { increment: surplusCredited },
-          outstandingCommission: { decrement: totalDebtPaid },
+          availableBalance: { increment: surplusCreditedDec },
+          outstandingCommission: { decrement: totalDebtPaidDec },
         },
       });
 
       await tx.sellerTransaction.create({
         data: {
           sellerBalanceId: balance.id,
-          amount: surplusCredited,
+          amount: surplusCreditedDec,
           type: 'CREDIT',
           referenceId: deposit.id,
           description: `شحن رصيد إضافي بعد سداد المديونية عبر ${deposit.walletProvider} - مرجع: ${deposit.transferReference}`,
@@ -1751,21 +1798,22 @@ export class SellerFinancialRiskService {
       balance = await tx.sellerBalance.update({
         where: { id: balance.id },
         data: {
-          outstandingCommission: { decrement: totalDebtPaid },
+          outstandingCommission: { decrement: totalDebtPaidDec },
         },
       });
     }
 
-    const outstandingAfter = Math.max(0, outstandingBefore - totalDebtPaid);
-    const isPartial = effectiveApprovedAmount < deposit.amount;
+    const outstandingAfterDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(outstandingBeforeDec, totalDebtPaidDec));
+    const isPartial = effectiveApprovedAmountDec.lt(depositAmountDec);
+    const effectiveApprovedAmount = TaxMath.toNumber(effectiveApprovedAmountDec);
 
     const updatedDeposit = await tx.walletDeposit.update({
       where: { id: deposit.id },
       data: {
         status: isPartial ? 'PARTIALLY_APPROVED' : 'APPROVED',
-        approvedAmount: effectiveApprovedAmount,
-        outstandingBefore,
-        outstandingAfter,
+        approvedAmount: effectiveApprovedAmountDec,
+        outstandingBefore: outstandingBeforeDec,
+        outstandingAfter: outstandingAfterDec,
         reviewedByAdminId: adminUserId,
         reviewedAt: new Date(),
         completedAt: new Date(),
@@ -1792,10 +1840,10 @@ export class SellerFinancialRiskService {
 
     return {
       deposit: updatedDeposit,
-      outstandingBefore,
-      outstandingAfter,
+      outstandingBefore: TaxMath.toNumber(outstandingBeforeDec),
+      outstandingAfter: TaxMath.toNumber(outstandingAfterDec),
       isAutoUnblocked,
-      surplusCredited,
+      surplusCredited: TaxMath.toNumber(surplusCreditedDec),
     };
   }
 
@@ -1858,7 +1906,7 @@ export class SellerFinancialRiskService {
             sellerId,
             adminUserId,
             reason: reason.trim(),
-            outstandingCommission: seller.balance?.outstandingCommission || 0,
+            outstandingCommission: TaxMath.toNumber(seller.balance?.outstandingCommission || 0),
             timestamp: new Date().toISOString(),
           }),
         },
@@ -1914,9 +1962,9 @@ export class SellerFinancialRiskService {
       const freshBalance = await tx.sellerBalance.findUnique({
         where: { id: balance.id },
       });
-      const currentAvailable = Math.max(0, Number(freshBalance?.availableBalance || 0));
+      const currentAvailableDec = TaxMath.nonNegativeExact(freshBalance?.availableBalance || 0);
 
-      if (currentAvailable <= 0) {
+      if (currentAvailableDec.lte(0)) {
         throw new AppError('رصيد المحفظة المتاح صفر. يرجى شحن المحفظة بسند إيداع لسداد المديونية.', 400);
       }
 
@@ -1926,51 +1974,53 @@ export class SellerFinancialRiskService {
         orderBy: { createdAt: 'asc' },
       });
 
-      const totalOpenDebt = openOutstandings.reduce(
-        (sum: number, o: any) => sum + Number(o.remainingAmount || 0),
-        0
+      const totalOpenDebtDec = openOutstandings.reduce(
+        (sum: Prisma.Decimal, o: any) => TaxMath.addExact(sum, o.remainingAmount || 0),
+        new Prisma.Decimal(0)
       );
 
-      if (totalOpenDebt <= 0) {
+      if (totalOpenDebtDec.lte(0)) {
         throw new AppError('لا توجد مديونيات قائمة مستحقة السداد على هذا الحساب.', 400);
       }
 
       // 3. Determine amount to pay
-      let amountToDeduct = requestedAmount !== undefined && requestedAmount > 0
-        ? Math.min(requestedAmount, totalOpenDebt, currentAvailable)
-        : Math.min(totalOpenDebt, currentAvailable);
+      const rawAmountToDeductDec =
+        requestedAmount !== undefined && requestedAmount > 0
+          ? Prisma.Decimal.min(TaxMath.toDecimal(requestedAmount), totalOpenDebtDec, currentAvailableDec)
+          : Prisma.Decimal.min(totalOpenDebtDec, currentAvailableDec);
 
-      amountToDeduct = Math.round(amountToDeduct * 100) / 100;
+      const amountToDeductDec = rawAmountToDeductDec.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+      const amountToDeduct = TaxMath.toNumber(amountToDeductDec);
 
-      if (amountToDeduct <= 0) {
+      if (amountToDeductDec.lte(0)) {
         throw new AppError('مبلغ السداد المطلوب غير صالح أو يتجاوز الرصيد المتاح بالمحفظة.', 400);
       }
 
       // 4. Deduct from available balance & decrement outstandingCommission
-      const newAvailable = TaxMath.subtract(currentAvailable, amountToDeduct);
+      const newAvailableDec = TaxMath.subtractExact(currentAvailableDec, amountToDeductDec);
       await tx.sellerBalance.update({
         where: { id: balance.id },
         data: {
-          availableBalance: newAvailable,
-          outstandingCommission: { decrement: amountToDeduct },
+          availableBalance: newAvailableDec,
+          outstandingCommission: { decrement: amountToDeductDec },
         },
       });
 
       // 5. Offset open liabilities FIFO
-      let unallocated = amountToDeduct;
+      let unallocatedDec = amountToDeductDec;
       for (const out of openOutstandings) {
-        if (unallocated <= 0) break;
-        const currentRemaining = Number(out.remainingAmount || 0);
-        const toPay = Math.min(unallocated, currentRemaining);
-        const newPaid = TaxMath.add(Number(out.paidAmount || 0), toPay);
-        const newRemaining = TaxMath.subtract(currentRemaining, toPay);
-        const newStatus = newRemaining <= 0.001 ? 'PAID' : 'PARTIALLY_PAID';
+        if (unallocatedDec.lte(0)) break;
+        const currentRemainingDec = TaxMath.toDecimal(out.remainingAmount || 0);
+        const toPayDec = Prisma.Decimal.min(unallocatedDec, currentRemainingDec);
+        const newPaidDec = TaxMath.addExact(out.paidAmount || 0, toPayDec);
+        const newRemainingDec = TaxMath.subtractExact(currentRemainingDec, toPayDec);
+        const newStatus = newRemainingDec.lte(0.001) ? 'PAID' : 'PARTIALLY_PAID';
 
         await tx.sellerOutstanding.update({
           where: { id: out.id },
           data: {
-            paidAmount: newPaid,
-            remainingAmount: Math.max(0, newRemaining),
+            paidAmount: newPaidDec,
+            remainingAmount: TaxMath.nonNegativeExact(newRemainingDec),
             status: newStatus,
           },
         });
@@ -1980,7 +2030,7 @@ export class SellerFinancialRiskService {
           data: {
             sellerId,
             outstandingId: out.id,
-            amount: toPay,
+            amount: toPayDec,
             currency: out.currency || 'YER',
             recoveredFrom: 'WALLET',
             transactionRef: `PAY-WLT-${Date.now().toString(36).toUpperCase()}`,
@@ -1988,14 +2038,14 @@ export class SellerFinancialRiskService {
           },
         });
 
-        unallocated = TaxMath.subtract(unallocated, toPay);
+        unallocatedDec = TaxMath.subtractExact(unallocatedDec, toPayDec);
       }
 
       // 6. Record transaction in SellerTransaction
       await tx.sellerTransaction.create({
         data: {
           sellerBalanceId: balance.id,
-          amount: -amountToDeduct,
+          amount: amountToDeductDec.neg(),
           type: 'OUTSTANDING_PAYMENT',
           referenceId: `OUT-PAY-${Date.now()}`,
           description: `سداد مديونية ومستحقات المنصة من الرصيد المتاح (${amountToDeduct} YER)`,
@@ -2009,7 +2059,7 @@ export class SellerFinancialRiskService {
         amountPaid: amountToDeduct,
         remainingDebt: restrictionResult.totalRemainingDebt,
         isAutoUnblocked: !restrictionResult.isRestricted,
-        availableBalanceAfter: newAvailable,
+        availableBalanceAfter: TaxMath.toNumber(newAvailableDec),
       };
     });
   }
@@ -2181,11 +2231,13 @@ export class SellerFinancialRiskService {
       }),
     ]);
 
-    const totalDebt = balancesSum._sum.outstandingCommission || 0;
-    const totalReserves = reservesSum._sum.amount || 0;
-    const totalUnsecuredExposure = riskProfiles.reduce(
-      (sum, p) => sum + (p.totalUnsecuredExposure || 0),
-      0
+    const totalDebt = TaxMath.toNumber(balancesSum._sum.outstandingCommission || 0);
+    const totalReserves = TaxMath.toNumber(reservesSum._sum.amount || 0);
+    const totalUnsecuredExposure = TaxMath.toNumber(
+      riskProfiles.reduce(
+        (sum, p) => TaxMath.addExact(sum, p.totalUnsecuredExposure || 0),
+        new Prisma.Decimal(0)
+      )
     );
     const pausedOrdersCount = riskProfiles.filter((p) => p.newOrdersPaused).length;
     const restrictedWithdrawalsCount = riskProfiles.filter((p) => p.withdrawalsRestricted).length;
@@ -2316,29 +2368,28 @@ export class SellerFinancialRiskService {
       }),
     ]);
 
-    const totalSellerRefundLiabilities = refundLiabilitiesAgg._sum.remainingAmount || 0;
-    const totalUnrecoveredSellerDebt = allDebtAgg._sum.remainingAmount || 0;
-    const totalSellerReserveCoverage = reservesAgg._sum.amount || 0;
+    const totalSellerRefundLiabilitiesDec = TaxMath.toDecimal(refundLiabilitiesAgg._sum.remainingAmount || 0);
+    const totalUnrecoveredSellerDebtDec = TaxMath.toDecimal(allDebtAgg._sum.remainingAmount || 0);
+    const totalSellerReserveCoverageDec = TaxMath.toDecimal(reservesAgg._sum.amount || 0);
     const totalActiveRefundReservations = activeLocksCount;
 
-    let totalMarketplaceFundedRefunds = 0;
-    let dailyMarketplaceFundedAmount = 0;
-    let monthlyMarketplaceFundedAmount = 0;
+    let totalMarketplaceFundedRefundsDec = new Prisma.Decimal(0);
+    let dailyMarketplaceFundedAmountDec = new Prisma.Decimal(0);
+    let monthlyMarketplaceFundedAmountDec = new Prisma.Decimal(0);
 
     for (const tx of marketplaceTransactions) {
-      const amt = Number(tx.amount || 0);
-      totalMarketplaceFundedRefunds += amt;
+      const amtDec = TaxMath.toDecimal(tx.amount || 0);
+      totalMarketplaceFundedRefundsDec = TaxMath.addExact(totalMarketplaceFundedRefundsDec, amtDec);
       if (tx.createdAt >= startOfToday) {
-        dailyMarketplaceFundedAmount += amt;
+        dailyMarketplaceFundedAmountDec = TaxMath.addExact(dailyMarketplaceFundedAmountDec, amtDec);
       }
       if (tx.createdAt >= startOfMonth) {
-        monthlyMarketplaceFundedAmount += amt;
+        monthlyMarketplaceFundedAmountDec = TaxMath.addExact(monthlyMarketplaceFundedAmountDec, amtDec);
       }
     }
 
-    const totalRecoverableMarketplaceExposure = Math.max(
-      0,
-      totalMarketplaceFundedRefunds - totalSellerReserveCoverage
+    const totalRecoverableMarketplaceExposureDec = TaxMath.nonNegativeExact(
+      TaxMath.subtractExact(totalMarketplaceFundedRefundsDec, totalSellerReserveCoverageDec)
     );
 
     // Configurable Limits
@@ -2346,11 +2397,22 @@ export class SellerFinancialRiskService {
     const maxAggregateOutstandingDebt = 1000000; // 1,000,000 YER default configurable cap
     const dailyMarketplaceFundedLimit = 200000;  // 200,000 YER default daily cap
     const monthlyMarketplaceFundedLimit = 1000000; // 1,000,000 YER default monthly cap
-    const availableProtectionFundBalance = Math.max(0, monthlyMarketplaceFundedLimit - monthlyMarketplaceFundedAmount);
+    const availableProtectionFundBalanceDec = TaxMath.nonNegativeExact(
+      TaxMath.subtractExact(monthlyMarketplaceFundedLimit, monthlyMarketplaceFundedAmountDec)
+    );
 
-    const isDailyLimitBreached = dailyMarketplaceFundedAmount >= dailyMarketplaceFundedLimit;
-    const isMonthlyLimitBreached = monthlyMarketplaceFundedAmount >= monthlyMarketplaceFundedLimit;
-    const isAggregateDebtBreached = totalUnrecoveredSellerDebt >= maxAggregateOutstandingDebt;
+    const isDailyLimitBreached = dailyMarketplaceFundedAmountDec.gte(dailyMarketplaceFundedLimit);
+    const isMonthlyLimitBreached = monthlyMarketplaceFundedAmountDec.gte(monthlyMarketplaceFundedLimit);
+    const isAggregateDebtBreached = totalUnrecoveredSellerDebtDec.gte(maxAggregateOutstandingDebt);
+
+    const totalSellerRefundLiabilities = TaxMath.toNumber(totalSellerRefundLiabilitiesDec);
+    const totalUnrecoveredSellerDebt = TaxMath.toNumber(totalUnrecoveredSellerDebtDec);
+    const totalSellerReserveCoverage = TaxMath.toNumber(totalSellerReserveCoverageDec);
+    const totalMarketplaceFundedRefunds = TaxMath.toNumber(totalMarketplaceFundedRefundsDec);
+    const totalRecoverableMarketplaceExposure = TaxMath.toNumber(totalRecoverableMarketplaceExposureDec);
+    const dailyMarketplaceFundedAmount = TaxMath.toNumber(dailyMarketplaceFundedAmountDec);
+    const monthlyMarketplaceFundedAmount = TaxMath.toNumber(monthlyMarketplaceFundedAmountDec);
+    const availableProtectionFundBalance = TaxMath.toNumber(availableProtectionFundBalanceDec);
 
     // Build exposure alerts
     const exposureAlerts: Array<{ type: string; severity: string; message: string; details?: any }> = [];
@@ -2385,8 +2447,12 @@ export class SellerFinancialRiskService {
     // Top exposed sellers sorted descending by debt
     const topExposedSellers = topSellers
       .map((s) => {
-        const debt = s.outstandings.reduce((sum, o) => sum + (o.remainingAmount || 0), 0);
-        const res = s.reserveAllocations.reduce((sum, r) => sum + (r.amount || 0), 0);
+        const debt = TaxMath.toNumber(
+          s.outstandings.reduce((sum, o) => TaxMath.addExact(sum, o.remainingAmount || 0), new Prisma.Decimal(0))
+        );
+        const res = TaxMath.toNumber(
+          s.reserveAllocations.reduce((sum, r) => TaxMath.addExact(sum, r.amount || 0), new Prisma.Decimal(0))
+        );
         const name = s.stores[0]?.name || `${s.user?.firstName || ''} ${s.user?.lastName || ''}`.trim() || s.id;
         return {
           sellerId: s.id,

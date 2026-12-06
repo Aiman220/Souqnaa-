@@ -1,9 +1,11 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../../database/prisma';
 import {
   DateRange,
   TimeSeriesPoint,
   SalesBreakdownItem,
 } from '../types/analytics.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export class SalesAnalyticsService {
   /**
@@ -34,13 +36,13 @@ export class SalesAnalyticsService {
     });
 
     const dayMap = new Map<string, {
-      grossSales: number;
-      netSales: number;
+      grossSales: Prisma.Decimal;
+      netSales: Prisma.Decimal;
       ordersCount: number;
       unitsSold: number;
-      commission: number;
-      tax: number;
-      refunds: number;
+      commission: Prisma.Decimal;
+      tax: Prisma.Decimal;
+      refunds: Prisma.Decimal;
     }>();
 
     // Initialize all days in the range so the chart has continuous points
@@ -48,13 +50,13 @@ export class SalesAnalyticsService {
     while (currentIter <= range.endDate) {
       const dateKey = currentIter.toISOString().split('T')[0];
       dayMap.set(dateKey, {
-        grossSales: 0,
-        netSales: 0,
+        grossSales: new Prisma.Decimal(0),
+        netSales: new Prisma.Decimal(0),
         ordersCount: 0,
         unitsSold: 0,
-        commission: 0,
-        tax: 0,
-        refunds: 0,
+        commission: new Prisma.Decimal(0),
+        tax: new Prisma.Decimal(0),
+        refunds: new Prisma.Decimal(0),
       });
       currentIter.setDate(currentIter.getDate() + 1);
     }
@@ -62,20 +64,20 @@ export class SalesAnalyticsService {
     for (const order of sellerOrders) {
       const dateKey = order.createdAt.toISOString().split('T')[0];
       const entry = dayMap.get(dateKey) || {
-        grossSales: 0,
-        netSales: 0,
+        grossSales: new Prisma.Decimal(0),
+        netSales: new Prisma.Decimal(0),
         ordersCount: 0,
         unitsSold: 0,
-        commission: 0,
-        tax: 0,
-        refunds: 0,
+        commission: new Prisma.Decimal(0),
+        tax: new Prisma.Decimal(0),
+        refunds: new Prisma.Decimal(0),
       };
 
-      entry.grossSales += order.subtotal || 0;
-      entry.netSales += order.sellerPayout || 0;
+      entry.grossSales = TaxMath.addExact(entry.grossSales, order.subtotal);
+      entry.netSales = TaxMath.addExact(entry.netSales, order.sellerPayout);
       entry.ordersCount += 1;
-      entry.commission += order.commissionAmount || 0;
-      entry.tax += order.taxAmount || 0;
+      entry.commission = TaxMath.addExact(entry.commission, order.commissionAmount);
+      entry.tax = TaxMath.addExact(entry.tax, order.taxAmount);
 
       const units = order.items.reduce((sum, item) => sum + (item.quantity || 0), 0);
       entry.unitsSold += units;
@@ -86,14 +88,14 @@ export class SalesAnalyticsService {
     return Array.from(dayMap.entries()).map(([date, d]) => ({
       date,
       timestamp: new Date(date).toISOString(),
-      grossSales: Number(d.grossSales.toFixed(2)),
-      netSales: Number(d.netSales.toFixed(2)),
+      grossSales: TaxMath.toNumber(d.grossSales),
+      netSales: TaxMath.toNumber(d.netSales),
       ordersCount: d.ordersCount,
       unitsSold: d.unitsSold,
-      aov: d.ordersCount > 0 ? Number((d.grossSales / d.ordersCount).toFixed(2)) : 0,
-      commission: Number(d.commission.toFixed(2)),
-      tax: Number(d.tax.toFixed(2)),
-      refunds: Number(d.refunds.toFixed(2)),
+      aov: d.ordersCount > 0 ? TaxMath.divide(d.grossSales, d.ordersCount) : 0,
+      commission: TaxMath.toNumber(d.commission),
+      tax: TaxMath.toNumber(d.tax),
+      refunds: TaxMath.toNumber(d.refunds),
     }));
   }
 
@@ -136,45 +138,49 @@ export class SalesAnalyticsService {
       const catMap = new Map<string, {
         nameAr: string;
         nameEn: string;
-        gross: number;
-        discount: number;
-        tax: number;
-        commission: number;
+        gross: Prisma.Decimal;
+        discount: Prisma.Decimal;
+        tax: Prisma.Decimal;
+        commission: Prisma.Decimal;
         units: number;
         orders: number;
       }>();
 
-      let totalGrossAll = 0;
-      for (const item of (items as any[])) {
+      let totalGrossAll = new Prisma.Decimal(0);
+      for (const item of items) {
         const cat = item.product?.category;
         const catId = cat?.id || 'uncategorized';
         const nameAr = cat?.nameAr || cat?.nameEn || 'غير مصنف';
         const nameEn = cat?.nameEn || cat?.nameAr || 'Uncategorized';
 
-        const gross = item.totalPrice || 0;
-        const discount = item.discountAmount || 0;
-        const tax = item.taxAmount || 0;
-        const comm = item.sellerOrder?.subtotal > 0
-          ? (gross / item.sellerOrder.subtotal) * (item.sellerOrder.commissionAmount || 0)
-          : gross * 0.10;
+        const gross = TaxMath.toDecimal(item.totalPrice);
+        const discount = TaxMath.toDecimal(item.discountAmount);
+        const tax = TaxMath.toDecimal(item.taxAmount);
+        const orderSubtotal = TaxMath.toDecimal(item.sellerOrder?.subtotal);
+        const comm = orderSubtotal.gt(0)
+          ? TaxMath.multiplyExact(
+              TaxMath.divideExact(gross, orderSubtotal, 6),
+              TaxMath.toDecimal(item.sellerOrder?.commissionAmount)
+            )
+          : TaxMath.multiplyExact(gross, 0.10);
 
-        totalGrossAll += gross;
+        totalGrossAll = TaxMath.addExact(totalGrossAll, gross);
 
         const current = catMap.get(catId) || {
           nameAr,
           nameEn,
-          gross: 0,
-          discount: 0,
-          tax: 0,
-          commission: 0,
+          gross: new Prisma.Decimal(0),
+          discount: new Prisma.Decimal(0),
+          tax: new Prisma.Decimal(0),
+          commission: new Prisma.Decimal(0),
           units: 0,
           orders: 0,
         };
 
-        current.gross += gross;
-        current.discount += discount;
-        current.tax += tax;
-        current.commission += comm;
+        current.gross = TaxMath.addExact(current.gross, gross);
+        current.discount = TaxMath.addExact(current.discount, discount);
+        current.tax = TaxMath.addExact(current.tax, tax);
+        current.commission = TaxMath.addExact(current.commission, comm);
         current.units += item.quantity || 0;
         current.orders += 1;
 
@@ -185,16 +191,16 @@ export class SalesAnalyticsService {
         key,
         nameAr: v.nameAr,
         nameEn: v.nameEn,
-        grossSales: Number(v.gross.toFixed(2)),
-        discount: Number(v.discount.toFixed(2)),
+        grossSales: TaxMath.toNumber(v.gross),
+        discount: TaxMath.toNumber(v.discount),
         refund: 0,
-        tax: Number(v.tax.toFixed(2)),
-        commission: Number(v.commission.toFixed(2)),
+        tax: TaxMath.toNumber(v.tax),
+        commission: TaxMath.toNumber(v.commission),
         fees: 0,
-        netSellerAmount: Number((v.gross - v.commission - v.discount).toFixed(2)),
+        netSellerAmount: TaxMath.subtract(TaxMath.subtractExact(v.gross, v.commission), v.discount),
         ordersCount: v.orders,
         unitsSold: v.units,
-        percentageOfTotal: totalGrossAll > 0 ? Number(((v.gross / totalGrossAll) * 100).toFixed(2)) : 0,
+        percentageOfTotal: totalGrossAll.gt(0) ? TaxMath.multiply(TaxMath.divideExact(v.gross, totalGrossAll, 6), 100) : 0,
       })).sort((a, b) => b.grossSales - a.grossSales);
     }
 
@@ -213,26 +219,33 @@ export class SalesAnalyticsService {
       });
 
       const statusMap = new Map<string, {
-        gross: number;
-        commission: number;
-        tax: number;
-        net: number;
+        gross: Prisma.Decimal;
+        commission: Prisma.Decimal;
+        tax: Prisma.Decimal;
+        net: Prisma.Decimal;
         orders: number;
         units: number;
       }>();
 
-      let totalGross = 0;
-      for (const o of (orders as any[])) {
+      let totalGross = new Prisma.Decimal(0);
+      for (const o of orders) {
         const st = String(o.status);
-        totalGross += o.subtotal || 0;
-        const current = statusMap.get(st) || { gross: 0, commission: 0, tax: 0, net: 0, orders: 0, units: 0 };
-        current.gross += o.subtotal || 0;
-        current.commission += o.commissionAmount || 0;
-        current.tax += o.taxAmount || 0;
-        current.net += o.sellerPayout || 0;
+        totalGross = TaxMath.addExact(totalGross, o.subtotal);
+        const current = statusMap.get(st) || {
+          gross: new Prisma.Decimal(0),
+          commission: new Prisma.Decimal(0),
+          tax: new Prisma.Decimal(0),
+          net: new Prisma.Decimal(0),
+          orders: 0,
+          units: 0,
+        };
+        current.gross = TaxMath.addExact(current.gross, o.subtotal);
+        current.commission = TaxMath.addExact(current.commission, o.commissionAmount);
+        current.tax = TaxMath.addExact(current.tax, o.taxAmount);
+        current.net = TaxMath.addExact(current.net, o.sellerPayout);
         current.orders += 1;
         const itemsList = o.items || [];
-        current.units += itemsList.reduce((s: number, it: any) => s + (it.quantity || 0), 0);
+        current.units += itemsList.reduce((s, it) => s + (it.quantity || 0), 0);
         statusMap.set(st, current);
       }
 
@@ -240,16 +253,16 @@ export class SalesAnalyticsService {
         key,
         nameAr: getStatusLabelAr(key),
         nameEn: key,
-        grossSales: Number(v.gross.toFixed(2)),
+        grossSales: TaxMath.toNumber(v.gross),
         discount: 0,
         refund: 0,
-        tax: Number(v.tax.toFixed(2)),
-        commission: Number(v.commission.toFixed(2)),
+        tax: TaxMath.toNumber(v.tax),
+        commission: TaxMath.toNumber(v.commission),
         fees: 0,
-        netSellerAmount: Number(v.net.toFixed(2)),
+        netSellerAmount: TaxMath.toNumber(v.net),
         ordersCount: v.orders,
         unitsSold: v.units,
-        percentageOfTotal: totalGross > 0 ? Number(((v.gross / totalGross) * 100).toFixed(2)) : 0,
+        percentageOfTotal: totalGross.gt(0) ? TaxMath.multiply(TaxMath.divideExact(v.gross, totalGross, 6), 100) : 0,
       })).sort((a, b) => b.ordersCount - a.ordersCount);
     }
 
@@ -268,26 +281,33 @@ export class SalesAnalyticsService {
       });
 
       const pmMap = new Map<string, {
-        gross: number;
-        commission: number;
-        tax: number;
-        net: number;
+        gross: Prisma.Decimal;
+        commission: Prisma.Decimal;
+        tax: Prisma.Decimal;
+        net: Prisma.Decimal;
         orders: number;
         units: number;
       }>();
 
-      let totalGross = 0;
-      for (const o of (orders as any[])) {
+      let totalGross = new Prisma.Decimal(0);
+      for (const o of orders) {
         const method = String(o.order?.payment?.method || 'CASH_ON_DELIVERY');
-        totalGross += o.subtotal || 0;
-        const cur = pmMap.get(method) || { gross: 0, commission: 0, tax: 0, net: 0, orders: 0, units: 0 };
-        cur.gross += o.subtotal || 0;
-        cur.commission += o.commissionAmount || 0;
-        cur.tax += o.taxAmount || 0;
-        cur.net += o.sellerPayout || 0;
+        totalGross = TaxMath.addExact(totalGross, o.subtotal);
+        const cur = pmMap.get(method) || {
+          gross: new Prisma.Decimal(0),
+          commission: new Prisma.Decimal(0),
+          tax: new Prisma.Decimal(0),
+          net: new Prisma.Decimal(0),
+          orders: 0,
+          units: 0,
+        };
+        cur.gross = TaxMath.addExact(cur.gross, o.subtotal);
+        cur.commission = TaxMath.addExact(cur.commission, o.commissionAmount);
+        cur.tax = TaxMath.addExact(cur.tax, o.taxAmount);
+        cur.net = TaxMath.addExact(cur.net, o.sellerPayout);
         cur.orders += 1;
         const itemsList = o.items || [];
-        cur.units += itemsList.reduce((s: number, it: any) => s + (it.quantity || 0), 0);
+        cur.units += itemsList.reduce((s, it) => s + (it.quantity || 0), 0);
         pmMap.set(method, cur);
       }
 
@@ -295,16 +315,16 @@ export class SalesAnalyticsService {
         key,
         nameAr: getPaymentMethodLabelAr(key),
         nameEn: key,
-        grossSales: Number(v.gross.toFixed(2)),
+        grossSales: TaxMath.toNumber(v.gross),
         discount: 0,
         refund: 0,
-        tax: Number(v.tax.toFixed(2)),
-        commission: Number(v.commission.toFixed(2)),
+        tax: TaxMath.toNumber(v.tax),
+        commission: TaxMath.toNumber(v.commission),
         fees: 0,
-        netSellerAmount: Number(v.net.toFixed(2)),
+        netSellerAmount: TaxMath.toNumber(v.net),
         ordersCount: v.orders,
         unitsSold: v.units,
-        percentageOfTotal: totalGross > 0 ? Number(((v.gross / totalGross) * 100).toFixed(2)) : 0,
+        percentageOfTotal: totalGross.gt(0) ? TaxMath.multiply(TaxMath.divideExact(v.gross, totalGross, 6), 100) : 0,
       })).sort((a, b) => b.grossSales - a.grossSales);
     }
 
@@ -329,40 +349,40 @@ export class SalesAnalyticsService {
     const storeMap = new Map<string, {
       nameAr: string;
       nameEn: string;
-      gross: number;
-      commission: number;
-      tax: number;
-      net: number;
+      gross: Prisma.Decimal;
+      commission: Prisma.Decimal;
+      tax: Prisma.Decimal;
+      net: Prisma.Decimal;
       orders: number;
       units: number;
     }>();
 
-    let totalGross = 0;
-    for (const o of (orders as any[])) {
+    let totalGross = new Prisma.Decimal(0);
+    for (const o of orders) {
       const store = o.seller?.stores?.[0];
       const storeId = store?.id || o.sellerId;
       const nameAr = store?.name || 'متجر غير معروف';
       const nameEn = store?.name || 'Unknown Store';
 
-      totalGross += o.subtotal || 0;
+      totalGross = TaxMath.addExact(totalGross, o.subtotal);
       const cur = storeMap.get(storeId) || {
         nameAr,
         nameEn,
-        gross: 0,
-        commission: 0,
-        tax: 0,
-        net: 0,
+        gross: new Prisma.Decimal(0),
+        commission: new Prisma.Decimal(0),
+        tax: new Prisma.Decimal(0),
+        net: new Prisma.Decimal(0),
         orders: 0,
         units: 0,
       };
 
-      cur.gross += o.subtotal || 0;
-      cur.commission += o.commissionAmount || 0;
-      cur.tax += o.taxAmount || 0;
-      cur.net += o.sellerPayout || 0;
+      cur.gross = TaxMath.addExact(cur.gross, o.subtotal);
+      cur.commission = TaxMath.addExact(cur.commission, o.commissionAmount);
+      cur.tax = TaxMath.addExact(cur.tax, o.taxAmount);
+      cur.net = TaxMath.addExact(cur.net, o.sellerPayout);
       cur.orders += 1;
       const itemsList = o.items || [];
-      cur.units += itemsList.reduce((s: number, it: any) => s + (it.quantity || 0), 0);
+      cur.units += itemsList.reduce((s, it) => s + (it.quantity || 0), 0);
       storeMap.set(storeId, cur);
     }
 
@@ -370,16 +390,16 @@ export class SalesAnalyticsService {
       key,
       nameAr: v.nameAr,
       nameEn: v.nameEn,
-      grossSales: Number(v.gross.toFixed(2)),
+      grossSales: TaxMath.toNumber(v.gross),
       discount: 0,
       refund: 0,
-      tax: Number(v.tax.toFixed(2)),
-      commission: Number(v.commission.toFixed(2)),
+      tax: TaxMath.toNumber(v.tax),
+      commission: TaxMath.toNumber(v.commission),
       fees: 0,
-      netSellerAmount: Number(v.net.toFixed(2)),
+      netSellerAmount: TaxMath.toNumber(v.net),
       ordersCount: v.orders,
       unitsSold: v.units,
-      percentageOfTotal: totalGross > 0 ? Number(((v.gross / totalGross) * 100).toFixed(2)) : 0,
+      percentageOfTotal: totalGross.gt(0) ? TaxMath.multiply(TaxMath.divideExact(v.gross, totalGross, 6), 100) : 0,
     })).sort((a, b) => b.grossSales - a.grossSales);
   }
 }

@@ -299,13 +299,13 @@ async function runDisputeLifecycleTests() {
 
   assert(resolutionResult.status === DisputeStatus.RESOLVED, 'Dispute marked as RESOLVED');
   assert(resolutionResult.decision === 'FULL_REFUND', 'Dispute decision recorded as FULL_REFUND');
-  assert(resolutionResult.refundAmount === 25000, 'Authoritative refund amount recorded');
+  assert(Number(resolutionResult.refundAmount) === 25000, 'Authoritative refund amount recorded');
 
   // Check financial refund record created in database
   const refundLedger = await prisma.refund.findFirst({
     where: { orderId: order.id },
   });
-  assert(Boolean(refundLedger && refundLedger.amount === 25000), 'Canonical financial Refund record written');
+  assert(Boolean(refundLedger && refundLedger.amount.eq(25000)), 'Canonical financial Refund record written');
 
   // Check order status updated
   const updatedOrder = await prisma.order.findUnique({ where: { id: order.id } });
@@ -318,7 +318,7 @@ async function runDisputeLifecycleTests() {
       type: 'REFUND_CREDIT',
     },
   });
-  assert(Boolean(walletTx && walletTx.amount === 25000), 'Customer electronic wallet credited with full refund');
+  assert(Boolean(walletTx && walletTx.amount.eq(25000)), 'Customer electronic wallet credited with full refund');
 
   // -------------------------------------------------------------------------
   // 9. Appeal / Reopen Lifecycle (§A)

@@ -10,6 +10,7 @@ import {
 } from '../rewards.types';
 import { RewardsConfigService } from './rewards-config.service';
 import { RewardsLedgerService } from './rewards-ledger.service';
+import { TaxMath } from '../../tax/tax.math';
 
 export class RewardsQuoteService {
   private static readonly QUOTE_TTL_MINUTES = 15;
@@ -91,9 +92,12 @@ export class RewardsQuoteService {
 
     // Calculate maximum allowable discount and coins for this order (§13):
     // Max discount by percentage: e.g. 20% of subtotal
-    const maxDiscountAllowed = parseFloat((orderSubtotal * rules.maxOrderPercentage).toFixed(2));
+    const maxDiscountAllowed = TaxMath.multiply(orderSubtotal, rules.maxOrderPercentage);
     // Coins needed for max discount
-    const coinsForMaxDiscount = Math.floor(maxDiscountAllowed * rules.redemptionRatio);
+    const coinsForMaxDiscount = TaxMath.toDecimal(maxDiscountAllowed)
+      .mul(rules.redemptionRatio)
+      .floor()
+      .toNumber();
 
     // Max usable coins = MIN(availableCoins, coinsForMaxDiscount, maxCoinsPerOrder)
     const maxUsableCoins = Math.min(
@@ -104,8 +108,10 @@ export class RewardsQuoteService {
 
     // If customer asked for a specific amount, cap it at maxUsableCoins
     const coinsAccepted = Math.max(0, Math.min(coinsRequested, maxUsableCoins));
-    const discountAmount = parseFloat((coinsAccepted / rules.redemptionRatio).toFixed(2));
-    const remainingPayable = parseFloat(Math.max(0, orderSubtotal - discountAmount).toFixed(2));
+    const discountAmount = TaxMath.divide(coinsAccepted, rules.redemptionRatio);
+    const remainingPayable = TaxMath.nonNegative(
+      TaxMath.subtractExact(orderSubtotal, discountAmount)
+    );
 
     const quoteId = crypto.randomUUID();
     const expiresAtDate = new Date(Date.now() + this.QUOTE_TTL_MINUTES * 60 * 1000);

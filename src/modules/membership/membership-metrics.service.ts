@@ -2,6 +2,7 @@ import { prisma } from '../../database/prisma';
 import { OrderStatus, PaymentStatus, PaymentMethodType, RefundStatus } from '@prisma/client';
 import { CustomerMetricsSnapshot } from './membership.types';
 import { config } from '../../config';
+import { TaxMath } from '../tax/tax.math';
 
 export class MembershipMetricsService {
   /**
@@ -183,8 +184,8 @@ export class MembershipMetricsService {
         userId,
         completedOrders: existing.completedOrders,
         periodCompletedOrders: existing.periodCompletedOrders,
-        lifetimeSpend: existing.lifetimeSpend,
-        periodSpend: existing.periodSpend,
+        lifetimeSpend: TaxMath.toNumber(existing.lifetimeSpend),
+        periodSpend: TaxMath.toNumber(existing.periodSpend),
         pointsBalance: existing.pointsBalance || (existing.user.rewardAccount?.availableCoins ?? 0),
         accountAgeDays,
         evaluationTimestamp: existing.lastEvaluatedAt.toISOString(),

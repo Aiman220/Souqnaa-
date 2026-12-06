@@ -124,15 +124,15 @@ export class SettlementEngine {
       (so) => !so.settlementItems || so.settlementItems.length === 0
     );
 
-    let grossSales = 0;
-    let discounts = 0;
-    let refunds = 0;
-    let commissionAmount = 0;
-    let taxAdjustments = 0;
-    let feeAmount = 0;
-    let deliveryReimbursementTotal = 0;
-    let sellerShippingContributionTotal = 0;
-    let netSettlementAmount = 0;
+    let grossSalesDec = new Prisma.Decimal(0);
+    let discountsDec = new Prisma.Decimal(0);
+    let refundsDec = new Prisma.Decimal(0);
+    let commissionAmountDec = new Prisma.Decimal(0);
+    let taxAdjustmentsDec = new Prisma.Decimal(0);
+    const feeAmountDec = new Prisma.Decimal(0);
+    let deliveryReimbursementTotalDec = new Prisma.Decimal(0);
+    let sellerShippingContributionTotalDec = new Prisma.Decimal(0);
+    let netSettlementAmountDec = new Prisma.Decimal(0);
 
     const itemsData: Array<{
       sellerOrderId: string;
@@ -153,63 +153,62 @@ export class SettlementEngine {
     }> = [];
 
     for (const so of eligibleOrders) {
-      const orderGross = so.subtotal;
-      const orderDiscount = Number(so.sellerFundedDiscount || 0);
-      const orderTax = so.taxAmount;
-      const orderCommission = so.commissionAmount;
-      const orderRefund = (so.refundRequests || []).reduce(
-        (sum, r) => TaxMath.add(sum, r.approvedAmount || 0),
-        0
+      const orderGrossDec = TaxMath.toDecimal(so.subtotal);
+      const orderDiscountDec = TaxMath.toDecimal(so.sellerFundedDiscount || 0);
+      const orderTaxDec = TaxMath.toDecimal(so.taxAmount);
+      const orderCommissionDec = TaxMath.toDecimal(so.commissionAmount);
+      const orderRefundDec = (so.refundRequests || []).reduce(
+        (sum, r) => TaxMath.addExact(sum, r.approvedAmount || 0),
+        new Prisma.Decimal(0)
       );
 
       // Authoritative Delivery Reimbursement & Seller Contribution
-      const originalDeliveryFee = so.originalDeliveryFee ?? so.deliveryFee ?? 0;
-      const customerDeliveryFee = so.deliveryFee ?? 0;
-      const platformDeliverySubsidy = so.sellerDeliveryReimbursement ?? 0;
-      const totalDeliveryCompensation = TaxMath.add(customerDeliveryFee, platformDeliverySubsidy);
-      const sellerShippingContribution = so.sellerShippingContribution ?? 0;
+      const originalDeliveryFeeDec = TaxMath.toDecimal(so.originalDeliveryFee ?? so.deliveryFee ?? 0);
+      const customerDeliveryFeeDec = TaxMath.toDecimal(so.deliveryFee ?? 0);
+      const platformDeliverySubsidyDec = TaxMath.toDecimal(so.sellerDeliveryReimbursement ?? 0);
+      const totalDeliveryCompensationDec = TaxMath.addExact(customerDeliveryFeeDec, platformDeliverySubsidyDec);
+      const sellerShippingContributionDec = TaxMath.toDecimal(so.sellerShippingContribution ?? 0);
 
       // Net Seller Settlement per order:
       // When sellerPayout is maintained authoritatively on SellerOrder (including waterfall refund deductions
       // and platform commission reversals), sellerPayout represents the true remaining payable amount.
-      const orderNet =
+      const orderNetDec =
         so.sellerPayout !== undefined && so.sellerPayout !== null
-          ? Math.max(0, Number(so.sellerPayout))
-          : Math.max(
-              0,
-              TaxMath.subtract(
-                TaxMath.add(
-                  TaxMath.subtract(TaxMath.subtract(orderGross, orderDiscount), orderCommission),
-                  totalDeliveryCompensation
+          ? TaxMath.nonNegativeExact(so.sellerPayout)
+          : TaxMath.nonNegativeExact(
+              TaxMath.subtractExact(
+                TaxMath.addExact(
+                  TaxMath.subtractExact(TaxMath.subtractExact(orderGrossDec, orderDiscountDec), orderCommissionDec),
+                  totalDeliveryCompensationDec
                 ),
-                orderRefund
+                orderRefundDec
               )
             );
 
-      grossSales = TaxMath.add(grossSales, orderGross);
-      discounts = TaxMath.add(discounts, orderDiscount);
-      refunds = TaxMath.add(refunds, orderRefund);
-      commissionAmount = TaxMath.add(commissionAmount, orderCommission);
-      taxAdjustments = TaxMath.add(taxAdjustments, orderTax);
-      deliveryReimbursementTotal = TaxMath.add(deliveryReimbursementTotal, platformDeliverySubsidy);
-      sellerShippingContributionTotal = TaxMath.add(sellerShippingContributionTotal, sellerShippingContribution);
-      netSettlementAmount = TaxMath.add(netSettlementAmount, orderNet);
+      grossSalesDec = TaxMath.addExact(grossSalesDec, orderGrossDec);
+      discountsDec = TaxMath.addExact(discountsDec, orderDiscountDec);
+      refundsDec = TaxMath.addExact(refundsDec, orderRefundDec);
+      commissionAmountDec = TaxMath.addExact(commissionAmountDec, orderCommissionDec);
+      taxAdjustmentsDec = TaxMath.addExact(taxAdjustmentsDec, orderTaxDec);
+      deliveryReimbursementTotalDec = TaxMath.addExact(deliveryReimbursementTotalDec, platformDeliverySubsidyDec);
+      sellerShippingContributionTotalDec = TaxMath.addExact(sellerShippingContributionTotalDec, sellerShippingContributionDec);
+      netSettlementAmountDec = TaxMath.addExact(netSettlementAmountDec, orderNetDec);
 
       itemsData.push({
         sellerOrderId: so.id,
         orderId: so.orderId,
         orderNumber: so.order.orderNumber,
         orderDate: so.order.createdAt,
-        grossSales: orderGross,
-        discount: orderDiscount,
-        refund: orderRefund,
-        tax: orderTax,
-        commission: orderCommission,
+        grossSales: TaxMath.toNumber(orderGrossDec),
+        discount: TaxMath.toNumber(orderDiscountDec),
+        refund: TaxMath.toNumber(orderRefundDec),
+        tax: TaxMath.toNumber(orderTaxDec),
+        commission: TaxMath.toNumber(orderCommissionDec),
         otherFees: 0,
-        originalDeliveryFee,
-        deliveryReimbursement: platformDeliverySubsidy,
-        sellerShippingContribution,
-        netSellerAmount: orderNet,
+        originalDeliveryFee: TaxMath.toNumber(originalDeliveryFeeDec),
+        deliveryReimbursement: TaxMath.toNumber(platformDeliverySubsidyDec),
+        sellerShippingContribution: TaxMath.toNumber(sellerShippingContributionDec),
+        netSellerAmount: TaxMath.toNumber(orderNetDec),
         currency,
       });
     }
@@ -221,36 +220,37 @@ export class SettlementEngine {
     });
 
     const isRiskReserveActive = await remoteConfigService.isFeatureActive('seller_risk_based_reserve_enabled');
-    const reserveRate = isRiskReserveActive
-      ? (riskProfile?.reservePercentage ?? thresholds.baseReservePercentage)
-      : 0;
+    const reserveRateDec = isRiskReserveActive
+      ? TaxMath.toDecimal(riskProfile?.reservePercentage ?? thresholds.baseReservePercentage)
+      : new Prisma.Decimal(0);
 
-    const reserveAmount = TaxMath.multiply(netSettlementAmount, reserveRate);
-    const availableForDebtRecovery = Math.max(0, TaxMath.subtract(netSettlementAmount, reserveAmount));
+    const reserveAmountDec = TaxMath.multiplyExact(netSettlementAmountDec, reserveRateDec);
+    const availableForDebtRecoveryDec = TaxMath.nonNegativeExact(
+      TaxMath.subtractExact(netSettlementAmountDec, reserveAmountDec)
+    );
 
     // 3. Collectible Debt Recovery Calculation
-    let debtRecoveredAmount = 0;
+    let debtRecoveredAmountDec = new Prisma.Decimal(0);
     const isAutoDebtRecoveryActive = await remoteConfigService.isFeatureActive('seller_automatic_debt_recovery_enabled');
 
-    if (isAutoDebtRecoveryActive && availableForDebtRecovery > 0) {
+    if (isAutoDebtRecoveryActive && availableForDebtRecoveryDec.gt(0)) {
       const openDebts = await prisma.sellerOutstanding.findMany({
         where: { sellerId: input.sellerId, status: { in: ['OPEN', 'PARTIALLY_PAID'] } },
         orderBy: { createdAt: 'asc' },
       });
 
-      let remainingCapacity = availableForDebtRecovery;
+      let remainingCapacityDec = availableForDebtRecoveryDec;
       for (const debt of openDebts) {
-        if (remainingCapacity <= 0) break;
-        const toRecover = Math.min(remainingCapacity, debt.remainingAmount);
-        debtRecoveredAmount = TaxMath.add(debtRecoveredAmount, toRecover);
-        remainingCapacity -= toRecover;
+        if (remainingCapacityDec.lte(0)) break;
+        const toRecoverDec = Prisma.Decimal.min(remainingCapacityDec, TaxMath.toDecimal(debt.remainingAmount));
+        debtRecoveredAmountDec = TaxMath.addExact(debtRecoveredAmountDec, toRecoverDec);
+        remainingCapacityDec = TaxMath.subtractExact(remainingCapacityDec, toRecoverDec);
       }
     }
 
     // Remaining Payable Settlement
-    const payableSettlementAmount = Math.max(
-      0,
-      TaxMath.subtract(TaxMath.subtract(netSettlementAmount, reserveAmount), debtRecoveredAmount)
+    const payableSettlementAmountDec = TaxMath.nonNegativeExact(
+      TaxMath.subtractExact(TaxMath.subtractExact(netSettlementAmountDec, reserveAmountDec), debtRecoveredAmountDec)
     );
 
     let maxRetries = 3;
@@ -300,19 +300,19 @@ export class SettlementEngine {
               settlementDate: new Date(),
               currency,
               status: SettlementStatus.PENDING,
-              grossSales,
-              discounts,
-              refunds,
-              commissionAmount,
-              taxAdjustments,
-              feeAmount,
+              grossSales: grossSalesDec,
+              discounts: discountsDec,
+              refunds: refundsDec,
+              commissionAmount: commissionAmountDec,
+              taxAdjustments: taxAdjustmentsDec,
+              feeAmount: feeAmountDec,
               authorizedAdjustments: 0,
-              deliveryReimbursementTotal,
-              sellerShippingContributionTotal,
-              netSettlementAmount,
-              reserveAmount,
-              debtRecoveredAmount,
-              payableSettlementAmount,
+              deliveryReimbursementTotal: deliveryReimbursementTotalDec,
+              sellerShippingContributionTotal: sellerShippingContributionTotalDec,
+              netSettlementAmount: netSettlementAmountDec,
+              reserveAmount: reserveAmountDec,
+              debtRecoveredAmount: debtRecoveredAmountDec,
+              payableSettlementAmount: payableSettlementAmountDec,
               payoutMethod: input.payoutMethod || 'WALLET',
               paymentReference: input.paymentReference,
               notes: input.notes,
@@ -475,7 +475,7 @@ export class SettlementEngine {
           const preparedAmount = preparedAmountByOrder.get(order.id);
           return order.status !== SellerOrderStatus.DELIVERED ||
             preparedAmount === undefined ||
-            Math.abs(TaxMath.subtract(order.sellerPayout ?? 0, preparedAmount)) > 0.01;
+            TaxMath.subtractExact(order.sellerPayout ?? 0, preparedAmount).abs().gt(0.01);
         });
         if (orderAmountsChanged) {
           throw new AppError(
@@ -485,9 +485,9 @@ export class SettlementEngine {
           );
         }
 
-        const authoritativeNetAmount = settlement.items.reduce(
-          (sum: number, item) => TaxMath.add(sum, item.netSellerAmount),
-          0
+        const authoritativeNetAmountDec = settlement.items.reduce(
+          (sum: Prisma.Decimal, item) => TaxMath.addExact(sum, item.netSellerAmount),
+          new Prisma.Decimal(0)
         );
         const [riskProfile, thresholds, reserveFeatureEnabled, debtRecoveryEnabled] = await Promise.all([
           tx.sellerRiskProfile.findUnique({ where: { sellerId: settlement.sellerId } }),
@@ -495,16 +495,17 @@ export class SettlementEngine {
           remoteConfigService.isFeatureActive('seller_risk_based_reserve_enabled'),
           remoteConfigService.isFeatureActive('seller_automatic_debt_recovery_enabled'),
         ]);
-        const reservePercentage = reserveFeatureEnabled
+        const rawReservePercentage = reserveFeatureEnabled
           ? (riskProfile?.reservePercentage ?? thresholds.baseReservePercentage)
           : 0;
         if (
-          !Number.isFinite(reservePercentage) ||
-          reservePercentage < 0 ||
-          reservePercentage > thresholds.maxReservePercentage
+          (typeof rawReservePercentage === 'number' && !Number.isFinite(rawReservePercentage)) ||
+          TaxMath.toDecimal(rawReservePercentage).lt(0) ||
+          TaxMath.toDecimal(rawReservePercentage).gt(thresholds.maxReservePercentage)
         ) {
           throw new AppError('نسبة الاحتياطي المسجلة غير صالحة للتسوية.', 409, 'INVALID_SELLER_RESERVE_POLICY');
         }
+        const reservePercentage = TaxMath.toNumber(rawReservePercentage, 8);
         const itemOrderNumbers = settlement.items
           .map((item) => item.orderNumber)
           .filter((number): number is string => Boolean(number));
@@ -518,117 +519,116 @@ export class SettlementEngine {
           },
           select: { originatingSellerOrderId: true, amount: true, reason: true },
         });
-        const priorOrderReserveAmount = historicalOrderReserves.reduce(
-          (sum, allocation) => TaxMath.add(sum, allocation.amount),
-          0
+        const priorOrderReserveAmountDec = historicalOrderReserves.reduce(
+          (sum, allocation) => TaxMath.addExact(sum, allocation.amount),
+          new Prisma.Decimal(0)
         );
         const priorSettlementReserves = await tx.sellerReserveAllocation.findMany({
           where: { sellerId: settlement.sellerId, settlementId: settlement.id },
           select: { amount: true },
         });
-        const priorSettlementReserveAmount = priorSettlementReserves.reduce(
-          (sum, allocation) => TaxMath.add(sum, allocation.amount),
-          0
+        const priorSettlementReserveAmountDec = priorSettlementReserves.reduce(
+          (sum, allocation) => TaxMath.addExact(sum, allocation.amount),
+          new Prisma.Decimal(0)
         );
         const codOrderIds = new Set(
           freshOrders
             .filter((order) => order.order?.payment?.method === 'CASH_ON_DELIVERY')
             .map((order) => order.id)
         );
-        const requiredReserveAmount = settlement.items.reduce((sum, item) =>
+        const requiredReserveAmountDec = settlement.items.reduce((sum, item) =>
           codOrderIds.has(item.sellerOrderId!)
             ? sum
-            : TaxMath.add(sum, SellerReserveService.calculateRequiredReserve(item.netSellerAmount, reservePercentage)),
-        0);
+            : TaxMath.addExact(sum, SellerReserveService.calculateRequiredReserve(item.netSellerAmount, reservePercentage)),
+        new Prisma.Decimal(0));
         const deliveredCredits = await tx.sellerTransaction.findMany({
           where: { referenceId: { in: settlementOrderIds }, type: 'CREDIT' },
           select: { amount: true },
         });
-        const alreadyDisbursedAmount = deliveredCredits.reduce(
-          (sum, transaction) => TaxMath.add(sum, transaction.amount),
-          0
+        const alreadyDisbursedAmountDec = deliveredCredits.reduce(
+          (sum, transaction) => TaxMath.addExact(sum, transaction.amount),
+          new Prisma.Decimal(0)
         );
-        const codCoveredAmount = freshOrders
+        const codCoveredAmountDec = freshOrders
           .filter((order) => codOrderIds.has(order.id))
-          .reduce((sum, order) => TaxMath.add(sum, order.sellerPayout || 0), 0);
-        const unallocatedFunds = Math.max(
-          0,
-          TaxMath.subtract(
-            TaxMath.subtract(
-              TaxMath.subtract(authoritativeNetAmount, alreadyDisbursedAmount),
-              codCoveredAmount
+          .reduce((sum, order) => TaxMath.addExact(sum, order.sellerPayout || 0), new Prisma.Decimal(0));
+        const unallocatedFundsDec = TaxMath.nonNegativeExact(
+          TaxMath.subtractExact(
+            TaxMath.subtractExact(
+              TaxMath.subtractExact(authoritativeNetAmountDec, alreadyDisbursedAmountDec),
+              codCoveredAmountDec
             ),
-            TaxMath.add(priorOrderReserveAmount, priorSettlementReserveAmount)
+            TaxMath.addExact(priorOrderReserveAmountDec, priorSettlementReserveAmountDec)
           )
         );
-        const additionalReserveAmount = Math.min(
-          unallocatedFunds,
-          Math.max(
-            0,
-            TaxMath.subtract(
-              TaxMath.subtract(requiredReserveAmount, priorOrderReserveAmount),
-              priorSettlementReserveAmount
+        const additionalReserveAmountDec = Prisma.Decimal.min(
+          unallocatedFundsDec,
+          TaxMath.nonNegativeExact(
+            TaxMath.subtractExact(
+              TaxMath.subtractExact(requiredReserveAmountDec, priorOrderReserveAmountDec),
+              priorSettlementReserveAmountDec
             )
           )
         );
-        const authoritativeReserveAmount = TaxMath.add(
-          TaxMath.add(priorOrderReserveAmount, priorSettlementReserveAmount),
-          additionalReserveAmount
+        const authoritativeReserveAmountDec = TaxMath.addExact(
+          TaxMath.addExact(priorOrderReserveAmountDec, priorSettlementReserveAmountDec),
+          additionalReserveAmountDec
         );
-        const debtCapacity = Math.max(0, TaxMath.subtract(unallocatedFunds, additionalReserveAmount));
-        const openDebts = debtRecoveryEnabled && debtCapacity > 0
+        const debtCapacityDec = TaxMath.nonNegativeExact(
+          TaxMath.subtractExact(unallocatedFundsDec, additionalReserveAmountDec)
+        );
+        const openDebts = debtRecoveryEnabled && debtCapacityDec.gt(0)
           ? await tx.sellerOutstanding.findMany({
               where: { sellerId: settlement.sellerId, status: { in: ['OPEN', 'PARTIALLY_PAID'] } },
               orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
             })
           : [];
-        const debtRecoveryPlan: Array<{ debt: (typeof openDebts)[number]; amount: number }> = [];
-        let remainingDebtCapacity = debtCapacity;
+        const debtRecoveryPlan: Array<{ debt: (typeof openDebts)[number]; amount: Prisma.Decimal }> = [];
+        let remainingDebtCapacityDec = debtCapacityDec;
         for (const debt of openDebts) {
-          if (remainingDebtCapacity <= 0) break;
-          const amount = Math.min(remainingDebtCapacity, debt.remainingAmount);
-          if (amount > 0) debtRecoveryPlan.push({ debt, amount });
-          remainingDebtCapacity = Math.max(0, TaxMath.subtract(remainingDebtCapacity, amount));
+          if (remainingDebtCapacityDec.lte(0)) break;
+          const amountDec = Prisma.Decimal.min(remainingDebtCapacityDec, TaxMath.toDecimal(debt.remainingAmount));
+          if (amountDec.gt(0)) debtRecoveryPlan.push({ debt, amount: amountDec });
+          remainingDebtCapacityDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(remainingDebtCapacityDec, amountDec));
         }
-        const authoritativeDebtRecoveredAmount = debtRecoveryPlan.reduce(
-          (sum, recovery) => TaxMath.add(sum, recovery.amount),
-          0
+        const authoritativeDebtRecoveredAmountDec = debtRecoveryPlan.reduce(
+          (sum, recovery) => TaxMath.addExact(sum, recovery.amount),
+          new Prisma.Decimal(0)
         );
-        if (TaxMath.subtract(sellerBal.outstandingCommission, authoritativeDebtRecoveredAmount) < -0.01) {
+        if (TaxMath.subtractExact(sellerBal.outstandingCommission, authoritativeDebtRecoveredAmountDec).lt(-0.01)) {
           throw new AppError(
             'رصيد التزامات المحفظة لا يغطي مبالغ استرداد الدين المحسوبة. أوقف التنفيذ للمطابقة.',
             409,
             'SELLER_LIABILITY_BALANCE_MISMATCH'
           );
         }
-        const authoritativePayableAmount = Math.max(
-          0,
-          TaxMath.subtract(
-            TaxMath.subtract(authoritativeNetAmount, authoritativeReserveAmount),
-            authoritativeDebtRecoveredAmount
+        const authoritativePayableAmountDec = TaxMath.nonNegativeExact(
+          TaxMath.subtractExact(
+            TaxMath.subtractExact(authoritativeNetAmountDec, authoritativeReserveAmountDec),
+            authoritativeDebtRecoveredAmountDec
           )
         );
 
         await tx.settlement.update({
           where: { id: settlement.id },
           data: {
-            netSettlementAmount: authoritativeNetAmount,
-            reserveAmount: authoritativeReserveAmount,
-            debtRecoveredAmount: authoritativeDebtRecoveredAmount,
-            payableSettlementAmount: authoritativePayableAmount,
+            netSettlementAmount: authoritativeNetAmountDec,
+            reserveAmount: authoritativeReserveAmountDec,
+            debtRecoveredAmount: authoritativeDebtRecoveredAmountDec,
+            payableSettlementAmount: authoritativePayableAmountDec,
           },
         });
 
         // 1. Allocate Reserve if reserveAmount > 0
         // SETL-001: Deduplicate against orders that already had reserves allocated upon delivery
-        if (priorSettlementReserveAmount > 0 && additionalReserveAmount > 0) {
+        if (priorSettlementReserveAmountDec.gt(0) && additionalReserveAmountDec.gt(0)) {
           throw new AppError(
             'توجد حركة احتياطي سابقة مرتبطة بهذه التسوية وتحتاج إلى مطابقة يدوية.',
             409,
             'SETTLEMENT_RESERVE_LEDGER_MISMATCH'
           );
         }
-        if (additionalReserveAmount > 0) {
+        if (additionalReserveAmountDec.gt(0)) {
           const riskProfile = await tx.sellerRiskProfile.findUnique({
             where: { sellerId: settlement.sellerId },
           });
@@ -637,9 +637,9 @@ export class SettlementEngine {
           await SellerReserveService.allocateReserveFromSettlement(tx, {
             sellerId: settlement.sellerId,
             settlementId: settlement.id,
-            eligibleSettlementAmount: authoritativeNetAmount,
+            eligibleSettlementAmount: TaxMath.toNumber(authoritativeNetAmountDec),
             reservePercentage,
-            reserveAmountOverride: additionalReserveAmount,
+            reserveAmountOverride: TaxMath.toNumber(additionalReserveAmountDec),
             holdingDays,
             riskTier,
             currency: settlement.currency,
@@ -647,18 +647,19 @@ export class SettlementEngine {
         }
 
         // 2. Recover confirmed debt if debtRecoveredAmount > 0
-        if (authoritativeDebtRecoveredAmount > 0) {
+        if (authoritativeDebtRecoveredAmountDec.gt(0)) {
           for (const recovery of debtRecoveryPlan) {
-            const { debt, amount: toPay } = recovery;
-            const newPaid = TaxMath.add(debt.paidAmount, toPay);
-            const newRemaining = Math.max(0, TaxMath.subtract(debt.remainingAmount, toPay));
-            const newStatus = newRemaining <= 0 ? 'PAID' : 'PARTIALLY_PAID';
+            const { debt, amount: toPayDec } = recovery;
+            const newPaidDec = TaxMath.addExact(debt.paidAmount, toPayDec);
+            const newRemainingDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(debt.remainingAmount, toPayDec));
+            const newStatus = newRemainingDec.lte(0) ? 'PAID' : 'PARTIALLY_PAID';
+            const toPayNum = TaxMath.toNumber(toPayDec);
 
             await tx.sellerOutstanding.update({
               where: { id: debt.id },
               data: {
-                paidAmount: newPaid,
-                remainingAmount: Math.max(0, newRemaining),
+                paidAmount: newPaidDec,
+                remainingAmount: newRemainingDec,
                 status: newStatus,
               },
             });
@@ -668,7 +669,7 @@ export class SettlementEngine {
                 sellerId: settlement.sellerId,
                 settlementId: settlement.id,
                 outstandingId: debt.id,
-                amount: toPay,
+                amount: toPayDec,
                 currency: settlement.currency,
                 recoveredFrom: 'SETTLEMENT',
                 transactionRef: settlement.settlementNumber,
@@ -681,43 +682,42 @@ export class SettlementEngine {
               data: {
                 sellerBalanceId: sellerBal.id,
                 settlementId: settlement.id,
-                amount: toPay,
+                amount: toPayDec,
                 type: 'OUTSTANDING_PAYMENT',
                 referenceId: settlement.id,
                 idempotencyKey: `settlement:debt:${settlement.id}:${debt.id}`,
-                description: `سداد مديونية عبر تسوية #${settlement.settlementNumber} (${toPay} ${settlement.currency})`,
+                description: `سداد مديونية عبر تسوية #${settlement.settlementNumber} (${toPayNum} ${settlement.currency})`,
               },
             });
           }
 
           await tx.sellerBalance.update({
             where: { id: sellerBal.id },
-            data: { outstandingCommission: { decrement: authoritativeDebtRecoveredAmount } },
+            data: { outstandingCommission: { decrement: authoritativeDebtRecoveredAmountDec } },
           });
         }
 
         // 3. Credit remaining payable settlement to seller available balance
         // SETL-001: Check if payouts for these orders were already disbursed upon delivery
         // (order.state-machine.ts:567) or collected in cash (COD), preventing double payouts.
-        const effectivePayableAmount = Math.max(
-          0,
-          TaxMath.subtract(
-            TaxMath.subtract(authoritativePayableAmount, alreadyDisbursedAmount),
-            codCoveredAmount
+        const effectivePayableAmountDec = TaxMath.nonNegativeExact(
+          TaxMath.subtractExact(
+            TaxMath.subtractExact(authoritativePayableAmountDec, alreadyDisbursedAmountDec),
+            codCoveredAmountDec
           )
         );
 
-        if (effectivePayableAmount > 0) {
+        if (effectivePayableAmountDec.gt(0)) {
           await tx.sellerBalance.update({
             where: { id: sellerBal.id },
-            data: { availableBalance: { increment: effectivePayableAmount } },
+            data: { availableBalance: { increment: effectivePayableAmountDec } },
           });
 
           await tx.sellerTransaction.create({
             data: {
               sellerBalanceId: sellerBal.id,
               settlementId: settlement.id,
-              amount: effectivePayableAmount,
+              amount: effectivePayableAmountDec,
               type: 'CREDIT',
               referenceId: settlement.id,
               idempotencyKey: `settlement:payout:${settlement.id}`,
@@ -814,7 +814,11 @@ export class SettlementEngine {
       `;
       if (!lockedBalance.length) throw new AppError('محفظة البائع غير موجودة.', 409, 'SELLER_BALANCE_MISSING');
       const sellerBalance = await tx.sellerBalance.findUnique({ where: { id: lockedBalance[0].id } });
-      if (!sellerBalance || !Number.isFinite(sellerBalance.availableBalance) || sellerBalance.availableBalance < 0) {
+      if (
+        !sellerBalance ||
+        !sellerBalance.availableBalance.isFinite() ||
+        sellerBalance.availableBalance.lt(0)
+      ) {
         throw new AppError('رصيد المحفظة غير صالح؛ أوقف العكس للمطابقة.', 409, 'SELLER_BALANCE_INVALID');
       }
 
@@ -861,16 +865,30 @@ export class SettlementEngine {
         where: { settlementId: settlement.id, recoveredFrom: 'SETTLEMENT' },
         orderBy: [{ outstandingId: 'asc' }, { id: 'asc' }],
       });
-      const amountOf = (value: number) => {
-        if (!Number.isFinite(value) || value < 0) throw new AppError('قيمة قيد التسوية غير صالحة؛ أوقف العكس للمطابقة.', 409, 'SETTLEMENT_LEDGER_INVALID');
-        return TaxMath.round(value);
+      const amountOf = (value: Prisma.Decimal | number): Prisma.Decimal => {
+        const dec = typeof value === 'number'
+          ? (Number.isFinite(value) ? TaxMath.toDecimal(value) : null)
+          : (value && value.isFinite() ? TaxMath.toDecimal(value) : null);
+        if (!dec || dec.lt(0)) {
+          throw new AppError('قيمة قيد التسوية غير صالحة؛ أوقف العكس للمطابقة.', 409, 'SETTLEMENT_LEDGER_INVALID');
+        }
+        return dec.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
       };
-      const payoutAmount = payoutTransactions.reduce((sum, entry) => TaxMath.add(sum, amountOf(entry.amount)), 0);
-      const debtAmount = debtAllocations.reduce((sum, allocation) => TaxMath.add(sum, amountOf(allocation.amount)), 0);
-      const transactionDebtAmount = debtTransactions.reduce((sum, entry) => TaxMath.add(sum, amountOf(entry.amount)), 0);
+      const payoutAmountDec = payoutTransactions.reduce(
+        (sum, entry) => TaxMath.addExact(sum, amountOf(entry.amount)),
+        new Prisma.Decimal(0)
+      );
+      const debtAmountDec = debtAllocations.reduce(
+        (sum, allocation) => TaxMath.addExact(sum, amountOf(allocation.amount)),
+        new Prisma.Decimal(0)
+      );
+      const transactionDebtAmountDec = debtTransactions.reduce(
+        (sum, entry) => TaxMath.addExact(sum, amountOf(entry.amount)),
+        new Prisma.Decimal(0)
+      );
       if (
-        Math.abs(TaxMath.subtract(debtAmount, transactionDebtAmount)) > 0.01 ||
-        Math.abs(TaxMath.subtract(debtAmount, settlement.debtRecoveredAmount)) > 0.01
+        TaxMath.subtractExact(debtAmountDec, transactionDebtAmountDec).abs().gt(0.01) ||
+        TaxMath.subtractExact(debtAmountDec, settlement.debtRecoveredAmount).abs().gt(0.01)
       ) {
         throw new AppError('قيود استرداد الدين لا تطابق مخصصات التسوية؛ أوقف العكس للمطابقة.', 409, 'SETTLEMENT_DEBT_LEDGER_MISMATCH');
       }
@@ -890,34 +908,49 @@ export class SettlementEngine {
       if (debts.length !== debtIds.length || debts.some((debt) => debt.sellerId !== settlement.sellerId)) {
         throw new AppError('تعذر التحقق من الالتزامات المرتبطة بالتسوية.', 409, 'SETTLEMENT_DEBT_REFERENCE_INVALID');
       }
-      const restoredDebtById = new Map<string, number>();
+      const restoredDebtById = new Map<string, Prisma.Decimal>();
       for (const allocation of debtAllocations) {
-        restoredDebtById.set(allocation.outstandingId, TaxMath.add(restoredDebtById.get(allocation.outstandingId) ?? 0, amountOf(allocation.amount)));
+        restoredDebtById.set(
+          allocation.outstandingId,
+          TaxMath.addExact(restoredDebtById.get(allocation.outstandingId) ?? 0, amountOf(allocation.amount))
+        );
       }
       for (const debt of debts) {
-        const restored = restoredDebtById.get(debt.id) ?? 0;
-        if (debt.status === 'ADJUSTED' || debt.status === 'WAIVED' || debt.paidAmount + 0.01 < restored || debt.remainingAmount + restored > debt.amount + 0.01) {
+        const restored = restoredDebtById.get(debt.id) ?? new Prisma.Decimal(0);
+        if (
+          debt.status === 'ADJUSTED' ||
+          debt.status === 'WAIVED' ||
+          TaxMath.addExact(debt.paidAmount, 0.01).lt(restored) ||
+          TaxMath.addExact(debt.remainingAmount, restored).gt(TaxMath.addExact(debt.amount, 0.01))
+        ) {
           throw new AppError('تغيرت حالة الدين بعد الاسترداد الأصلي؛ لا يمكن استعادته بأمان.', 409, 'SETTLEMENT_DEBT_ALREADY_ADJUSTED');
         }
       }
 
       const profile = await tx.sellerRiskProfile.findUnique({ where: { sellerId: settlement.sellerId } });
-      const reserveAmount = reserveAllocations.reduce((sum, allocation) => TaxMath.add(sum, amountOf(allocation.amount)), 0);
-      if (reserveAmount > 0 && (!profile || profile.totalReservedBalance + 0.01 < reserveAmount)) {
+      const reserveAmountDec = reserveAllocations.reduce(
+        (sum, allocation) => TaxMath.addExact(sum, amountOf(allocation.amount)),
+        new Prisma.Decimal(0)
+      );
+      if (reserveAmountDec.gt(0) && (!profile || TaxMath.addExact(profile.totalReservedBalance, 0.01).lt(reserveAmountDec))) {
         throw new AppError('رصيد الاحتياطي لا يغطي عكس مخصصات التسوية.', 409, 'SETTLEMENT_RESERVE_BALANCE_MISMATCH');
       }
 
-      const payoutDebited = Math.min(sellerBalance.availableBalance, payoutAmount);
-      const payoutLiability = Math.max(0, TaxMath.subtract(payoutAmount, payoutDebited));
-      if (payoutLiability > 0) {
-        if (!profile || !Number.isFinite(profile.maxExposureLimit) || profile.maxExposureLimit <= 0) {
+      const payoutDebitedDec = Prisma.Decimal.min(TaxMath.toDecimal(sellerBalance.availableBalance), payoutAmountDec);
+      const payoutLiabilityDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(payoutAmountDec, payoutDebitedDec));
+      if (payoutLiabilityDec.gt(0)) {
+        if (!profile || !profile.maxExposureLimit.isFinite() || profile.maxExposureLimit.lte(0)) {
           throw new AppError('الأموال المصروفة لا يمكن استردادها من الرصيد ولا يوجد حد انكشاف موثق لدعم مديونية جديدة.', 409, 'SETTLEMENT_REVERSAL_UNFUNDED');
         }
         const existingOpen = await tx.sellerOutstanding.aggregate({
           where: { sellerId: settlement.sellerId, status: { in: ['OPEN', 'PARTIALLY_PAID'] } },
           _sum: { remainingAmount: true },
         });
-        if (TaxMath.add(existingOpen._sum.remainingAmount ?? 0, payoutLiability) > profile.maxExposureLimit + 0.01) {
+        if (
+          TaxMath.addExact(existingOpen._sum.remainingAmount ?? 0, payoutLiabilityDec).gt(
+            TaxMath.addExact(profile.maxExposureLimit, 0.01)
+          )
+        ) {
           throw new AppError('عكس التسوية سيتجاوز حد الانكشاف المعتمد بعد احتساب الأموال المصروفة.', 409, 'SETTLEMENT_REVERSAL_EXPOSURE_LIMIT');
         }
       }
@@ -929,26 +962,26 @@ export class SettlementEngine {
           createdById: actorId,
           reason,
           idempotencyKey: `settlement:reversal:${settlement.id}`,
-          payoutDebited,
-          payoutLiability,
-          debtRestored: debtAmount,
-          reserveReversed: reserveAmount,
+          payoutDebited: payoutDebitedDec,
+          payoutLiability: payoutLiabilityDec,
+          debtRestored: debtAmountDec,
+          reserveReversed: reserveAmountDec,
         },
       });
 
-      let remainingAvailableDebit = payoutDebited;
+      let remainingAvailableDebitDec = payoutDebitedDec;
       for (const original of payoutTransactions) {
-        const originalAmount = amountOf(original.amount);
-        const debit = Math.min(remainingAvailableDebit, originalAmount);
-        const liability = Math.max(0, TaxMath.subtract(originalAmount, debit));
-        if (debit > 0) {
+        const originalAmountDec = amountOf(original.amount);
+        const debitDec = Prisma.Decimal.min(remainingAvailableDebitDec, originalAmountDec);
+        const liabilityDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(originalAmountDec, debitDec));
+        if (debitDec.gt(0)) {
           await tx.sellerTransaction.create({
             data: {
               sellerBalanceId: sellerBalance.id,
               settlementId: settlement.id,
               settlementReversalId: reversal.id,
               reversalOfTransactionId: original.id,
-              amount: debit,
+              amount: debitDec,
               type: 'DEBIT',
               referenceId: settlement.id,
               idempotencyKey: `settlement:reversal:${reversal.id}:payout:${original.id}:debit`,
@@ -956,14 +989,14 @@ export class SettlementEngine {
             },
           });
         }
-        if (liability > 0) {
+        if (liabilityDec.gt(0)) {
           await tx.sellerTransaction.create({
             data: {
               sellerBalanceId: sellerBalance.id,
               settlementId: settlement.id,
               settlementReversalId: reversal.id,
               reversalOfTransactionId: original.id,
-              amount: liability,
+              amount: liabilityDec,
               type: 'SETTLEMENT_REVERSAL_LIABILITY',
               referenceId: settlement.id,
               idempotencyKey: `settlement:reversal:${reversal.id}:payout:${original.id}:liability`,
@@ -971,14 +1004,14 @@ export class SettlementEngine {
             },
           });
         }
-        remainingAvailableDebit = Math.max(0, TaxMath.subtract(remainingAvailableDebit, debit));
+        remainingAvailableDebitDec = TaxMath.nonNegativeExact(TaxMath.subtractExact(remainingAvailableDebitDec, debitDec));
       }
 
       const matchedDebtTransactionIds = new Set<string>();
       for (const originalAllocation of debtAllocations) {
         const originalTransaction = originalAllocation.idempotencyKey
           ? debtTransactions.find((entry) => entry.idempotencyKey === originalAllocation.idempotencyKey && !matchedDebtTransactionIds.has(entry.id))
-          : debtTransactions.find((entry) => !matchedDebtTransactionIds.has(entry.id) && amountOf(entry.amount) === amountOf(originalAllocation.amount));
+          : debtTransactions.find((entry) => !matchedDebtTransactionIds.has(entry.id) && amountOf(entry.amount).eq(amountOf(originalAllocation.amount)));
         if (!originalTransaction) {
           throw new AppError('تعذر ربط استرداد الدين بقيد المحفظة الأصلي.', 409, 'SETTLEMENT_DEBT_LEDGER_LINK_MISSING');
         }
@@ -1016,15 +1049,15 @@ export class SettlementEngine {
       }
 
       for (const debt of debts) {
-        const restored = restoredDebtById.get(debt.id) ?? 0;
-        const paidAmount = Math.max(0, TaxMath.subtract(debt.paidAmount, restored));
-        const remainingAmount = TaxMath.add(debt.remainingAmount, restored);
+        const restored = restoredDebtById.get(debt.id) ?? new Prisma.Decimal(0);
+        const paidAmount = TaxMath.nonNegativeExact(TaxMath.subtractExact(debt.paidAmount, restored));
+        const remainingAmount = TaxMath.addExact(debt.remainingAmount, restored);
         await tx.sellerOutstanding.update({
           where: { id: debt.id },
           data: {
             paidAmount,
             remainingAmount,
-            status: paidAmount <= 0 ? 'OPEN' : 'PARTIALLY_PAID',
+            status: paidAmount.lte(0) ? 'OPEN' : 'PARTIALLY_PAID',
           },
         });
       }
@@ -1052,19 +1085,19 @@ export class SettlementEngine {
       await tx.sellerBalance.update({
         where: { id: sellerBalance.id },
         data: {
-          availableBalance: { decrement: payoutDebited },
-          outstandingCommission: { increment: TaxMath.add(debtAmount, payoutLiability) },
+          availableBalance: { decrement: payoutDebitedDec },
+          outstandingCommission: { increment: TaxMath.addExact(debtAmountDec, payoutLiabilityDec) },
         },
       });
-      if (payoutLiability > 0) {
+      if (payoutLiabilityDec.gt(0)) {
         await tx.sellerOutstanding.create({
           data: {
             sellerId: settlement.sellerId,
             sourceType: 'SETTLEMENT_REVERSAL',
             sourceReference: settlement.id,
-            amount: payoutLiability,
+            amount: payoutLiabilityDec,
             paidAmount: 0,
-            remainingAmount: payoutLiability,
+            remainingAmount: payoutLiabilityDec,
             currency: settlement.currency,
             status: 'OPEN',
             warningLevel: 'CRITICAL',
@@ -1073,10 +1106,10 @@ export class SettlementEngine {
           },
         });
       }
-      if (reserveAmount > 0) {
+      if (reserveAmountDec.gt(0)) {
         await tx.sellerRiskProfile.update({
           where: { sellerId: settlement.sellerId },
-          data: { totalReservedBalance: { decrement: reserveAmount }, lastEvaluatedAt: new Date() },
+          data: { totalReservedBalance: { decrement: reserveAmountDec }, lastEvaluatedAt: new Date() },
         });
       }
       const updatedSettlement = await tx.settlement.update({

@@ -81,10 +81,10 @@ async function run(): Promise<void> {
     const debtEntries = await prisma.debtRecoveryAllocation.findMany({ where: { settlementId: settlement.id } });
     const recoveredDebt = await prisma.sellerOutstanding.findUniqueOrThrow({ where: { id: debt.id } });
     assert(completionSuccesses === 1, 'Five simultaneous settlement completions allow one state transition');
-    assert(persistedSettlement.status === 'COMPLETED' && persistedBalance.availableBalance === 8000, 'Persisted settlement and wallet reflect the single 8,000 YER payout');
-    assert(payoutEntries.length === 1 && payoutEntries[0].amount === 8000, 'One payout ledger entry persists');
-    assert(debtEntries.length === 1 && debtEntries[0].amount === 1000, 'Debt recovery is recorded exactly once');
-    assert(recoveredDebt.status === 'PAID' && recoveredDebt.remainingAmount === 0 && persistedBalance.outstandingCommission === 0, 'Persisted debt and liability snapshot close together');
+    assert(persistedSettlement.status === 'COMPLETED' && persistedBalance.availableBalance.eq(8000), 'Persisted settlement and wallet reflect the single 8,000 YER payout');
+    assert(payoutEntries.length === 1 && payoutEntries[0].amount.eq(8000), 'One payout ledger entry persists');
+    assert(debtEntries.length === 1 && debtEntries[0].amount.eq(1000), 'Debt recovery is recorded exactly once');
+    assert(recoveredDebt.status === 'PAID' && recoveredDebt.remainingAmount.eq(0) && persistedBalance.outstandingCommission.eq(0), 'Persisted debt and liability snapshot close together');
     await SettlementEngine.transitionStatus({ settlementId: settlement.id, targetStatus: 'COMPLETED' as any }).then(
       () => { throw new Error('Completed settlement replay unexpectedly succeeded'); },
       () => undefined,
@@ -107,8 +107,8 @@ async function run(): Promise<void> {
     const allocations = await prisma.sellerReserveAllocation.findMany({ where: { originatingSellerOrderId: sellerOrderId } });
     const riskProfile = await prisma.sellerRiskProfile.findUniqueOrThrow({ where: { sellerId } });
     assert(allocationAttempts.some((attempt) => attempt.status === 'fulfilled'), 'At least one simultaneous reserve allocation request completes');
-    assert(allocations.length === 1 && allocations[0].amount === 10, 'Concurrent reserve allocation creates one source-linked allocation');
-    assert(riskProfile.totalReservedBalance === 10, 'Reserved-balance snapshot increments once');
+    assert(allocations.length === 1 && allocations[0].amount.eq(10), 'Concurrent reserve allocation creates one source-linked allocation');
+    assert(riskProfile.totalReservedBalance.eq(10), 'Reserved-balance snapshot increments once');
 
     const releaseAttempts = await barrierStart(5, (index) => SellerReserveService.manualAdjustReserve(adminId, {
       allocationId: allocations[0].id,
@@ -121,24 +121,14 @@ async function run(): Promise<void> {
     const afterReleaseBalance = await prisma.sellerBalance.findUniqueOrThrow({ where: { sellerId } });
     const afterReleaseRisk = await prisma.sellerRiskProfile.findUniqueOrThrow({ where: { sellerId } });
     assert(successfulReleases === 1, 'Five simultaneous reserve releases permit one state transition');
-    assert(releasedAllocation.status === 'RELEASED' && releaseTransactions.length === 1 && releaseTransactions[0].amount === 10, 'One persisted release credit is source-linked and idempotent');
-    assert(afterReleaseBalance.availableBalance === 8010 && afterReleaseRisk.totalReservedBalance === 0, 'Persisted wallet and reserve snapshots reconcile after release');
+    assert(releasedAllocation.status === 'RELEASED' && releaseTransactions.length === 1 && releaseTransactions[0].amount.eq(10), 'One persisted release credit is source-linked and idempotent');
+    assert(afterReleaseBalance.availableBalance.eq(8010) && afterReleaseRisk.totalReservedBalance.eq(0), 'Persisted wallet and reserve snapshots reconcile after release');
     console.log(`Settlement: ${completionSuccesses}/5 succeeded. Reserve allocation requests: ${allocationAttempts.filter((attempt) => attempt.status === 'fulfilled').length}/5 returned; one row persisted. Reserve release: ${successfulReleases}/5 succeeded.`);
   } finally {
-    await prisma.sellerTransaction.deleteMany({ where: { sellerBalance: { sellerId } } });
-    await prisma.sellerReserveAllocation.deleteMany({ where: { sellerId } });
-    await prisma.debtRecoveryAllocation.deleteMany({ where: { sellerId } });
-    await prisma.sellerOutstanding.deleteMany({ where: { sellerId } });
-    await prisma.settlementItem.deleteMany({ where: { settlementId: settlementId.value } });
-    await prisma.settlement.deleteMany({ where: { sellerId } });
-    await prisma.sellerBalance.deleteMany({ where: { sellerId } });
-    await prisma.sellerRiskProfile.deleteMany({ where: { sellerId } });
-    await prisma.financialRestriction.deleteMany({ where: { sellerId } });
-    await prisma.sellerOrder.deleteMany({ where: { id: sellerOrderId } });
-    await prisma.order.deleteMany({ where: { id: orderId } });
-    await prisma.store.deleteMany({ where: { sellerId } });
-    await prisma.seller.deleteMany({ where: { id: sellerId } });
-    await prisma.user.deleteMany({ where: { id: { in: [sellerUserId, customerId, adminId] } } });
+    // Journal rows linked to a settlement are immutable by design. These
+    // UUID-scoped fixtures remain only in the caller-owned disposable test DB,
+    // which is dropped after all PG suites finish. Never bypass its triggers.
+    remoteConfigService.isFeatureActive = originalFeatureCheck;
     await prisma.$disconnect();
   }
 }

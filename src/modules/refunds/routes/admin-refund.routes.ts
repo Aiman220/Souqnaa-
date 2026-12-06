@@ -82,7 +82,7 @@ router.put('/policy', requirePermission('settings:manage'), async (req: Request,
       ...(adminEscalationEnabled !== undefined ? { adminEscalationEnabled: !!adminEscalationEnabled } : {}),
       ...(manualWalletRefundEnabled !== undefined ? { manualWalletRefundEnabled: !!manualWalletRefundEnabled } : {}),
       ...(dualApprovalEnabled !== undefined ? { dualApprovalEnabled: !!dualApprovalEnabled } : {}),
-      ...(dualApprovalThresholdYER !== undefined ? { dualApprovalThresholdYER: parseFloat(dualApprovalThresholdYER) } : {}),
+      ...(dualApprovalThresholdYER !== undefined ? { dualApprovalThresholdYER: parseYERAmount(dualApprovalThresholdYER, 'حد الموافقة المزدوجة') } : {}),
       updatedBy: adminUserId,
     };
 
@@ -306,8 +306,8 @@ router.get('/', requirePermission('disputes:resolve'), async (req: Request, res:
 
     if (minAmount || maxAmount) {
       where.requestedAmount = {};
-      if (minAmount) where.requestedAmount.gte = parseFloat(minAmount);
-      if (maxAmount) where.requestedAmount.lte = parseFloat(maxAmount);
+      if (minAmount) where.requestedAmount.gte = parseYERAmount(minAmount, 'الحد الأدنى للمبلغ');
+      if (maxAmount) where.requestedAmount.lte = parseYERAmount(maxAmount, 'الحد الأقصى للمبلغ');
     }
 
     const [total, refunds] = await Promise.all([

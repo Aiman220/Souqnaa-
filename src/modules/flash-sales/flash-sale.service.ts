@@ -15,6 +15,7 @@ import {
 import { notificationEventBus } from '../notifications/services/event-bus';
 import { NotificationEventFactory } from '../notifications/events/domain-events';
 import { AppType } from '../notifications/notification.types';
+import { TaxMath } from '../tax/tax.math';
 
 export interface PriceCalculationResult {
   originalPrice: number;
@@ -44,54 +45,67 @@ export class FlashSaleService {
     discountValue: number,
     maximumDiscount?: number | null
   ): PriceCalculationResult {
-    if (originalPrice < 0) throw new AppError('Original price cannot be negative', 400);
+    const origDec = TaxMath.toDecimal(originalPrice);
+    if (origDec.isNegative()) throw new AppError('Original price cannot be negative', 400);
 
-    let flashSalePrice = originalPrice;
-    let discountAmount = 0;
+    const discountValDec = TaxMath.toDecimal(discountValue);
+    let flashDec = origDec;
+    let discountDec = new Prisma.Decimal(0);
 
     switch (discountType) {
       case FlashSaleDiscountType.PERCENTAGE: {
-        const pct = Math.max(0, Math.min(100, discountValue));
-        discountAmount = (originalPrice * pct) / 100;
-        if (maximumDiscount !== null && maximumDiscount !== undefined && maximumDiscount > 0) {
-          discountAmount = Math.min(discountAmount, maximumDiscount);
+        const pct = Prisma.Decimal.max(
+          new Prisma.Decimal(0),
+          Prisma.Decimal.min(new Prisma.Decimal(100), discountValDec)
+        );
+        discountDec = origDec.mul(pct).div(100);
+        if (maximumDiscount !== null && maximumDiscount !== undefined) {
+          const maxDec = TaxMath.toDecimal(maximumDiscount);
+          if (maxDec.gt(0)) {
+            discountDec = Prisma.Decimal.min(discountDec, maxDec);
+          }
         }
-        flashSalePrice = Math.max(0, originalPrice - discountAmount);
+        discountDec = TaxMath.nonNegativeExact(discountDec);
+        flashDec = TaxMath.nonNegativeExact(origDec.minus(discountDec));
         break;
       }
       case FlashSaleDiscountType.FIXED: {
-        discountAmount = Math.max(0, discountValue);
-        if (maximumDiscount !== null && maximumDiscount !== undefined && maximumDiscount > 0) {
-          discountAmount = Math.min(discountAmount, maximumDiscount);
+        discountDec = TaxMath.nonNegativeExact(discountValDec);
+        if (maximumDiscount !== null && maximumDiscount !== undefined) {
+          const maxDec = TaxMath.toDecimal(maximumDiscount);
+          if (maxDec.gt(0)) {
+            discountDec = Prisma.Decimal.min(discountDec, maxDec);
+          }
         }
-        discountAmount = Math.min(discountAmount, originalPrice);
-        flashSalePrice = Math.max(0, originalPrice - discountAmount);
+        discountDec = Prisma.Decimal.min(discountDec, origDec);
+        flashDec = TaxMath.nonNegativeExact(origDec.minus(discountDec));
         break;
       }
       case FlashSaleDiscountType.SPECIAL_PRICE: {
-        flashSalePrice = Math.max(0, discountValue);
-        if (flashSalePrice > originalPrice) {
-          flashSalePrice = originalPrice;
+        flashDec = TaxMath.nonNegativeExact(discountValDec);
+        if (flashDec.gt(origDec)) {
+          flashDec = origDec;
         }
-        discountAmount = Math.max(0, originalPrice - flashSalePrice);
+        discountDec = TaxMath.nonNegativeExact(origDec.minus(flashDec));
         break;
       }
       default:
-        flashSalePrice = originalPrice;
-        discountAmount = 0;
+        flashDec = origDec;
+        discountDec = new Prisma.Decimal(0);
     }
 
     // Currency precision: round to 2 decimals or integer for YER
-    flashSalePrice = Math.round(flashSalePrice * 100) / 100;
-    discountAmount = Math.round(discountAmount * 100) / 100;
-    const percentageSaved =
-      originalPrice > 0 ? Math.round((discountAmount / originalPrice) * 100) : 0;
+    const flashSalePrice = TaxMath.toNumber(flashDec);
+    const discountAmount = TaxMath.toNumber(discountDec);
+    const percentageSaved = origDec.gt(0)
+      ? TaxMath.toNumber(discountDec.div(origDec).mul(100), 0)
+      : 0;
 
     return {
-      originalPrice,
+      originalPrice: TaxMath.toNumber(origDec),
       flashSalePrice,
       discountType,
-      discountValue,
+      discountValue: TaxMath.toNumber(discountValDec),
       discountAmount,
       percentageSaved,
     };
@@ -300,7 +314,7 @@ export class FlashSaleService {
       originalPrice = v.price;
     }
 
-    if (data.proposedPrice <= 0 || data.proposedPrice >= originalPrice) {
+    if (data.proposedPrice <= 0 || TaxMath.toDecimal(data.proposedPrice).gte(originalPrice)) {
       throw new AppError('Proposed Flash Sale price must be greater than 0 and less than original price', 400);
     }
 
@@ -453,13 +467,15 @@ export class FlashSaleService {
     // APPROVAL: copy into authoritative FlashSaleItem
     const originalPrice = submission.variant?.price ?? submission.product.price;
     const finalPrice = options?.overridePrice ?? submission.proposedPrice;
+    const origDec = TaxMath.toDecimal(originalPrice);
+    const finalDec = TaxMath.toDecimal(finalPrice);
     const finalStock = options?.overrideStock ?? submission.proposedStock;
     const finalLimit = options?.overrideLimit ?? submission.proposedPurchaseLimit;
     const discountType = options?.discountType || FlashSaleDiscountType.SPECIAL_PRICE;
     const discountValue =
       discountType === FlashSaleDiscountType.PERCENTAGE
-        ? Math.round(((originalPrice - finalPrice) / originalPrice) * 100)
-        : finalPrice;
+        ? (origDec.gt(0) ? TaxMath.toNumber(origDec.minus(finalDec).div(origDec).mul(100), 0) : 0)
+        : finalDec;
 
     const result = await prisma.$transaction(async (tx) => {
       // 1. Mark submission approved
@@ -535,7 +551,7 @@ export class FlashSaleService {
               productId: submission.productId,
               productName: prodName,
               campaignName: submission.campaign.name,
-              flashPrice: finalPrice,
+              flashPrice: TaxMath.toNumber(finalDec),
               stock: finalStock,
             },
           })
@@ -554,7 +570,7 @@ export class FlashSaleService {
           campaignId: submission.campaignId,
           sellerId: submission.sellerId,
           status: 'APPROVED',
-          approvedPrice: finalPrice,
+          approvedPrice: TaxMath.toNumber(finalDec),
           approvedStock: finalStock,
           timestamp: new Date().toISOString(),
         };
@@ -705,7 +721,7 @@ export class FlashSaleService {
         cartId,
         quantity,
         unitPrice: item.flashSalePrice,
-        totalAmount: item.flashSalePrice * quantity,
+        totalAmount: TaxMath.multiplyExact(item.flashSalePrice, quantity),
         status: FlashSaleReservationStatus.RESERVED,
         idempotencyKey,
         expiresAt,
@@ -918,17 +934,19 @@ export class FlashSaleService {
     });
 
     const totalSoldUnits = convertedReservations.reduce((sum, r) => sum + r.quantity, 0);
-    const totalRevenue = convertedReservations.reduce((sum, r) => sum + r.totalAmount, 0);
+    const totalRevenueDec = TaxMath.sumExact(convertedReservations.map((r) => r.totalAmount));
+    const totalRevenue = TaxMath.toNumber(totalRevenueDec);
 
     const totalAllocatedStock = campaign.items.reduce((sum, i) => sum + i.allocatedStock, 0);
     const totalReservedStock = campaign.items.reduce((sum, i) => sum + i.reservedStock, 0);
     const totalRemainingStock = campaign.items.reduce((sum, i) => sum + i.remainingStock, 0);
 
-    const totalOriginalValue = campaign.items.reduce(
-      (sum, i) => sum + i.originalPrice * i.soldStock,
-      0
+    const totalOriginalValueDec = TaxMath.sumExact(
+      campaign.items.map((i) => TaxMath.multiplyExact(i.originalPrice, i.soldStock))
     );
-    const totalDiscountsGiven = Math.max(0, totalOriginalValue - totalRevenue);
+    const totalDiscountsGiven = TaxMath.toNumber(
+      TaxMath.nonNegativeExact(totalOriginalValueDec.minus(totalRevenueDec))
+    );
     const sellThroughRate =
       totalAllocatedStock > 0 ? Math.round((totalSoldUnits / totalAllocatedStock) * 100) : 0;
 
@@ -949,13 +967,13 @@ export class FlashSaleService {
         productId: i.productId,
         productName: i.product.nameAr,
         sellerName: `${i.seller.user.firstName} ${i.seller.user.lastName}`,
-        originalPrice: i.originalPrice,
-        flashSalePrice: i.flashSalePrice,
+        originalPrice: TaxMath.toNumber(i.originalPrice),
+        flashSalePrice: TaxMath.toNumber(i.flashSalePrice),
         allocatedStock: i.allocatedStock,
         reservedStock: i.reservedStock,
         soldStock: i.soldStock,
         remainingStock: i.remainingStock,
-        revenue: i.soldStock * i.flashSalePrice,
+        revenue: TaxMath.multiply(i.flashSalePrice, i.soldStock),
         status: i.status,
       })),
     };
@@ -976,7 +994,9 @@ export class FlashSaleService {
 
     const totalAllocated = items.reduce((sum, i) => sum + i.allocatedStock, 0);
     const totalSold = items.reduce((sum, i) => sum + i.soldStock, 0);
-    const totalRevenue = items.reduce((sum, i) => sum + i.soldStock * i.flashSalePrice, 0);
+    const totalRevenue = TaxMath.toNumber(
+      TaxMath.sumExact(items.map((i) => TaxMath.multiplyExact(i.soldStock, i.flashSalePrice)))
+    );
     const sellThrough = totalAllocated > 0 ? Math.round((totalSold / totalAllocated) * 100) : 0;
 
     return {
@@ -991,10 +1011,10 @@ export class FlashSaleService {
         campaignName: i.campaign.name,
         campaignStatus: i.campaign.status,
         productName: i.product.nameAr,
-        flashSalePrice: i.flashSalePrice,
+        flashSalePrice: TaxMath.toNumber(i.flashSalePrice),
         soldStock: i.soldStock,
         remainingStock: i.remainingStock,
-        revenue: i.soldStock * i.flashSalePrice,
+        revenue: TaxMath.multiply(i.soldStock, i.flashSalePrice),
       })),
     };
   }

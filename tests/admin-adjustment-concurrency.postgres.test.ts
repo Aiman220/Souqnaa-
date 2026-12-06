@@ -55,10 +55,10 @@ async function run(): Promise<void> {
     });
 
     assert(successful.length === 1, 'Five simultaneous $60 debits against $100 permit exactly one');
-    assert(account.availableBalance === 40, 'Persisted wallet remains non-negative at 40 YER');
-    assert(ledger.length === 1 && ledger[0].amount === 60, 'One persisted immutable debit ledger entry exists');
-    assert(transactions.length === 1 && transactions[0].amount === 60, 'One completed adjustment transaction exists');
-    assert(ledger[0].balanceBefore === 100 && ledger[0].balanceAfter === 40, 'Persisted ledger snapshot matches the serialized account balance');
+    assert(account.availableBalance.eq(40), 'Persisted wallet remains non-negative at 40 YER');
+    assert(ledger.length === 1 && ledger[0].amount.eq(60), 'One persisted immutable debit ledger entry exists');
+    assert(transactions.length === 1 && transactions[0].amount.eq(60), 'One completed adjustment transaction exists');
+    assert(ledger[0].balanceBefore.eq(100) && ledger[0].balanceAfter.eq(40), 'Persisted ledger snapshot matches the serialized account balance');
     console.log(`Concurrent admin debit: ${successful.length} succeeded, ${attempts.length - successful.length} rejected.`);
   } finally {
     const targetExists = await prisma.walletAccount.findUnique({ where: { id: walletAccountId } });

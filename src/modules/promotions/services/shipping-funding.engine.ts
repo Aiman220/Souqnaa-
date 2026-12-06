@@ -4,11 +4,12 @@
  * Version: 2.0.0
  */
 
-import { ShippingPromotion, ShippingFundingType } from '@prisma/client';
+import { Prisma, ShippingPromotion, ShippingFundingType } from '@prisma/client';
 import {
   ShippingFundingBreakdown,
   SellerShippingFundingAllocation,
 } from '../universal-shipping-promotion.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export class ShippingFundingEngine {
   /**
@@ -27,7 +28,7 @@ export class ShippingFundingEngine {
     sellerDeliveries?: Array<{ sellerId: string; deliveryFee: number }>;
     mandatorySpecialCharges?: number;
   }): ShippingFundingBreakdown {
-    const rawShipping = Math.max(0, this.round(params.originalShippingAmount));
+    const rawShipping = TaxMath.nonNegative(params.originalShippingAmount);
     if (rawShipping === 0) {
       return this.zeroBreakdown(params.promotion.fundingType);
     }
@@ -37,29 +38,36 @@ export class ShippingFundingEngine {
     // 1. Calculate Gross Discount
     let targetDiscount = 0;
     if (promotion.percentageDiscount !== null && promotion.percentageDiscount !== undefined) {
-      const pct = Math.max(0, Math.min(100, promotion.percentageDiscount));
-      targetDiscount = (rawShipping * pct) / 100;
+      const pctDec = Prisma.Decimal.max(
+        TaxMath.toDecimal(0),
+        Prisma.Decimal.min(TaxMath.toDecimal(100), TaxMath.toDecimal(promotion.percentageDiscount))
+      );
+      targetDiscount = TaxMath.toNumber(TaxMath.toDecimal(rawShipping).mul(pctDec).div(100));
     } else if (promotion.fixedDiscount !== null && promotion.fixedDiscount !== undefined) {
-      targetDiscount = Math.max(0, promotion.fixedDiscount);
+      targetDiscount = TaxMath.nonNegative(promotion.fixedDiscount);
     } else {
       // Default: 100% full shipping discount
       targetDiscount = rawShipping;
     }
 
     // Protect mandatory special charges (crane, forklift, loading, specialized handling labor)
-    const mandatoryCharges = Math.max(0, params.mandatorySpecialCharges || 0);
+    const mandatoryCharges = TaxMath.nonNegative(params.mandatorySpecialCharges || 0);
     const allowsSpecialDiscount = (promotion.deliveryEligibilityRules as any)?.allowSpecialChargesDiscount === true;
-    const discountableCeiling = allowsSpecialDiscount ? rawShipping : Math.max(0, rawShipping - mandatoryCharges);
+    const discountableCeiling = allowsSpecialDiscount
+      ? rawShipping
+      : TaxMath.nonNegative(TaxMath.subtractExact(rawShipping, mandatoryCharges));
 
     // 2. Cap by maximumDiscountAmount if configured
     if (promotion.maximumDiscountAmount !== null && promotion.maximumDiscountAmount !== undefined) {
-      targetDiscount = Math.min(targetDiscount, Math.max(0, promotion.maximumDiscountAmount));
+      targetDiscount = Math.min(targetDiscount, TaxMath.nonNegative(promotion.maximumDiscountAmount));
     }
     targetDiscount = Math.min(targetDiscount, discountableCeiling);
 
     // 3. Absolute cap: discount cannot exceed original shipping
-    const shippingPromotionDiscount = this.round(Math.min(rawShipping, Math.max(0, targetDiscount)));
-    const customerShippingCharge = this.round(Math.max(0, rawShipping - shippingPromotionDiscount));
+    const shippingPromotionDiscount = Math.min(rawShipping, TaxMath.nonNegative(targetDiscount));
+    const customerShippingCharge = TaxMath.nonNegative(
+      TaxMath.subtractExact(rawShipping, shippingPromotionDiscount)
+    );
 
     // 4. Funding Breakdown based on FundingType
     let platformShippingSubsidy = 0;
@@ -82,29 +90,46 @@ export class ShippingFundingEngine {
       }
 
       case 'SHARED': {
-        const platformRate = promotion.platformSubsidyRate ?? 70.0;
-        const sellerRate = promotion.sellerContributionRate ?? 30.0;
-        const totalRate = platformRate + sellerRate;
-        const normalizedPlatformFraction = totalRate > 0 ? platformRate / totalRate : 0.7;
+        const platformRateDec = TaxMath.toDecimal(promotion.platformSubsidyRate ?? 70.0);
+        const sellerRateDec = TaxMath.toDecimal(promotion.sellerContributionRate ?? 30.0);
+        const totalRateDec = platformRateDec.plus(sellerRateDec);
+        const normalizedPlatformFraction = totalRateDec.gt(0)
+          ? platformRateDec.div(totalRateDec)
+          : TaxMath.toDecimal(0.7);
 
-        let rawPlatformSubsidy = this.round(shippingPromotionDiscount * normalizedPlatformFraction);
+        let rawPlatformSubsidy = TaxMath.multiply(
+          shippingPromotionDiscount,
+          normalizedPlatformFraction
+        );
 
         // Check subsidy limits
         if (promotion.platformSubsidyLimit !== null && promotion.platformSubsidyLimit !== undefined) {
-          rawPlatformSubsidy = Math.min(rawPlatformSubsidy, promotion.platformSubsidyLimit);
+          rawPlatformSubsidy = Math.min(
+            rawPlatformSubsidy,
+            TaxMath.toNumber(promotion.platformSubsidyLimit)
+          );
         }
 
-        let rawSellerContribution = this.round(shippingPromotionDiscount - rawPlatformSubsidy);
+        let rawSellerContribution = TaxMath.subtract(
+          shippingPromotionDiscount,
+          rawPlatformSubsidy
+        );
         if (
           promotion.sellerContributionLimit !== null &&
           promotion.sellerContributionLimit !== undefined
         ) {
-          rawSellerContribution = Math.min(rawSellerContribution, promotion.sellerContributionLimit);
+          rawSellerContribution = Math.min(
+            rawSellerContribution,
+            TaxMath.toNumber(promotion.sellerContributionLimit)
+          );
         }
 
         // Enforce sum invariant exactly
         platformShippingSubsidy = rawPlatformSubsidy;
-        sellerShippingContribution = this.round(shippingPromotionDiscount - platformShippingSubsidy);
+        sellerShippingContribution = TaxMath.subtract(
+          shippingPromotionDiscount,
+          platformShippingSubsidy
+        );
         sellerDeliveryReimbursement = platformShippingSubsidy;
         break;
       }
@@ -191,21 +216,21 @@ export class ShippingFundingEngine {
       }
 
       // Proportional ratio of this seller to total shipping fee
-      const ratio = originalFee / originalShippingAmount;
+      const ratioDec = TaxMath.toDecimal(originalFee).div(originalShippingAmount);
 
       const itemDiscount = isLast
         ? remainingDiscount
-        : Math.min(originalFee, this.round(shippingPromotionDiscount * ratio));
+        : Math.min(originalFee, TaxMath.multiply(shippingPromotionDiscount, ratioDec));
 
       const itemSubsidy = isLast
         ? remainingSubsidy
-        : this.round(platformShippingSubsidy * ratio);
+        : TaxMath.multiply(platformShippingSubsidy, ratioDec);
 
       const itemContribution = isLast
         ? remainingContribution
-        : this.round(sellerShippingContribution * ratio);
+        : TaxMath.multiply(sellerShippingContribution, ratioDec);
 
-      const customerPaid = this.round(originalFee - itemDiscount);
+      const customerPaid = TaxMath.subtract(originalFee, itemDiscount);
 
       allocations.push({
         sellerId: item.sellerId,
@@ -217,9 +242,9 @@ export class ShippingFundingEngine {
         sellerDeliveryReimbursement: itemSubsidy,
       });
 
-      remainingDiscount = this.round(remainingDiscount - itemDiscount);
-      remainingSubsidy = this.round(remainingSubsidy - itemSubsidy);
-      remainingContribution = this.round(remainingContribution - itemContribution);
+      remainingDiscount = TaxMath.subtract(remainingDiscount, itemDiscount);
+      remainingSubsidy = TaxMath.subtract(remainingSubsidy, itemSubsidy);
+      remainingContribution = TaxMath.subtract(remainingContribution, itemContribution);
     }
 
     return allocations;
@@ -283,6 +308,6 @@ export class ShippingFundingEngine {
   }
 
   private static round(val: number): number {
-    return Math.round((val + Number.EPSILON) * 100) / 100;
+    return TaxMath.round(val);
   }
 }

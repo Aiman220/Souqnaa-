@@ -8,6 +8,7 @@ import { prisma } from '../../../database/prisma';
 import { AppError } from '../../../middleware/error.middleware';
 import { ShippingPromotionCostBearer } from '@prisma/client';
 import { FirstOrderShippingConfigDto } from '../first-order-shipping.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export class FirstOrderShippingConfigService {
   private static cachedConfig: FirstOrderShippingConfigDto | null = null;
@@ -59,12 +60,12 @@ export class FirstOrderShippingConfigService {
 
     const dto: FirstOrderShippingConfigDto = {
       enabled: record.enabled,
-      minOrderAmount: record.minOrderAmount,
-      maxDiscount: record.maxDiscount,
+      minOrderAmount: TaxMath.toNumber(record.minOrderAmount),
+      maxDiscount: record.maxDiscount !== null ? TaxMath.toNumber(record.maxDiscount) : null,
       costBearer: record.costBearer,
-      platformSubsidyLimit: record.platformSubsidyLimit,
-      sellerContributionLimit: record.sellerContributionLimit,
-      sharedPlatformPercentage: record.sharedPlatformPercentage ?? 70.0,
+      platformSubsidyLimit: record.platformSubsidyLimit !== null ? TaxMath.toNumber(record.platformSubsidyLimit) : null,
+      sellerContributionLimit: record.sellerContributionLimit !== null ? TaxMath.toNumber(record.sellerContributionLimit) : null,
+      sharedPlatformPercentage: record.sharedPlatformPercentage !== null ? TaxMath.toNumber(record.sharedPlatformPercentage) : 70.0,
       allowedDeliveryMethods: record.allowedDeliveryMethods,
       allowedZones: record.allowedZones,
       allowedSellers: record.allowedSellers,
@@ -72,8 +73,8 @@ export class FirstOrderShippingConfigService {
       endAt: record.endAt ? record.endAt.toISOString() : null,
       usageLimit: record.usageLimit,
       customerLimit: record.customerLimit,
-      platformBudget: record.platformBudget,
-      consumedBudget: record.consumedBudget,
+      platformBudget: record.platformBudget !== null ? TaxMath.toNumber(record.platformBudget) : null,
+      consumedBudget: TaxMath.toNumber(record.consumedBudget),
       requireVerifiedPhone: record.requireVerifiedPhone,
       requireVerifiedEmail: record.requireVerifiedEmail,
       abuseProtectionEnabled: record.abuseProtectionEnabled,
@@ -114,9 +115,9 @@ export class FirstOrderShippingConfigService {
     };
 
     if (params.updates.enabled !== undefined) dataToUpdate.enabled = Boolean(params.updates.enabled);
-    if (params.updates.minOrderAmount !== undefined) dataToUpdate.minOrderAmount = Math.max(0, Number(params.updates.minOrderAmount));
+    if (params.updates.minOrderAmount !== undefined) dataToUpdate.minOrderAmount = TaxMath.nonNegativeExact(params.updates.minOrderAmount);
     if (params.updates.maxDiscount !== undefined) {
-      dataToUpdate.maxDiscount = params.updates.maxDiscount !== null ? Math.max(0, Number(params.updates.maxDiscount)) : null;
+      dataToUpdate.maxDiscount = params.updates.maxDiscount !== null ? TaxMath.nonNegativeExact(params.updates.maxDiscount) : null;
     }
     if (params.updates.costBearer !== undefined) {
       if (!Object.values(ShippingPromotionCostBearer).includes(params.updates.costBearer)) {
@@ -125,13 +126,13 @@ export class FirstOrderShippingConfigService {
       dataToUpdate.costBearer = params.updates.costBearer;
     }
     if (params.updates.platformSubsidyLimit !== undefined) {
-      dataToUpdate.platformSubsidyLimit = params.updates.platformSubsidyLimit !== null ? Math.max(0, Number(params.updates.platformSubsidyLimit)) : null;
+      dataToUpdate.platformSubsidyLimit = params.updates.platformSubsidyLimit !== null ? TaxMath.nonNegativeExact(params.updates.platformSubsidyLimit) : null;
     }
     if (params.updates.sellerContributionLimit !== undefined) {
-      dataToUpdate.sellerContributionLimit = params.updates.sellerContributionLimit !== null ? Math.max(0, Number(params.updates.sellerContributionLimit)) : null;
+      dataToUpdate.sellerContributionLimit = params.updates.sellerContributionLimit !== null ? TaxMath.nonNegativeExact(params.updates.sellerContributionLimit) : null;
     }
     if (params.updates.sharedPlatformPercentage !== undefined) {
-      dataToUpdate.sharedPlatformPercentage = Math.min(100, Math.max(0, Number(params.updates.sharedPlatformPercentage)));
+      dataToUpdate.sharedPlatformPercentage = Math.min(100, TaxMath.nonNegative(params.updates.sharedPlatformPercentage));
     }
     if (params.updates.allowedDeliveryMethods !== undefined) {
       dataToUpdate.allowedDeliveryMethods = params.updates.allowedDeliveryMethods;
@@ -151,7 +152,7 @@ export class FirstOrderShippingConfigService {
       dataToUpdate.customerLimit = Math.max(1, Number(params.updates.customerLimit));
     }
     if (params.updates.platformBudget !== undefined) {
-      dataToUpdate.platformBudget = params.updates.platformBudget !== null ? Math.max(0, Number(params.updates.platformBudget)) : null;
+      dataToUpdate.platformBudget = params.updates.platformBudget !== null ? TaxMath.nonNegativeExact(params.updates.platformBudget) : null;
     }
     if (params.updates.requireVerifiedPhone !== undefined) {
       dataToUpdate.requireVerifiedPhone = Boolean(params.updates.requireVerifiedPhone);
@@ -215,11 +216,12 @@ export class FirstOrderShippingConfigService {
       return { hasBudget: true, remaining: null };
     }
 
-    const remaining = configRecord.platformBudget - configRecord.consumedBudget;
-    if (remaining < subsidyAmount) {
-      return { hasBudget: false, remaining };
+    const remainingDec = TaxMath.subtractExact(configRecord.platformBudget, configRecord.consumedBudget);
+    const subsidyDec = TaxMath.toDecimal(subsidyAmount);
+    if (remainingDec.lt(subsidyDec)) {
+      return { hasBudget: false, remaining: TaxMath.toNumber(remainingDec) };
     }
 
-    return { hasBudget: true, remaining: remaining - subsidyAmount };
+    return { hasBudget: true, remaining: TaxMath.toNumber(remainingDec.minus(subsidyDec)) };
   }
 }

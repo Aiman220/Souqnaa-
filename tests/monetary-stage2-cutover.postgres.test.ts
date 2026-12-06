@@ -79,15 +79,22 @@ async function main() {
     path.resolve(__dirname, '../prisma/migrations/20261201140000_monetary_precision_cutover_stage2/rollback.sql'),
     'utf8'
   );
+  const stage2bSql = fs.readFileSync(
+    path.resolve(__dirname, '../prisma/migrations/20261201150000_monetary_precision_remainder_cutover/migration.sql'),
+    'utf8'
+  );
+  const stage2bRollback = fs.readFileSync(
+    path.resolve(__dirname, '../prisma/migrations/20261201150000_monetary_precision_remainder_cutover/rollback.sql'),
+    'utf8'
+  );
 
-  // Clean slate first
+  // Clean slate first: clear rows and revert any prior NUMERIC state to pre-Stage-1 DOUBLE PRECISION
+  await prisma.$executeRawUnsafe(
+    `TRUNCATE TABLE "Coupon", "TaxRule", "Product", "Store", "WalletLedgerEntry", "WalletAccount", "Order", "User" CASCADE;`
+  );
+  await execSql(stage2bRollback);
   await execSql(stage2Rollback);
   await execSql(stage1Rollback);
-
-  // Clean tables and insert sample exact financial row
-  await prisma.$executeRawUnsafe(
-    `TRUNCATE TABLE "WalletLedgerEntry", "WalletAccount", "Order", "User" CASCADE;`
-  );
   await prisma.$executeRawUnsafe(`
     INSERT INTO "User" (id, email, "passwordHash", "firstName", "lastName", "updatedAt")
     VALUES ('u-st2', 'st2@test.local', 'hash', 'Stage', 'Two', NOW());
@@ -105,9 +112,32 @@ async function main() {
   await execSql(stage1Sql);
   console.log('Applied Stage 1 expand migration cleanly.');
 
-  // Step 2: Apply Stage 2 primary column cutover
+  // Step 2: Apply Stage 2A primary column cutover & Stage 2B remainder cutover
   await execSql(stage2Sql);
-  console.log('Applied Stage 2 cutover migration cleanly.');
+  console.log('Applied Stage 2A cutover migration cleanly.');
+  await execSql(stage2bSql);
+  console.log('Applied Stage 2B remainder cutover migration cleanly.');
+
+  // Verify Stage 2B converted remainder monetary/rate columns while preserving non-financial Floats
+  const stage2bCols: any[] = await prisma.$queryRawUnsafe(`
+    SELECT table_name, column_name, data_type, numeric_precision, numeric_scale
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND (
+        (table_name = 'Product' AND column_name IN ('price', 'weight'))
+        OR (table_name = 'Coupon' AND column_name = 'discountValue')
+        OR (table_name = 'TaxRule' AND column_name = 'rate')
+        OR (table_name = 'Store' AND column_name = 'rating')
+        OR (table_name = 'Address' AND column_name = 'latitude')
+      )
+  `);
+  const findCol = (t: string, c: string) => stage2bCols.find((x) => x.table_name === t && x.column_name === c);
+  assert(findCol('Product', 'price')?.data_type === 'numeric' && Number(findCol('Product', 'price')?.numeric_scale) === 2, 'Stage 2B: Product.price is NUMERIC(24,2)');
+  assert(findCol('Coupon', 'discountValue')?.data_type === 'numeric' && Number(findCol('Coupon', 'discountValue')?.numeric_scale) === 8, 'Stage 2B: Coupon.discountValue is NUMERIC(24,8)');
+  assert(findCol('TaxRule', 'rate')?.data_type === 'numeric' && Number(findCol('TaxRule', 'rate')?.numeric_scale) === 8, 'Stage 2B: TaxRule.rate is NUMERIC(24,8)');
+  assert(findCol('Product', 'weight')?.data_type === 'double precision', 'Preserved Product.weight as DOUBLE PRECISION');
+  assert(findCol('Store', 'rating')?.data_type === 'double precision', 'Preserved Store.rating as DOUBLE PRECISION');
+  assert(findCol('Address', 'latitude')?.data_type === 'double precision', 'Preserved Address.latitude as DOUBLE PRECISION');
 
   // Verify PostgreSQL primary columns are now NUMERIC(24,2) / NUMERIC(12,8)
   const colTypes: any[] = await prisma.$queryRawUnsafe(`
@@ -196,8 +226,9 @@ async function main() {
   assert(strictSerialized.orderTotal === '12500.50', 'Exact string mode serializes primary field as decimal string');
   assert(strictSerialized.commissionRate === '0.1', 'Rate string preserves clean rate representation');
 
-  // Step 3: Verify clean Rollback of Stage 2 + Stage 1 leaves clean DOUBLE PRECISION schema intact
-  await prisma.$executeRawUnsafe(`TRUNCATE TABLE "WalletLedgerEntry", "WalletAccount", "Order", "User" CASCADE;`);
+  // Step 3: Verify clean Rollback of Stage 2B + Stage 2A + Stage 1 leaves clean DOUBLE PRECISION schema intact
+  await prisma.$executeRawUnsafe(`TRUNCATE TABLE "Coupon", "TaxRule", "Product", "Store", "WalletLedgerEntry", "WalletAccount", "Order", "User" CASCADE;`);
+  await execSql(stage2bRollback);
   await execSql(stage2Rollback);
   await execSql(stage1Rollback);
 
@@ -206,6 +237,11 @@ async function main() {
     WHERE table_schema = 'public' AND table_name = 'Order' AND column_name = 'total'
   `);
   assert(rolledBack[0].data_type === 'double precision', 'Stage 2 rollback cleanly restores DOUBLE PRECISION');
+
+  // Re-apply Stage 1 -> Stage 2A -> Stage 2B cleanly so disposable PG17 remains in exact schema.prisma NUMERIC state
+  await execSql(stage1Sql);
+  await execSql(stage2Sql);
+  await execSql(stage2bSql);
 
   console.log('\nALL STAGE 2 CUTOVER & ROLLBACK VERIFICATIONS PASSED.');
 }

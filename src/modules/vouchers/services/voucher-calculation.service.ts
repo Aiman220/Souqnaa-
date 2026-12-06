@@ -9,6 +9,7 @@ import {
 import { VoucherValidationService } from './voucher-validation.service';
 import { VoucherStackingService, StackingGroup } from './voucher-stacking.service';
 import { config } from '../../../config';
+import { TaxMath } from '../../tax/tax.math';
 
 export class VoucherCalculationService {
   /**
@@ -44,9 +45,12 @@ export class VoucherCalculationService {
 
     for (const item of items) {
       // Base price is flashSaleUnitPrice if flash sale active, else unitPrice
-      const effectivePrice = item.isFlashSale && item.flashSaleUnitPrice ? item.flashSaleUnitPrice : item.unitPrice;
-      const itemTotal = effectivePrice * item.quantity;
-      rawSubtotal += itemTotal;
+      const effectivePrice =
+        item.isFlashSale && item.flashSaleUnitPrice
+          ? TaxMath.toNumber(item.flashSaleUnitPrice)
+          : TaxMath.toNumber(item.unitPrice);
+      const itemTotal = TaxMath.multiply(effectivePrice, item.quantity);
+      rawSubtotal = TaxMath.add(rawSubtotal, itemTotal);
 
       const group = sellerMap.get(item.sellerId) || [];
       group.push({ ...item, unitPrice: effectivePrice, totalPrice: itemTotal });
@@ -117,7 +121,9 @@ export class VoucherCalculationService {
 
     // 4. Calculate Seller-specific Vouchers first
     for (const [sellerId, sellerItems] of sellerMap.entries()) {
-      const sellerSubtotal = sellerItems.reduce((sum, it) => sum + it.totalPrice, 0);
+      const sellerSubtotal = TaxMath.toNumber(
+        TaxMath.sumExact(sellerItems.map((it) => it.totalPrice))
+      );
       let sDiscount = 0;
       const sellerVoucher = stackResult.stack.sellerDiscountVouchers.get(sellerId);
 
@@ -125,17 +131,25 @@ export class VoucherCalculationService {
         appliedVouchers.push(sellerVoucher);
         // Filter items matching seller voucher scope (products/categories within this seller)
         const eligibleItems = VoucherValidationService.filterEligibleItems(sellerVoucher, sellerItems);
-        const eligibleSubtotal = eligibleItems.reduce((sum, it) => sum + it.totalPrice, 0);
+        const eligibleSubtotal = TaxMath.toNumber(
+          TaxMath.sumExact(eligibleItems.map((it) => it.totalPrice))
+        );
+        const discountValDec = TaxMath.toDecimal(sellerVoucher.discountValue);
 
         if (sellerVoucher.discountType === 'PERCENTAGE') {
-          sDiscount = (eligibleSubtotal * sellerVoucher.discountValue) / 100;
+          sDiscount = TaxMath.toNumber(
+            TaxMath.toDecimal(eligibleSubtotal).mul(discountValDec).div(100)
+          );
         } else {
           // FIXED
-          sDiscount = Math.min(sellerVoucher.discountValue, eligibleSubtotal);
+          sDiscount = Math.min(TaxMath.toNumber(discountValDec), eligibleSubtotal);
         }
 
-        if (sellerVoucher.maximumDiscount && sDiscount > sellerVoucher.maximumDiscount) {
-          sDiscount = sellerVoucher.maximumDiscount;
+        if (sellerVoucher.maximumDiscount) {
+          const maxDisc = TaxMath.toNumber(sellerVoucher.maximumDiscount);
+          if (maxDisc > 0 && sDiscount > maxDisc) {
+            sDiscount = maxDisc;
+          }
         }
 
         sDiscount = Math.min(sDiscount, eligibleSubtotal);
@@ -147,9 +161,11 @@ export class VoucherCalculationService {
             const it = eligibleItems[i];
             const isLast = i === eligibleItems.length - 1;
             const itemShare = isLast
-              ? sDiscount - allocatedSum
-              : Math.round(((it.totalPrice / eligibleSubtotal) * sDiscount) * 100) / 100;
-            allocatedSum += itemShare;
+              ? TaxMath.nonNegative(TaxMath.subtractExact(sDiscount, allocatedSum))
+              : TaxMath.toNumber(
+                  TaxMath.toDecimal(it.totalPrice).div(eligibleSubtotal).mul(sDiscount)
+                );
+            allocatedSum = TaxMath.add(allocatedSum, itemShare);
 
             allocations.push({
               cartItemId: it.cartItemId,
@@ -162,11 +178,11 @@ export class VoucherCalculationService {
           }
         }
 
-        totalSellerDiscount += sDiscount;
+        totalSellerDiscount = TaxMath.add(totalSellerDiscount, sDiscount);
         if (sellerVoucher.fundingType === 'SELLER') {
-          sellerFunding += sDiscount;
+          sellerFunding = TaxMath.add(sellerFunding, sDiscount);
         } else {
-          platformFunding += sDiscount;
+          platformFunding = TaxMath.add(platformFunding, sDiscount);
         }
       }
 
@@ -178,7 +194,7 @@ export class VoucherCalculationService {
         sellerDiscount: sDiscount,
         platformDiscount: 0,
         sellerVoucher: sellerVoucher || null,
-        netSubtotal: Math.max(0, sellerSubtotal - sDiscount),
+        netSubtotal: TaxMath.nonNegative(TaxMath.subtractExact(sellerSubtotal, sDiscount)),
       };
     }
 
@@ -193,23 +209,37 @@ export class VoucherCalculationService {
       const targetItems = nonFlashEligibleItems.length > 0 ? nonFlashEligibleItems : eligibleItems;
 
       // Base subtotal for platform voucher is price remaining after seller discounts
-      const remainingEligibleSubtotal = targetItems.reduce((sum, it) => {
-        const itemAllocatedSellerDiscount = allocations
-          .filter((a) => a.cartItemId === it.cartItemId && a.fundingType === 'SELLER')
-          .reduce((acc, a) => acc + a.discountAmount, 0);
-        return sum + Math.max(0, it.totalPrice - itemAllocatedSellerDiscount);
-      }, 0);
+      const remainingEligibleSubtotal = TaxMath.toNumber(
+        TaxMath.sumExact(
+          targetItems.map((it) => {
+            const itemAllocatedSellerDiscount = TaxMath.sumExact(
+              allocations
+                .filter((a) => a.cartItemId === it.cartItemId && a.fundingType === 'SELLER')
+                .map((a) => a.discountAmount)
+            );
+            return TaxMath.nonNegativeExact(
+              TaxMath.toDecimal(it.totalPrice).minus(itemAllocatedSellerDiscount)
+            );
+          })
+        )
+      );
 
       let pDiscount = 0;
+      const platformDiscountValDec = TaxMath.toDecimal(platformVoucher.discountValue);
       if (platformVoucher.discountType === 'PERCENTAGE') {
-        pDiscount = (remainingEligibleSubtotal * platformVoucher.discountValue) / 100;
+        pDiscount = TaxMath.toNumber(
+          TaxMath.toDecimal(remainingEligibleSubtotal).mul(platformDiscountValDec).div(100)
+        );
       } else {
         // FIXED
-        pDiscount = Math.min(platformVoucher.discountValue, remainingEligibleSubtotal);
+        pDiscount = Math.min(TaxMath.toNumber(platformDiscountValDec), remainingEligibleSubtotal);
       }
 
-      if (platformVoucher.maximumDiscount && pDiscount > platformVoucher.maximumDiscount) {
-        pDiscount = platformVoucher.maximumDiscount;
+      if (platformVoucher.maximumDiscount) {
+        const maxDisc = TaxMath.toNumber(platformVoucher.maximumDiscount);
+        if (maxDisc > 0 && pDiscount > maxDisc) {
+          pDiscount = maxDisc;
+        }
       }
 
       pDiscount = Math.min(pDiscount, remainingEligibleSubtotal);
@@ -220,11 +250,13 @@ export class VoucherCalculationService {
         for (let i = 0; i < targetItems.length; i++) {
           const it = targetItems[i];
           const isLast = i === targetItems.length - 1;
-          const itemRemaining = Math.max(0, it.totalPrice);
+          const itemRemaining = TaxMath.nonNegative(it.totalPrice);
           const itemShare = isLast
-            ? pDiscount - allocatedSum
-            : Math.round(((itemRemaining / remainingEligibleSubtotal) * pDiscount) * 100) / 100;
-          allocatedSum += itemShare;
+            ? TaxMath.nonNegative(TaxMath.subtractExact(pDiscount, allocatedSum))
+            : TaxMath.toNumber(
+                TaxMath.toDecimal(itemRemaining).div(remainingEligibleSubtotal).mul(pDiscount)
+              );
+          allocatedSum = TaxMath.add(allocatedSum, itemShare);
 
           allocations.push({
             cartItemId: it.cartItemId,
@@ -237,10 +269,12 @@ export class VoucherCalculationService {
 
           // Attribute to seller breakdown
           if (sellerBreakdowns[it.sellerId]) {
-            sellerBreakdowns[it.sellerId].platformDiscount += itemShare;
-            sellerBreakdowns[it.sellerId].netSubtotal = Math.max(
-              0,
-              sellerBreakdowns[it.sellerId].netSubtotal - itemShare
+            sellerBreakdowns[it.sellerId].platformDiscount = TaxMath.add(
+              sellerBreakdowns[it.sellerId].platformDiscount,
+              itemShare
+            );
+            sellerBreakdowns[it.sellerId].netSubtotal = TaxMath.nonNegative(
+              TaxMath.subtractExact(sellerBreakdowns[it.sellerId].netSubtotal, itemShare)
             );
           }
         }
@@ -248,9 +282,9 @@ export class VoucherCalculationService {
 
       totalPlatformDiscount = pDiscount;
       if (platformVoucher.fundingType === 'PLATFORM') {
-        platformFunding += pDiscount;
+        platformFunding = TaxMath.add(platformFunding, pDiscount);
       } else {
-        sellerFunding += pDiscount;
+        sellerFunding = TaxMath.add(sellerFunding, pDiscount);
       }
     }
 
@@ -262,24 +296,27 @@ export class VoucherCalculationService {
         (shippingVoucher.sellerId || shippingVoucher.ownerId);
       const targetSellerId = isSellerScoped ? (shippingVoucher.sellerId || shippingVoucher.ownerId) : null;
 
-      let eligibleShippingFee = shippingFee;
+      let eligibleShippingFee = TaxMath.toNumber(shippingFee);
       if (targetSellerId) {
-        eligibleShippingFee = sellerDeliveryMap.get(targetSellerId) ?? 0;
+        eligibleShippingFee = TaxMath.toNumber(sellerDeliveryMap.get(targetSellerId) ?? 0);
       }
 
       if (eligibleShippingFee > 0) {
         appliedVouchers.push(shippingVoucher);
         let shipDiscount = eligibleShippingFee;
-        if (shippingVoucher.maximumShippingDiscount && shipDiscount > shippingVoucher.maximumShippingDiscount) {
-          shipDiscount = shippingVoucher.maximumShippingDiscount;
+        if (shippingVoucher.maximumShippingDiscount) {
+          const maxShipDisc = TaxMath.toNumber(shippingVoucher.maximumShippingDiscount);
+          if (maxShipDisc > 0 && shipDiscount > maxShipDisc) {
+            shipDiscount = maxShipDisc;
+          }
         }
         totalShippingDiscount = Math.min(shipDiscount, eligibleShippingFee);
 
         const fundingType = (shippingVoucher.fundingType || (isSellerScoped ? 'SELLER' : 'PLATFORM')) as 'PLATFORM' | 'SELLER';
         if (fundingType === 'PLATFORM') {
-          platformFunding += totalShippingDiscount;
+          platformFunding = TaxMath.add(platformFunding, totalShippingDiscount);
         } else {
-          sellerFunding += totalShippingDiscount;
+          sellerFunding = TaxMath.add(sellerFunding, totalShippingDiscount);
         }
 
         // Apportion shipping discount across sellerBreakdowns
@@ -295,12 +332,21 @@ export class VoucherCalculationService {
           for (let i = 0; i < sellerEntries.length; i++) {
             const [sId, breakdown] = sellerEntries[i];
             const isLast = i === sellerEntries.length - 1;
-            const sDelivery = sellerDeliveryMap.get(sId) ?? (shippingFee / sellerEntries.length);
-            const ratio = shippingFee > 0 ? sDelivery / shippingFee : 1 / sellerEntries.length;
+            const sDelivery =
+              sellerDeliveryMap.get(sId) ?? TaxMath.divide(shippingFee, sellerEntries.length);
             const sShipDiscount = isLast
               ? remainingShipDiscount
-              : Math.min(sDelivery, Math.round(totalShippingDiscount * ratio * 100) / 100);
-            remainingShipDiscount = Math.max(0, remainingShipDiscount - sShipDiscount);
+              : Math.min(
+                  sDelivery,
+                  TaxMath.toNumber(
+                    TaxMath.toDecimal(totalShippingDiscount)
+                      .mul(sDelivery)
+                      .div(shippingFee > 0 ? shippingFee : 1)
+                  )
+                );
+            remainingShipDiscount = TaxMath.nonNegative(
+              TaxMath.subtractExact(remainingShipDiscount, sShipDiscount)
+            );
 
             breakdown.shippingDiscount = sShipDiscount;
             breakdown.shippingFundingType = fundingType;
@@ -309,9 +355,13 @@ export class VoucherCalculationService {
       }
     }
 
-    const finalShippingFee = Math.max(0, shippingFee - totalShippingDiscount);
-    const totalDiscount = totalSellerDiscount + totalPlatformDiscount;
-    const finalPayableTotal = Math.max(0, rawSubtotal - totalDiscount + finalShippingFee);
+    const finalShippingFee = TaxMath.nonNegative(
+      TaxMath.subtractExact(shippingFee, totalShippingDiscount)
+    );
+    const totalDiscount = TaxMath.add(totalSellerDiscount, totalPlatformDiscount);
+    const finalPayableTotal = TaxMath.nonNegative(
+      TaxMath.toDecimal(rawSubtotal).minus(totalDiscount).plus(finalShippingFee)
+    );
 
     return {
       currency,

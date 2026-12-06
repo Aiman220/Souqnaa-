@@ -165,7 +165,12 @@ class MockFinancialTx {
       return this.walletAccounts.find((a) => a.userId === args.where.userId || a.id === args.where.id) || null;
     },
     create: async (args: any) => {
-      const rec = { id: `wacc-${Date.now()}-${Math.random()}`, availableBalance: 0, pendingBalance: 0, ...args.data };
+      const rec = {
+        id: `wacc-${Date.now()}-${Math.random()}`,
+        ...args.data,
+        availableBalance: TaxMath.toNumber(args.data?.availableBalance ?? 0),
+        pendingBalance: TaxMath.toNumber(args.data?.pendingBalance ?? 0),
+      };
       this.walletAccounts.push(rec);
       return rec;
     },
@@ -173,9 +178,11 @@ class MockFinancialTx {
       const rec = this.walletAccounts.find((a) => a.id === args.where.id || a.userId === args.where.userId);
       if (!rec) throw new Error('Wallet account not found');
       if (args.data.availableBalance?.increment !== undefined) {
-        rec.availableBalance = parseFloat((rec.availableBalance + args.data.availableBalance.increment).toFixed(2));
-      } else if (typeof args.data.availableBalance === 'number') {
-        rec.availableBalance = args.data.availableBalance;
+        rec.availableBalance = TaxMath.toNumber(
+          TaxMath.addExact(rec.availableBalance, args.data.availableBalance.increment)
+        );
+      } else if (args.data.availableBalance !== undefined) {
+        rec.availableBalance = TaxMath.toNumber(args.data.availableBalance);
       }
       return rec;
     },
@@ -186,7 +193,14 @@ class MockFinancialTx {
       if (this.simulateWalletCreditFailure) {
         throw new Error('Database constraint violation in wallet credit');
       }
-      const rec = { id: `wle-${Date.now()}-${Math.random()}`, createdAt: new Date(), ...args.data };
+      const rec = {
+        id: `wle-${Date.now()}-${Math.random()}`,
+        createdAt: new Date(),
+        ...args.data,
+        amount: TaxMath.toNumber(args.data?.amount ?? 0),
+        balanceBefore: TaxMath.toNumber(args.data?.balanceBefore ?? 0),
+        balanceAfter: TaxMath.toNumber(args.data?.balanceAfter ?? 0),
+      };
       this.walletLedgerEntries.push(rec);
       return rec;
     },

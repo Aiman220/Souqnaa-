@@ -1,8 +1,9 @@
 import { prisma } from '../../database/prisma';
 import { AppError } from '../../middleware/error.middleware';
-import { NotificationType, WishlistAlertType, WishlistAlertStatus } from '@prisma/client';
+import { NotificationType, Prisma, WishlistAlertType, WishlistAlertStatus } from '@prisma/client';
 import { NotificationEventFactory } from '../notifications/events/domain-events';
 import { notificationDispatcher } from '../notifications/services/notification-dispatcher';
+import { TaxMath } from '../tax/tax.math';
 
 export interface WishlistQueryOptions {
   page?: number;
@@ -172,7 +173,7 @@ export class WishlistService {
       // Active Flash Sale check
       const flashSale = flashSaleMap.get(item.productId);
       const isFlashSaleActive = !!flashSale;
-      const flashSalePrice = flashSale ? flashSale.flashSalePrice : null;
+      const flashSalePrice = flashSale ? TaxMath.toDecimal(flashSale.flashSalePrice) : null;
       const flashSaleEndsAt = flashSale ? flashSale.campaign.endAt : null;
       const isFlashSaleExpiringSoon = !!(
         flashSaleEndsAt &&
@@ -180,15 +181,27 @@ export class WishlistService {
         flashSaleEndsAt.getTime() - now.getTime() <= 4 * 60 * 60 * 1000
       );
       const flashSaleDiscountPercentage = flashSale
-        ? Math.round(flashSale.discountValue || ((flashSale.originalPrice - flashSale.flashSalePrice) / flashSale.originalPrice) * 100)
+        ? Math.round(
+            flashSale.discountValue
+              ? TaxMath.toNumber(flashSale.discountValue)
+              : TaxMath.multiply(
+                  TaxMath.divideExact(
+                    TaxMath.subtractExact(flashSale.originalPrice, flashSale.flashSalePrice),
+                    flashSale.originalPrice,
+                    6
+                  ),
+                  100
+                )
+          )
         : null;
 
       // Authoritative current price (taking active flash sale price into account if available)
-      const standardPrice = variant ? variant.price : (product ? product.price : item.addedPrice);
-      const effectivePrice = flashSalePrice !== null && flashSalePrice < standardPrice
+      const standardPrice = TaxMath.toDecimal(variant ? variant.price : (product ? product.price : item.addedPrice));
+      const effectivePrice = flashSalePrice !== null && flashSalePrice.lt(standardPrice)
         ? flashSalePrice
         : standardPrice;
-      const originalPrice = item.addedPrice > 0 ? item.addedPrice : standardPrice;
+      const addedPriceDec = TaxMath.toDecimal(item.addedPrice);
+      const originalPrice = addedPriceDec.gt(0) ? addedPriceDec : standardPrice;
       const compareAtPrice = variant?.compareAtPrice ?? product?.compareAtPrice ?? (flashSale ? flashSale.originalPrice : null);
 
       // Stock status
@@ -211,10 +224,17 @@ export class WishlistService {
       }
 
       // Price-drop calculation
-      const isPriceDropped = (originalPrice > 0 && effectivePrice < originalPrice) || isFlashSaleActive;
-      const priceDropAmount = isPriceDropped ? Math.max(0, originalPrice - effectivePrice) : 0;
-      const priceDropPercentage = isPriceDropped && originalPrice > 0
-        ? Math.round(((originalPrice - effectivePrice) / originalPrice) * 100)
+      const isPriceDropped = (originalPrice.gt(0) && effectivePrice.lt(originalPrice)) || isFlashSaleActive;
+      const priceDropAmount = isPriceDropped
+        ? TaxMath.toNumber(TaxMath.nonNegativeExact(TaxMath.subtractExact(originalPrice, effectivePrice)))
+        : 0;
+      const priceDropPercentage = isPriceDropped && originalPrice.gt(0)
+        ? Math.round(
+            TaxMath.multiply(
+              TaxMath.divideExact(TaxMath.subtractExact(originalPrice, effectivePrice), originalPrice, 6),
+              100
+            )
+          )
         : (flashSaleDiscountPercentage ?? 0);
 
       return {
@@ -223,7 +243,7 @@ export class WishlistService {
         productId: item.productId,
         variantId: item.variantId,
         addedPrice: item.addedPrice,
-        currentPrice: effectivePrice,
+        currentPrice: TaxMath.toNumber(effectivePrice),
         priceCurrency: item.priceCurrency,
         priceDropAlertEnabled: item.priceDropAlertEnabled,
         backInStockAlertEnabled: item.backInStockAlertEnabled,
@@ -241,7 +261,7 @@ export class WishlistService {
         // Flash sale dynamic enrichment
         isFlashSaleActive,
         isFlashSaleExpiringSoon,
-        flashSalePrice,
+        flashSalePrice: flashSalePrice !== null ? TaxMath.toNumber(flashSalePrice) : null,
         flashSaleEndsAt: flashSaleEndsAt ? flashSaleEndsAt.toISOString() : null,
         flashSaleDiscountPercentage,
         product,
@@ -709,7 +729,7 @@ export class WishlistService {
           productId: product.id,
           nameAr: product.nameAr,
           nameEn: product.nameEn,
-          price: variant?.price ?? product.price,
+          price: TaxMath.toNumber(variant?.price ?? product.price),
         });
       } catch (err: any) {
         result.failed.push({
@@ -795,16 +815,17 @@ export class WishlistService {
     for (const item of candidateItems) {
       if (!item.product || !item.product.isActive) continue;
 
-      const currentPrice = item.variant ? item.variant.price : item.product.price;
-      const basePrice = item.addedPrice > 0 ? item.addedPrice : currentPrice;
+      const currentPrice = TaxMath.toDecimal(item.variant ? item.variant.price : item.product.price);
+      const addedPriceDec = TaxMath.toDecimal(item.addedPrice);
+      const basePrice = addedPriceDec.gt(0) ? addedPriceDec : currentPrice;
 
-      if (currentPrice >= basePrice) {
+      if (currentPrice.gte(basePrice)) {
         // Price didn't drop
         continue;
       }
 
-      const dropAmount = basePrice - currentPrice;
-      const dropPercentage = (dropAmount / basePrice) * 100;
+      const dropAmount = TaxMath.subtractExact(basePrice, currentPrice);
+      const dropPercentage = TaxMath.multiply(TaxMath.divideExact(dropAmount, basePrice, 6), 100);
 
       if (dropPercentage < thresholdPercent) {
         // Did not meet configured threshold
@@ -812,7 +833,7 @@ export class WishlistService {
       }
 
       // Check if already notified recently at this price or lower
-      if (item.lastNotifiedPrice !== null && currentPrice >= item.lastNotifiedPrice) {
+      if (item.lastNotifiedPrice !== null && currentPrice.gte(TaxMath.toDecimal(item.lastNotifiedPrice))) {
         continue;
       }
 
@@ -824,7 +845,7 @@ export class WishlistService {
         },
       });
 
-      if (recentAlert && Math.abs((recentAlert.newPrice || 0) - currentPrice) < 0.01) {
+      if (recentAlert && TaxMath.subtractExact(recentAlert.newPrice ?? 0, currentPrice).abs().lt(0.01)) {
         // Deduplicated: identical price alert within cooldown
         continue;
       }
@@ -840,8 +861,8 @@ export class WishlistService {
           wishlistItemId: item.id,
           userId,
           alertType: WishlistAlertType.PRICE_DROP,
-          oldPrice: basePrice,
-          newPrice: currentPrice,
+          oldPrice: TaxMath.toNumber(basePrice),
+          newPrice: TaxMath.toNumber(currentPrice),
           currency,
           threshold: dropPercentage,
           status: WishlistAlertStatus.NOTIFIED,
@@ -867,8 +888,8 @@ export class WishlistService {
           productId: item.productId,
           productNameAr: productName,
           productNameEn: item.product.nameEn || undefined,
-          oldPrice: basePrice,
-          newPrice: currentPrice,
+          oldPrice: TaxMath.toNumber(basePrice),
+          newPrice: TaxMath.toNumber(currentPrice),
         })
       ).catch(() => {});
 
@@ -1085,7 +1106,18 @@ export class WishlistService {
               campaignId: campaign.id,
               campaignTitleAr: `عروض التخفيض السريع تنتهي قريباً (${timeText}) على منتج في مفضلتك: ${productName}`,
               campaignTitleEn: `Flash sale ending soon (${timeText}) on wishlisted product: ${productName}`,
-              discountPercentage: fsItem.discountValue || Math.round(((fsItem.originalPrice - fsItem.flashSalePrice) / fsItem.originalPrice) * 100),
+              discountPercentage: fsItem.discountValue
+                ? TaxMath.toNumber(fsItem.discountValue)
+                : Math.round(
+                    TaxMath.multiply(
+                      TaxMath.divideExact(
+                        TaxMath.subtractExact(fsItem.originalPrice, fsItem.flashSalePrice),
+                        fsItem.originalPrice,
+                        6
+                      ),
+                      100
+                    )
+                  ),
             })
           ).catch(() => {});
 

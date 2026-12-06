@@ -15,6 +15,7 @@ import { RewardsConfigService } from './rewards-config.service';
 import { RewardsLedgerService } from './rewards-ledger.service';
 import { RewardsNotificationService } from './rewards-notification.service';
 import { MembershipBenefitEngine } from '../../membership/membership-benefit.engine';
+import { TaxMath } from '../../tax/tax.math';
 
 export class RewardsEarningService {
   /**
@@ -43,7 +44,7 @@ export class RewardsEarningService {
 
     const rules = await RewardsConfigService.getRules();
 
-    if (subtotal < rules.minPurchaseForReward) {
+    if (TaxMath.toDecimal(subtotal).lt(rules.minPurchaseForReward)) {
       return null;
     }
 
@@ -62,7 +63,7 @@ export class RewardsEarningService {
     }
 
     // 2. Calculate Base Coins
-    let earnedCoins = Math.floor(subtotal * rules.purchaseRewardRate);
+    let earnedCoins = TaxMath.toDecimal(subtotal).mul(rules.purchaseRewardRate).floor().toNumber();
     let fundingSource: RewardFundingSource = RewardFundingSource.PLATFORM;
     let campaignId: string | null = null;
     let multiplier = 1.0;
@@ -104,8 +105,10 @@ export class RewardsEarningService {
     }
 
     if (activeCampaign) {
-      multiplier = activeCampaign.multiplier || 1.0;
-      earnedCoins = Math.floor(earnedCoins * multiplier) + (activeCampaign.bonusCoins || 0);
+      multiplier = activeCampaign.multiplier ? TaxMath.toNumber(activeCampaign.multiplier, 4) : 1.0;
+      earnedCoins =
+        TaxMath.toDecimal(earnedCoins).mul(multiplier).floor().toNumber() +
+        (activeCampaign.bonusCoins || 0);
       campaignId = activeCampaign.id;
       fundingSource = activeCampaign.fundingSource;
       sellerId = activeCampaign.sellerId || sellerId;
@@ -115,8 +118,14 @@ export class RewardsEarningService {
     try {
       const membershipCtx = await MembershipBenefitEngine.getMembershipContext(userId);
       if (membershipCtx && membershipCtx.coinsMultiplier > 1.0) {
-        multiplier *= membershipCtx.coinsMultiplier;
-        earnedCoins = Math.floor(earnedCoins * membershipCtx.coinsMultiplier);
+        multiplier = TaxMath.toNumber(
+          TaxMath.toDecimal(multiplier).mul(membershipCtx.coinsMultiplier),
+          4
+        );
+        earnedCoins = TaxMath.toDecimal(earnedCoins)
+          .mul(membershipCtx.coinsMultiplier)
+          .floor()
+          .toNumber();
       }
     } catch (_) {}
 
@@ -131,19 +140,21 @@ export class RewardsEarningService {
         where: { sellerId },
       });
 
-      if (!budget || !budget.isActive || budget.remainingBudget <= 0) {
+      if (!budget || !budget.isActive || TaxMath.toDecimal(budget.remainingBudget).lte(0)) {
         // Fallback to platform-funded if seller budget depleted
         fundingSource = RewardFundingSource.PLATFORM;
       } else {
-        const estimatedCost = earnedCoins / (rules.redemptionRatio || 100);
-        if (budget.remainingBudget < estimatedCost) {
-          earnedCoins = Math.floor(budget.remainingBudget * rules.redemptionRatio);
+        const ratio = rules.redemptionRatio || 100;
+        const estimatedCostDec = TaxMath.divideExact(earnedCoins, ratio);
+        const remainingBudgetDec = TaxMath.toDecimal(budget.remainingBudget);
+        if (remainingBudgetDec.lt(estimatedCostDec)) {
+          earnedCoins = remainingBudgetDec.mul(ratio).floor().toNumber();
         }
         await prisma.sellerRewardBudget.update({
           where: { sellerId },
           data: {
-            spentBudget: { increment: estimatedCost },
-            remainingBudget: { decrement: estimatedCost },
+            spentBudget: { increment: estimatedCostDec },
+            remainingBudget: { decrement: estimatedCostDec },
           },
         });
       }

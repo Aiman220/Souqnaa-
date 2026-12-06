@@ -68,9 +68,13 @@ export class CommissionEngine {
       });
 
       if (product) {
-        if (product.commissionRate !== null && product.commissionRate !== undefined && product.commissionRate >= 0) {
+        if (
+          product.commissionRate !== null &&
+          product.commissionRate !== undefined &&
+          TaxMath.toDecimal(product.commissionRate).gte(0)
+        ) {
           return {
-            rate: product.commissionRate,
+            rate: TaxMath.toNumber(product.commissionRate, 8),
             commissionType: CommissionType.PRODUCT_BASED,
             source: 'PRODUCT',
             sourceId: product.id,
@@ -92,9 +96,14 @@ export class CommissionEngine {
         select: { id: true, commissionRate: true },
       });
 
-      if (seller && seller.commissionRate !== null && seller.commissionRate !== undefined && seller.commissionRate >= 0) {
+      if (
+        seller &&
+        seller.commissionRate !== null &&
+        seller.commissionRate !== undefined &&
+        TaxMath.toDecimal(seller.commissionRate).gte(0)
+      ) {
         return {
-          rate: seller.commissionRate,
+          rate: TaxMath.toNumber(seller.commissionRate, 8),
           commissionType: CommissionType.SELLER_BASED,
           source: 'SELLER',
           sourceId: seller.id,
@@ -109,9 +118,14 @@ export class CommissionEngine {
         select: { id: true, commissionRate: true },
       });
 
-      if (category && category.commissionRate !== null && category.commissionRate !== undefined && category.commissionRate >= 0) {
+      if (
+        category &&
+        category.commissionRate !== null &&
+        category.commissionRate !== undefined &&
+        TaxMath.toDecimal(category.commissionRate).gte(0)
+      ) {
         return {
-          rate: category.commissionRate,
+          rate: TaxMath.toNumber(category.commissionRate, 8),
           commissionType: CommissionType.CATEGORY_BASED,
           source: 'CATEGORY',
           sourceId: category.id,
@@ -145,8 +159,8 @@ export class CommissionEngine {
     }>;
   }): Promise<CalculatedOrderCommission> {
     const currency = config.marketplace.currency || 'YER';
-    let totalCommissionBase = 0;
-    let totalCommissionAmount = 0;
+    let totalCommissionBase = TaxMath.toDecimal(0);
+    let totalCommissionAmount = TaxMath.toDecimal(0);
     const itemsResult: CalculatedItemCommission[] = [];
 
     for (const item of params.items) {
@@ -156,22 +170,22 @@ export class CommissionEngine {
         categoryId: item.categoryId,
       });
 
-      const lineGross = TaxMath.multiply(item.price, item.quantity);
-      const lineDiscount = item.discount || 0;
+      const lineGross = TaxMath.multiplyExact(item.price, item.quantity);
+      const lineDiscount = TaxMath.toDecimal(item.discount || 0);
       // Commission base is after product-level discounts
-      const commissionBase = Math.max(0, TaxMath.subtract(lineGross, lineDiscount));
-      const commissionAmount = TaxMath.multiply(commissionBase, resolution.rate);
+      const commissionBase = TaxMath.nonNegativeExact(TaxMath.subtractExact(lineGross, lineDiscount));
+      const commissionAmount = TaxMath.multiplyExact(commissionBase, resolution.rate);
 
-      totalCommissionBase = TaxMath.add(totalCommissionBase, commissionBase);
-      totalCommissionAmount = TaxMath.add(totalCommissionAmount, commissionAmount);
+      totalCommissionBase = TaxMath.addExact(totalCommissionBase, commissionBase);
+      totalCommissionAmount = TaxMath.addExact(totalCommissionAmount, commissionAmount);
 
       itemsResult.push({
         orderItemId: item.orderItemId,
         productId: item.productId,
         productName: item.productName,
-        commissionBase,
+        commissionBase: TaxMath.toNumber(commissionBase),
         commissionRate: resolution.rate,
-        commissionAmount,
+        commissionAmount: TaxMath.toNumber(commissionAmount),
         commissionType: resolution.commissionType,
         currency,
       });
@@ -180,8 +194,8 @@ export class CommissionEngine {
     return {
       sellerOrderId: params.sellerOrderId,
       sellerId: params.sellerId,
-      totalCommissionBase,
-      totalCommissionAmount,
+      totalCommissionBase: TaxMath.toNumber(totalCommissionBase),
+      totalCommissionAmount: TaxMath.toNumber(totalCommissionAmount),
       items: itemsResult,
       currency,
     };
@@ -228,18 +242,20 @@ export class CommissionEngine {
       orderNumber: so.order.orderNumber,
       orderDate: so.order.createdAt,
       orderStatus: so.status,
-      grossSales: so.subtotal,
-      discount: Number(so.sellerFundedDiscount || 0),
-      commissionBase: Math.max(0, so.subtotal - Number(so.sellerFundedDiscount || 0)),
-      commissionAmount: so.commissionAmount,
+      grossSales: TaxMath.toNumber(so.subtotal),
+      discount: TaxMath.toNumber(so.sellerFundedDiscount || 0),
+      commissionBase: TaxMath.toNumber(
+        TaxMath.nonNegativeExact(TaxMath.subtractExact(so.subtotal, so.sellerFundedDiscount || 0))
+      ),
+      commissionAmount: TaxMath.toNumber(so.commissionAmount),
       currency: config.marketplace.currency || 'YER',
       items: so.items.map((it) => ({
         id: it.id,
         productId: it.productId,
         productName: it.product?.nameAr || 'منتج',
         quantity: it.quantity,
-        unitPrice: it.unitPrice,
-        totalPrice: it.totalPrice,
+        unitPrice: TaxMath.toNumber(it.unitPrice),
+        totalPrice: TaxMath.toNumber(it.totalPrice),
       })),
     }));
   }

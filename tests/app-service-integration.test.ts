@@ -17,6 +17,7 @@ import { RefundService } from '../src/modules/refunds/services/refund.service';
 import { RefundFundingWaterfallService } from '../src/modules/refunds/services/refund-funding-waterfall.service';
 import { CustomerWalletService } from '../src/modules/wallet/customer-wallet.service';
 import { notificationDispatcher } from '../src/modules/notifications/services/notification-dispatcher';
+import { smtpEmailProvider } from '../src/modules/notifications/providers/email.provider';
 import { NotificationChannel } from '../src/modules/notifications/notification.types';
 import { remoteConfigService } from '../src/modules/remote-config/remote-config.service';
 import {
@@ -30,6 +31,47 @@ import {
   RefundDestination,
   RefundStatus,
 } from '@prisma/client';
+
+// Keep integration notifications deterministic and prevent developer SMTP
+// settings from sending mail to test recipients or external services.
+let unavailableEmailAttempts = 0;
+(smtpEmailProvider as any).send = async () => {
+  unavailableEmailAttempts++;
+  return {
+    success: false,
+    provider: 'TEST_SMTP_UNAVAILABLE',
+    channel: NotificationChannel.EMAIL,
+    error: 'controlled test SMTP provider unavailable',
+  };
+};
+
+const pendingNotificationDispatches = new Set<Promise<unknown>>();
+const notificationDispatchFailures: unknown[] = [];
+const originalDispatch = notificationDispatcher.dispatch.bind(notificationDispatcher);
+(notificationDispatcher as any).dispatch = (event: any) => {
+  const task: Promise<unknown> = originalDispatch(event);
+  pendingNotificationDispatches.add(task);
+  void task.then(
+    () => pendingNotificationDispatches.delete(task),
+    (error) => {
+      notificationDispatchFailures.push(error);
+      pendingNotificationDispatches.delete(task);
+    }
+  );
+  return task;
+};
+
+async function drainNotificationDispatches(): Promise<void> {
+  for (let attempt = 0; pendingNotificationDispatches.size > 0 && attempt < 100; attempt++) {
+    await Promise.allSettled([...pendingNotificationDispatches]);
+  }
+  if (pendingNotificationDispatches.size > 0) {
+    throw new Error(`Notification dispatch did not settle (${pendingNotificationDispatches.size} tasks remain)`);
+  }
+  if (notificationDispatchFailures.length > 0) {
+    throw new AggregateError(notificationDispatchFailures.splice(0), 'Asynchronous notification dispatch failed');
+  }
+}
 
 function assert(condition: boolean, message: string) {
   if (!condition) {
@@ -95,16 +137,33 @@ async function runApplicationServiceSuite() {
 
   let passed = 0;
   let failed = 0;
+  let skipped = 0;
+  const testFilter = process.env.SOUQNA_TEST_FILTER?.trim().toLowerCase();
 
   async function test(name: string, fn: () => Promise<void>) {
+    if (testFilter && !name.toLowerCase().includes(testFilter)) {
+      skipped++;
+      console.log(`--- SKIPPED by SOUQNA_TEST_FILTER: ${name} ---`);
+      return;
+    }
     console.log(`--- Test: ${name} ---`);
+    let failure: unknown;
     try {
       await fn();
-      passed++;
     } catch (err: any) {
+      failure = err;
+    }
+    try {
+      await drainNotificationDispatches();
+    } catch (err: any) {
+      failure ??= err;
+    }
+    if (failure) {
       console.error(`  ✗ FAILED: ${name}`);
-      console.error(err);
+      console.error(failure);
       failed++;
+    } else {
+      passed++;
     }
     console.log('');
   }
@@ -185,8 +244,8 @@ async function runApplicationServiceSuite() {
 
     assert(Boolean(settlement.id), 'Settlement successfully created via SettlementEngine');
     assert(settlement.status === SettlementStatus.PENDING, 'Initial settlement status is PENDING');
-    assert(settlement.netSettlementAmount === 10000, 'Net settlement amount matches order sellerPayout (10,000 YER)');
-    assert(settlement.payableSettlementAmount === 10000, 'Payable amount equals net amount when zero reserve and zero debt');
+    assert(settlement.netSettlementAmount.eq(10000), 'Net settlement amount matches order sellerPayout (10,000 YER)');
+    assert(settlement.payableSettlementAmount.eq(10000), 'Payable amount equals net amount when zero reserve and zero debt');
 
     const items = await prisma.settlementItem.findMany({ where: { settlementId: settlement.id } });
     assert(items.length === 1, 'Exactly 1 SettlementItem created');
@@ -202,7 +261,7 @@ async function runApplicationServiceSuite() {
       periodEnd: new Date(Date.now() + 86400000),
     });
 
-    assert(secondSettlement.netSettlementAmount === 0, 'Candidate order excluded: netSettlementAmount is 0 YER');
+    assert(secondSettlement.netSettlementAmount.eq(0), 'Candidate order excluded: netSettlementAmount is 0 YER');
     assert(secondSettlement.items.length === 0, 'Candidate order excluded: itemsData has length 0');
 
     // Attempting to transition an empty settlement must be rejected
@@ -246,11 +305,11 @@ async function runApplicationServiceSuite() {
     assert(completed.status === SettlementStatus.COMPLETED, 'Transitioned PROCESSING -> COMPLETED');
 
     const bal = await prisma.sellerBalance.findUnique({ where: { sellerId } });
-    assert(bal?.availableBalance === 10000, 'Seller availableBalance credited exactly 10,000 YER');
+    assert(bal?.availableBalance.eq(10000) === true, 'Seller availableBalance credited exactly 10,000 YER');
 
     const txs = await prisma.sellerTransaction.findMany({ where: { sellerBalanceId: bal?.id } });
     assert(txs.length === 1, 'Exactly ONE CREDIT SellerTransaction created for settlement payout');
-    assert(txs[0].amount === 10000, 'Transaction amount equals 10,000 YER');
+    assert(txs[0].amount.eq(10000), 'Transaction amount equals 10,000 YER');
   });
 
   await test('1.4 SettlementEngine rejects duplicate transition on COMPLETED settlement', async () => {
@@ -272,7 +331,7 @@ async function runApplicationServiceSuite() {
 
     assert(threw, 'Duplicate transition on COMPLETED settlement rejected with error');
     const bal = await prisma.sellerBalance.findUnique({ where: { sellerId } });
-    assert(bal?.availableBalance === 10000, 'Seller balance remained exactly 10,000 YER (zero double payment)');
+    assert(bal?.availableBalance.eq(10000) === true, 'Seller balance remained exactly 10,000 YER (zero double payment)');
   });
 
   // =========================================================================
@@ -372,7 +431,7 @@ async function runApplicationServiceSuite() {
     assert(result.fundingSources[0].amount === 4500, 'Deducted exactly 4,500 YER from sellerPayout');
 
     const updatedSo = await prisma.sellerOrder.findUnique({ where: { id: sellerOrderId } });
-    assert(updatedSo?.sellerPayout === 15500, 'SellerOrder sellerPayout reduced from 20,000 to 15,500 YER');
+    assert(updatedSo?.sellerPayout.eq(15500) === true, 'SellerOrder sellerPayout reduced from 20,000 to 15,500 YER');
   });
 
   await test('2.2 RefundFundingWaterfall: Priority 4 routes unbacked liability to SellerOutstanding', async () => {
@@ -417,18 +476,18 @@ async function runApplicationServiceSuite() {
     assert(result.sellerOutstandingCreated === true, 'SellerOutstanding created for unbacked liability');
 
     const updatedSo = await prisma.sellerOrder.findUnique({ where: { id: sellerOrderId } });
-    assert(updatedSo?.sellerPayout === 0, 'SellerOrder sellerPayout exhausted to exactly 0 YER');
+    assert(updatedSo?.sellerPayout.eq(0) === true, 'SellerOrder sellerPayout exhausted to exactly 0 YER');
 
     const openDebts = await prisma.sellerOutstanding.findMany({ where: { sellerId, status: 'OPEN' } });
     assert(openDebts.length === 1, 'Exactly 1 OPEN SellerOutstanding record created');
-    assert(openDebts[0].amount === 2500, 'Outstanding amount is exactly 2,500 YER');
-    assert(openDebts[0].remainingAmount === 2500, 'Outstanding remainingAmount is 2,500 YER');
+    assert(openDebts[0].amount.eq(2500), 'Outstanding amount is exactly 2,500 YER');
+    assert(openDebts[0].remainingAmount.eq(2500), 'Outstanding remainingAmount is 2,500 YER');
 
     const allBals = await prisma.sellerBalance.findMany({ where: { sellerId } });
     console.log('    [DEBUG Test 2.2] allBals:', JSON.stringify(allBals));
     const bal = allBals[0];
-    assert(bal?.availableBalance === 0, 'Seller available balance is 0 (NEVER negative)');
-    assert(bal?.outstandingCommission === 2500, 'SellerBalance outstandingCommission tracked at 2,500 YER');
+    assert(bal?.availableBalance.eq(0) === true, 'Seller available balance is 0 (NEVER negative)');
+    assert(bal?.outstandingCommission.eq(2500) === true, 'SellerBalance outstandingCommission tracked at 2,500 YER');
   });
 
   await test('2.3 CustomerWalletService.creditRefund creates immutable ledger and prevents double-credit', async () => {
@@ -466,7 +525,7 @@ async function runApplicationServiceSuite() {
     });
 
     assert(!res1.alreadyProcessed, 'First credit processed successfully');
-    assert(res1.account.availableBalance === 5000, 'Customer wallet credited 5,000 YER');
+    assert(res1.account.availableBalance.eq(5000), 'Customer wallet credited 5,000 YER');
 
     // Duplicate credit attempt with same refundId
     const res2 = await prisma.$transaction(async (tx) => {
@@ -486,7 +545,7 @@ async function runApplicationServiceSuite() {
     assert(res2.alreadyProcessed === true, 'Duplicate credit attempt detected existing transaction and safely yielded');
 
     const acct = await prisma.walletAccount.findUnique({ where: { userId: customerId } });
-    assert(acct?.availableBalance === 5000, 'Customer available balance remained exactly 5,000 YER (zero double credit)');
+    assert(acct?.availableBalance.eq(5000) === true, 'Customer available balance remained exactly 5,000 YER (zero double credit)');
 
     const ledgers = await prisma.walletLedgerEntry.findMany({ where: { referenceId: refundId } });
     assert(ledgers.length === 1, 'Exactly ONE WalletLedgerEntry exists in database');
@@ -794,7 +853,7 @@ async function runApplicationServiceSuite() {
     });
 
     const so1Initial = await prisma.sellerOrder.findUnique({ where: { id: so1Id } });
-    assert(so1Initial?.sellerPayout === 20700, 'Stage 1: Order 1 seller payout is 20,700 YER');
+    assert(so1Initial?.sellerPayout.eq(20700) === true, 'Stage 1: Order 1 seller payout is 20,700 YER');
 
     // -----------------------------------------------------------------------
     // Stage 2: refund Order 1 in full, using its actual paid amount of 23,000 YER.
@@ -806,7 +865,7 @@ async function runApplicationServiceSuite() {
       reasonText: 'Partial refund for Item 1',
       items: [{ orderItemId: 'oi-lc-1', quantity: 1 }],
     });
-    assert(ref1.requestedAmount === 23000, 'Stage 2: refund amount matches Order 1 paid amount of 23,000 YER');
+    assert(ref1.requestedAmount.eq(23000), 'Stage 2: refund amount matches Order 1 paid amount of 23,000 YER');
 
     await RefundService.adminResolve({
       refundId: ref1.id,
@@ -816,11 +875,11 @@ async function runApplicationServiceSuite() {
     });
 
     const so1AfterRef1 = await prisma.sellerOrder.findUnique({ where: { id: so1Id } });
-    assert(so1AfterRef1?.sellerPayout === 0, 'Stage 2: full refund consumes Order 1 seller proceeds');
+    assert(so1AfterRef1?.sellerPayout.eq(0) === true, 'Stage 2: full refund consumes Order 1 seller proceeds');
     assert(so1AfterRef1?.status === SellerOrderStatus.REFUNDED, 'Stage 2: fully refunded SellerOrder is marked REFUNDED');
 
     const custWal1 = await prisma.walletAccount.findUnique({ where: { userId: customerId } });
-    assert(custWal1?.availableBalance === 23000, 'Stage 2: customer wallet credited exactly 23,000 YER');
+    assert(custWal1?.availableBalance.eq(23000) === true, 'Stage 2: customer wallet credited exactly 23,000 YER');
 
     // -----------------------------------------------------------------------
     // Stage 3: refund a 2,000 YER line from the separate 10,000 YER Order 2.
@@ -832,7 +891,7 @@ async function runApplicationServiceSuite() {
       reasonText: 'Partial refund for Item 2',
       items: [{ orderItemId: 'oi-lc-2', quantity: 1 }],
     });
-    assert(ref2.requestedAmount === 2000, 'Stage 3: refund amount matches the 2,000 YER line on Order 2');
+    assert(ref2.requestedAmount.eq(2000), 'Stage 3: refund amount matches the 2,000 YER line on Order 2');
 
     await RefundService.adminResolve({
       refundId: ref2.id,
@@ -847,17 +906,17 @@ async function runApplicationServiceSuite() {
     // Stage 4: Intermediate Invariant Verification
     // -----------------------------------------------------------------------
     const so1AfterRef2 = await prisma.sellerOrder.findUnique({ where: { id: so1Id } });
-    assert(so1AfterRef2?.sellerPayout === 0, 'Stage 4: fully refunded Order 1 remains at zero seller payout');
+    assert(so1AfterRef2?.sellerPayout.eq(0) === true, 'Stage 4: fully refunded Order 1 remains at zero seller payout');
 
     const balAfterRef2 = await prisma.sellerBalance.findUnique({ where: { sellerId } });
-    assert(balAfterRef2?.availableBalance === 0, 'Stage 4: Seller availableBalance is 0 (NEVER negative)');
-    assert(balAfterRef2?.outstandingCommission === 0, 'Stage 4: no unsupported seller commission liability was created');
+    assert(balAfterRef2?.availableBalance.eq(0) === true, 'Stage 4: Seller availableBalance is 0 (NEVER negative)');
+    assert(balAfterRef2?.outstandingCommission.eq(0) === true, 'Stage 4: no unsupported seller commission liability was created');
 
     const debtsAfterRef2 = await prisma.sellerOutstanding.findMany({ where: { sellerId, status: 'OPEN' } });
     assert(debtsAfterRef2.length === 0, 'Stage 4: fully funded refunds create no seller debt');
 
     const custWal2 = await prisma.walletAccount.findUnique({ where: { userId: customerId } });
-    assert(custWal2?.availableBalance === 25000, 'Stage 4: customer total refunded balance is 25,000 YER');
+    assert(custWal2?.availableBalance.eq(25000) === true, 'Stage 4: customer total refunded balance is 25,000 YER');
 
     // -----------------------------------------------------------------------
     // -----------------------------------------------------------------------
@@ -870,9 +929,9 @@ async function runApplicationServiceSuite() {
       orderIds: [so1Id, so2Id],
     });
 
-    assert(settlement.netSettlementAmount === 7200, 'Stage 6: net settlement amount is 7,200 YER');
-    assert(settlement.debtRecoveredAmount === 0, 'Stage 6: no debt recovery is due');
-    assert(settlement.payableSettlementAmount === 7200, 'Stage 6: payable settlement amount is 7,200 YER');
+    assert(settlement.netSettlementAmount.eq(7200), 'Stage 6: net settlement amount is 7,200 YER');
+    assert(settlement.debtRecoveredAmount.eq(0), 'Stage 6: no debt recovery is due');
+    assert(settlement.payableSettlementAmount.eq(7200), 'Stage 6: payable settlement amount is 7,200 YER');
 
     // -----------------------------------------------------------------------
     // Stage 7: Settlement Completion & Debt Recovery Execution
@@ -890,8 +949,8 @@ async function runApplicationServiceSuite() {
     assert(completedSettlement.status === SettlementStatus.COMPLETED, 'Stage 7: Settlement transitioned to COMPLETED');
 
     const balFinal = await prisma.sellerBalance.findUnique({ where: { sellerId } });
-    assert(balFinal?.outstandingCommission === 0, 'Stage 7: SellerBalance outstandingCommission cleared to 0 YER');
-    assert(balFinal?.availableBalance === 7200, 'Stage 7: SellerBalance availableBalance credited with 7,200 YER');
+    assert(balFinal?.outstandingCommission.eq(0) === true, 'Stage 7: SellerBalance outstandingCommission cleared to 0 YER');
+    assert(balFinal?.availableBalance.eq(7200) === true, 'Stage 7: SellerBalance availableBalance credited with 7,200 YER');
 
     // -----------------------------------------------------------------------
     // Stage 8: Duplicate Settlement Retry Rejection
@@ -906,28 +965,28 @@ async function runApplicationServiceSuite() {
     // -----------------------------------------------------------------------
     const finalSo1 = await prisma.sellerOrder.findUnique({ where: { id: so1Id } });
     const finalSo2 = await prisma.sellerOrder.findUnique({ where: { id: so2Id } });
-    assert(finalSo1?.sellerPayout === 0, 'Entity 1 (SellerOrder 1): Final sellerPayout is 0 YER');
-    assert(finalSo2?.sellerPayout === 7200, 'Entity 1 (SellerOrder 2): Final sellerPayout is 7,200 YER');
-    assert(balFinal?.availableBalance === 7200, 'Entity 2 (SellerBalance): availableBalance is exactly 7,200 YER');
-    assert(balFinal?.outstandingCommission === 0, 'Entity 2 (SellerBalance): outstandingCommission is exactly 0 YER');
+    assert(finalSo1?.sellerPayout.eq(0) === true, 'Entity 1 (SellerOrder 1): Final sellerPayout is 0 YER');
+    assert(finalSo2?.sellerPayout.eq(7200) === true, 'Entity 1 (SellerOrder 2): Final sellerPayout is 7,200 YER');
+    assert(balFinal?.availableBalance.eq(7200) === true, 'Entity 2 (SellerBalance): availableBalance is exactly 7,200 YER');
+    assert(balFinal?.outstandingCommission.eq(0) === true, 'Entity 2 (SellerBalance): outstandingCommission is exactly 0 YER');
 
     const openDebtsFinal = await prisma.sellerOutstanding.findMany({ where: { sellerId, status: 'OPEN' } });
     assert(openDebtsFinal.length === 0, 'Entity 3 (SellerOutstanding): Zero open debts remain');
-    assert(completedSettlement.payableSettlementAmount === 7200, 'Entity 4 (Settlement): Payable amount is 7,200 YER');
-    assert(completedSettlement.debtRecoveredAmount === 0, 'Entity 4 (Settlement): debt recovered is 0 YER');
+    assert(completedSettlement.payableSettlementAmount.eq(7200), 'Entity 4 (Settlement): Payable amount is 7,200 YER');
+    assert(completedSettlement.debtRecoveredAmount.eq(0), 'Entity 4 (Settlement): debt recovered is 0 YER');
 
     const finalItems = await prisma.settlementItem.findMany({ where: { settlementId: completedSettlement.id } });
     assert(finalItems.length === 1 && finalItems[0].sellerOrderId === so2Id, 'Entity 5 (SettlementItem): only Order 2 has positive proceeds to settle');
 
     const finalSellerTxs = await prisma.sellerTransaction.findMany({ where: { sellerBalanceId: balFinal?.id } });
     const creditTx = finalSellerTxs.find((t) => t.type === 'CREDIT');
-    assert(creditTx?.amount === 7200, 'Entity 6 (SellerTransaction): CREDIT payout amount is 7,200 YER');
+    assert(creditTx?.amount.eq(7200) === true, 'Entity 6 (SellerTransaction): CREDIT payout amount is 7,200 YER');
 
     const customerLedgers = await prisma.walletLedgerEntry.findMany({
       where: { walletAccount: { userId: customerId } },
     });
     assert(customerLedgers.length === 2, 'Entity 7 (WalletLedgerEntry): Exactly 2 immutable refund ledger entries');
-    const totalCustomerCredit = customerLedgers.reduce((sum, l) => sum + l.amount, 0);
+    const totalCustomerCredit = customerLedgers.reduce((sum, l) => sum + Number(l.amount), 0);
     assert(totalCustomerCredit === 25000, 'Entity 7 (WalletLedgerEntry): total credited equals 25,000 YER');
 
     const persistedFlow = await prisma.$queryRaw<Array<{
@@ -1183,7 +1242,7 @@ async function runApplicationServiceSuite() {
     assert(secondCreateBlocked, 'Second createRefundRequest rejected after order refundable cap is exhausted');
 
     const custWalCap = await prisma.walletAccount.findUnique({ where: { userId: customerId } });
-    assert(custWalCap?.availableBalance === 8000, `Customer wallet credited exactly paid 8,000 YER (actual: ${custWalCap?.availableBalance})`);
+    assert(custWalCap?.availableBalance.eq(8000) === true, `Customer wallet credited exactly paid 8,000 YER (actual: ${custWalCap?.availableBalance})`);
   });
 
   // -------------------------------------------------------------------------
@@ -1272,7 +1331,7 @@ async function runApplicationServiceSuite() {
     await RefundService.adminResolve({ refundId: ref1.id, adminUserId: adminId, decision: 'APPROVE_FULL', decisionReason: 'Approve partial 1' });
 
     const so1Mid = await prisma.sellerOrder.findUnique({ where: { id: so1Id } });
-    assert(so1Mid?.sellerPayout === 11500 && so1Mid?.status === SellerOrderStatus.DELIVERED, `Partial refund 1 leaves sellerPayout=11,500 and DELIVERED (actual: ${so1Mid?.sellerPayout}, ${so1Mid?.status})`);
+    assert(so1Mid?.sellerPayout.eq(11500) === true && so1Mid?.status === SellerOrderStatus.DELIVERED, `Partial refund 1 leaves sellerPayout=11,500 and DELIVERED (actual: ${so1Mid?.sellerPayout}, ${so1Mid?.status})`);
 
     // Partial refund 2: net 13,000 YER (commission reversal 1,300 -> seller liability 11,700 -> exhausts 11,500 -> 200 SellerOutstanding)
     const ref2 = await RefundService.createRefundRequest({
@@ -1286,10 +1345,10 @@ async function runApplicationServiceSuite() {
     await new Promise((r) => setTimeout(r, 150));
 
     const so1After = await prisma.sellerOrder.findUnique({ where: { id: so1Id } });
-    assert(so1After?.sellerPayout === 0 && so1After?.status === SellerOrderStatus.REFUNDED, 'Partial refund 2 exhausts sellerPayout to 0 and marks SellerOrder REFUNDED');
+    assert(so1After?.sellerPayout.eq(0) === true && so1After?.status === SellerOrderStatus.REFUNDED, 'Partial refund 2 exhausts sellerPayout to 0 and marks SellerOrder REFUNDED');
 
     const debts = await prisma.sellerOutstanding.findMany({ where: { sellerId, status: 'OPEN' } });
-    assert(debts.length === 1 && debts[0].remainingAmount === 200, `Exact 200 YER SellerOutstanding created (actual: ${debts[0]?.remainingAmount})`);
+    assert(debts.length === 1 && debts[0].remainingAmount.eq(200), `Exact 200 YER SellerOutstanding created (actual: ${debts[0]?.remainingAmount})`);
 
     // Order 2: 10,000 YER paid, commission 1,000, sellerPayout 9,000 -> Settlement recovers 200 debt and pays 8,800
     await prisma.order.create({
@@ -1308,7 +1367,7 @@ async function runApplicationServiceSuite() {
       periodEnd: new Date(Date.now() + 86400000),
       orderIds: [so2Id],
     });
-    assert(settlement.netSettlementAmount === 9000 && settlement.debtRecoveredAmount === 200 && settlement.payableSettlementAmount === 8800, 'Settlement recovers 200 debt from 9,000 proceeds -> payable 8,800 YER');
+    assert(settlement.netSettlementAmount.eq(9000) && settlement.debtRecoveredAmount.eq(200) && settlement.payableSettlementAmount.eq(8800), 'Settlement recovers 200 debt from 9,000 proceeds -> payable 8,800 YER');
 
     await SettlementEngine.transitionStatus({ settlementId: settlement.id, targetStatus: SettlementStatus.PROCESSING });
     await SettlementEngine.transitionStatus({ settlementId: settlement.id, targetStatus: SettlementStatus.COMPLETED });
@@ -1316,25 +1375,35 @@ async function runApplicationServiceSuite() {
     const balFinal = await prisma.sellerBalance.findUnique({ where: { sellerId } });
     const custWalFinal = await prisma.walletAccount.findUnique({ where: { userId: customerId } });
     const paidDebt = await prisma.sellerOutstanding.findUnique({ where: { id: debts[0].id } });
-    assert(balFinal?.availableBalance === 8800 && balFinal?.outstandingCommission === 0, 'Seller closes with 8,800 YER availableBalance and 0 debt');
-    assert(paidDebt?.status === 'PAID' && paidDebt?.remainingAmount === 0 && paidDebt?.paidAmount === 200, 'SellerOutstanding marked PAID cleanly');
-    assert(custWalFinal?.availableBalance === 18000, 'Customer wallet credited 18,000 YER (5,000 + 13,000) <= 18,000 Order 1 paid');
+    assert(balFinal?.availableBalance.eq(8800) === true && balFinal?.outstandingCommission.eq(0) === true, 'Seller closes with 8,800 YER availableBalance and 0 debt');
+    assert(paidDebt?.status === 'PAID' && paidDebt?.remainingAmount.eq(0) && paidDebt?.paidAmount.eq(200), 'SellerOutstanding marked PAID cleanly');
+    assert(custWalFinal?.availableBalance.eq(18000) === true, 'Customer wallet credited 18,000 YER (5,000 + 13,000) <= 18,000 Order 1 paid');
+  });
+
+  await test('4.3 Financial records remain persisted when the controlled email provider is unavailable', async () => {
+    assert(unavailableEmailAttempts > 0, 'The financial integration exercised the deterministic unavailable email provider');
+    const balance = await prisma.sellerBalance.findUnique({ where: { sellerId: 'seller-debt-1' } });
+    const customerWallet = await prisma.walletAccount.findUnique({ where: { userId: 'cust-debt-1' } });
+    assert(balance?.availableBalance.eq(8800) === true, 'Seller settlement remains persisted at 8,800 YER');
+    assert(customerWallet?.availableBalance.eq(18000) === true, 'Refund wallet credits remain persisted at 18,000 YER');
   });
 
   console.log('================================================================');
   console.log(`TOTAL APPLICATION SERVICE TESTS: ${passed + failed}`);
   console.log(`PASSED: ${passed}`);
   console.log(`FAILED: ${failed}`);
+  console.log(`SKIPPED: ${skipped}`);
   console.log('================================================================');
 
   await prisma.$disconnect();
 
   if (failed > 0) {
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-runApplicationServiceSuite().catch((err) => {
+runApplicationServiceSuite().catch(async (err) => {
   console.error('Fatal test error:', err);
-  process.exit(1);
+  process.exitCode = 1;
+  await prisma.$disconnect().catch(() => undefined);
 });

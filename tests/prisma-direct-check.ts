@@ -1,17 +1,16 @@
+import { assertIsolatedPostgresTarget, ISOLATED_TEST_DATABASE_URL } from './test-postgres-target';
 import { PrismaClient } from '@prisma/client';
 
 async function main() {
-  const url = 'postgresql://postgres@127.0.0.1:54333/souqnaa_test';
-  console.log(`Connecting PrismaClient to: ${url}`);
-  
   const prisma = new PrismaClient({
     datasources: {
-      db: { url },
+      db: { url: ISOLATED_TEST_DATABASE_URL },
     },
     log: ['info', 'warn', 'error'],
   });
 
   try {
+    await assertIsolatedPostgresTarget(prisma);
     const result: any[] = await prisma.$queryRawUnsafe(`
       SELECT 
         current_database() AS database_name,

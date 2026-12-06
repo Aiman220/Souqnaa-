@@ -104,17 +104,18 @@ export class RefundFundingWaterfallService {
       }),
     ]);
 
-    const availableWalletBalance = Math.max(0, Number(balance?.availableBalance || 0));
+    const availableWalletBalance = TaxMath.toNumber(TaxMath.nonNegativeExact(balance?.availableBalance ?? 0));
 
     // Calculate unsettled net proceeds: sum of (subtotal - commission + delivery) for delivered unsettled orders
-    const unsettledDeliveredProceeds = unsettledOrders.reduce((sum: number, so: any) => {
-      const net = Math.max(0, Number(so.sellerPayout || 0));
-      return TaxMath.add(sum, net);
-    }, 0);
+    const unsettledDeliveredProceeds = TaxMath.toNumber(
+      TaxMath.sumExact(
+        unsettledOrders.map((so: any) => TaxMath.nonNegativeExact(so.sellerPayout ?? 0))
+      )
+    );
 
     // Mature reserves can only be applied if seller has no open disputes
     const matureUndisputedReserves = openDisputes === 0
-      ? matureReserves.reduce((sum: number, r: any) => TaxMath.add(sum, Number(r.amount || 0)), 0)
+      ? TaxMath.toNumber(TaxMath.sumExact(matureReserves.map((r: any) => r.amount ?? 0)))
       : 0;
 
     const totalImmediateSellerFunding = TaxMath.add(
@@ -162,7 +163,7 @@ export class RefundFundingWaterfallService {
       adminUserId,
     } = params;
 
-    const approvedAmount = Math.round(rawApprovedAmount * 100) / 100;
+    const approvedAmount = TaxMath.round(rawApprovedAmount);
 
     // 1. Fetch Seller & calculate commission reversal
     const seller = await tx.seller.findUnique({
@@ -177,11 +178,11 @@ export class RefundFundingWaterfallService {
       throw new AppError('حساب البائع غير موجود', 404);
     }
 
-    const commissionRate = seller.commissionRate ?? 0.10;
+    const commissionRate = seller.commissionRate ?? new Prisma.Decimal('0.10');
     // Platform reverses its commission on refunded amount
-    const commissionReversalAmount = Math.round(approvedAmount * commissionRate * 100) / 100;
+    const commissionReversalAmount = TaxMath.multiply(approvedAmount, commissionRate);
     // Seller net liability for this refund = approvedAmount - commissionReversal
-    const sellerNetLiability = Math.max(0, Math.round((approvedAmount - commissionReversalAmount) * 100) / 100);
+    const sellerNetLiability = TaxMath.nonNegative(TaxMath.subtract(approvedAmount, commissionReversalAmount));
 
     // 2. Lock SellerBalance with SELECT FOR UPDATE to prevent race conditions with withdrawals
     let sellerBalance = seller.balance;
@@ -210,7 +211,7 @@ export class RefundFundingWaterfallService {
     const lockedBalanceRecord = await tx.sellerBalance.findUnique({
       where: { id: sellerBalance.id },
     });
-    const currentAvailable = Math.max(0, Number(lockedBalanceRecord?.availableBalance || 0));
+    const currentAvailable = TaxMath.toNumber(TaxMath.nonNegativeExact(lockedBalanceRecord?.availableBalance ?? 0));
 
     // 3. Evaluate Waterfall Priority Allocation
     let remainingSellerLiabilityToCover = sellerNetLiability;
@@ -235,8 +236,10 @@ export class RefundFundingWaterfallService {
       },
     });
 
-    if (unsettledSuborder && unsettledSuborder.sellerPayout && Number(unsettledSuborder.sellerPayout) > 0 && remainingSellerLiabilityToCover > 0) {
-      const availablePayout = Math.max(0, Number(unsettledSuborder.sellerPayout));
+    const availablePayout = unsettledSuborder?.sellerPayout
+      ? TaxMath.toNumber(TaxMath.nonNegativeExact(unsettledSuborder.sellerPayout))
+      : 0;
+    if (unsettledSuborder && availablePayout > 0 && remainingSellerLiabilityToCover > 0) {
       const payoutToDeduct = Math.min(availablePayout, remainingSellerLiabilityToCover);
       const newPayout = TaxMath.subtract(availablePayout, payoutToDeduct);
 
@@ -261,7 +264,7 @@ export class RefundFundingWaterfallService {
     // Priority 2: Seller Available Wallet Balance
     if (currentAvailable > 0 && remainingSellerLiabilityToCover > 0) {
       const balanceToUse = Math.min(currentAvailable, remainingSellerLiabilityToCover);
-      const newAvailable = Math.round((currentAvailable - balanceToUse) * 100) / 100;
+      const newAvailable = TaxMath.subtract(currentAvailable, balanceToUse);
 
       // Update SellerBalance with atomic decrement
       await tx.sellerBalance.update({
@@ -283,7 +286,7 @@ export class RefundFundingWaterfallService {
       });
 
       sellerFundedAmount = TaxMath.add(sellerFundedAmount, balanceToUse);
-      remainingSellerLiabilityToCover = Math.round((remainingSellerLiabilityToCover - balanceToUse) * 100) / 100;
+      remainingSellerLiabilityToCover = TaxMath.subtract(remainingSellerLiabilityToCover, balanceToUse);
 
       fundingSources.push({
         source: 'AVAILABLE_BALANCE',
@@ -310,7 +313,7 @@ export class RefundFundingWaterfallService {
 
         for (const reserve of matureReserves) {
           if (remainingSellerLiabilityToCover <= 0) break;
-          const reserveAmount = Number(reserve.amount || 0);
+          const reserveAmount = TaxMath.toNumber(reserve.amount ?? 0);
           if (reserveAmount <= 0) continue;
 
           const toUse = Math.min(reserveAmount, remainingSellerLiabilityToCover);
@@ -329,7 +332,7 @@ export class RefundFundingWaterfallService {
             await tx.sellerReserveAllocation.update({
               where: { id: reserve.id },
               data: {
-                amount: Math.round((reserveAmount - toUse) * 100) / 100,
+                amount: TaxMath.subtract(reserveAmount, toUse),
               },
             });
           }
@@ -342,7 +345,7 @@ export class RefundFundingWaterfallService {
           });
 
           sellerFundedAmount = TaxMath.add(sellerFundedAmount, toUse);
-          remainingSellerLiabilityToCover = Math.round((remainingSellerLiabilityToCover - toUse) * 100) / 100;
+          remainingSellerLiabilityToCover = TaxMath.subtract(remainingSellerLiabilityToCover, toUse);
 
           fundingSources.push({
             source: 'MATURE_RESERVE',
@@ -419,7 +422,7 @@ export class RefundFundingWaterfallService {
 
     // Priority 5: Marketplace Protection Funding (if customer refund needs immediate execution)
     // Customer legitimate rights are protected: marketplace funds the shortfall if seller cannot cover it immediately
-    const marketplaceFundedAmount = Math.max(0, Math.round((approvedAmount - sellerFundedAmount) * 100) / 100);
+    const marketplaceFundedAmount = TaxMath.nonNegative(TaxMath.subtract(approvedAmount, sellerFundedAmount));
 
     let requiresMarketplaceEscalation = false;
     let escalationReason: string | undefined;
@@ -555,7 +558,7 @@ export class RefundFundingWaterfallService {
         data: {
           refundRequestId: refundId,
           originalOrderAmount: snapshotContext.total,
-          originalPaidAmount: collectedForSeller.toNumber(),
+          originalPaidAmount: collectedForSeller,
           requestedAmount: approvedAmount,
           approvedAmount,
           commissionAmount: commissionReversalAmount,
@@ -577,7 +580,7 @@ export class RefundFundingWaterfallService {
       refundId,
       approvedAmount,
       sellerId,
-      sellerCommissionRate: commissionRate,
+      sellerCommissionRate: TaxMath.toNumber(commissionRate, 4),
       commissionReversalAmount,
       sellerNetLiability,
       sellerFundedAmount,

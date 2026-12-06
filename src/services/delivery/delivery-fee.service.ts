@@ -8,6 +8,7 @@
 
 import crypto from 'crypto';
 import { prisma } from '../../database/prisma';
+import { TaxMath } from '../../modules/tax/tax.math';
 import { config } from '../../config';
 import { geoService } from '../geo/geo.service';
 import type { GeoCoordinates } from '../geo/providers/map.provider';
@@ -23,6 +24,10 @@ import {
   type ShipmentPartitionResult,
   type TransportClass,
 } from './heavy-delivery.service';
+import {
+  deliveryContextConfigService,
+  type DeliveryContextType,
+} from './delivery-context-config.service';
 import type { FreightBillingUnitCode } from '../units/unit-conversion.service';
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -63,7 +68,10 @@ export interface SellerDeliveryQuote {
 
 export interface DeliveryQuoteResult {
   deliveryAvailable: boolean;
-  reason?: string; // OUTSIDE_DELIVERY_AREA | NO_ROUTE_FOUND | PROVIDER_UNAVAILABLE | ROUTE_NOT_SERVICEABLE | MANUAL_QUOTE_REQUIRED
+  reason?: string; // OUTSIDE_DELIVERY_AREA | NO_ROUTE_FOUND | PROVIDER_UNAVAILABLE | ROUTE_NOT_SERVICEABLE | MANUAL_QUOTE_REQUIRED | NO_SUITABLE_TRANSPORT_AVAILABLE
+  deliveryContext?: DeliveryContextType;
+  configVersion?: number;
+  quoteExpiresAt?: string;
 
   distanceKm: number;
   durationMinutes: number;
@@ -451,8 +459,8 @@ export class DeliveryFeeService {
           zoneId: zone.id,
           zoneName: zone.nameAr || zone.name,
           minDistanceKm: zone.minDistanceKm,
-          baseFee: zone.baseFee,
-          extraFeePerKm: zone.extraFeePerKm,
+          baseFee: TaxMath.toNumber(zone.baseFee),
+          extraFeePerKm: TaxMath.toNumber(zone.extraFeePerKm),
           currency: zone.currency,
         };
       }
@@ -650,20 +658,81 @@ export class DeliveryFeeService {
 
     const isDifferentAreas = Boolean(originAreaId && destAreaId && originAreaId !== destAreaId);
 
+    const contextConfig = await deliveryContextConfigService.getPublishedConfig();
+    const deliveryContext: DeliveryContextType = isDifferentAreas
+      ? 'GOVERNORATE_DELIVERY'
+      : 'CITY_DELIVERY';
+    const ctxConfigVersion = contextConfig.configVersion || 1;
+    const quoteExpiresAt = new Date(
+      Date.now() + (contextConfig.quoteTtlMinutes || 15) * 60 * 1000,
+    ).toISOString();
+    const versionedPricingVersion = `${pricingVersion}-cfg${ctxConfigVersion}`;
+    const contextCacheKey = `${cacheKey}|ctx=${deliveryContext}|cfg=${ctxConfigVersion}`;
+
+    const cachedWithCtx = getCached(contextCacheKey);
+    if (cachedWithCtx) return cachedWithCtx;
+
+    if (deliveryContext === 'CITY_DELIVERY' && !contextConfig.cityDelivery.enabled) {
+      return {
+        deliveryAvailable: false,
+        reason: 'CITY_DELIVERY_DISABLED',
+        deliveryContext,
+        configVersion: ctxConfigVersion,
+        quoteExpiresAt,
+        distanceKm,
+        durationMinutes,
+        zoneId: null,
+        zoneName: 'التوصيل داخل المدينة غير مفعل حالياً',
+        baseFee: 0,
+        extraSellerFee: 0,
+        weightFee: 0,
+        slotFee: 0,
+        expressFee: 0,
+        deliveryDiscount: 0,
+        deliveryFee: 0,
+        currency,
+        pricingVersion: versionedPricingVersion,
+        isExpress,
+      };
+    }
+
+    if (deliveryContext === 'GOVERNORATE_DELIVERY' && !contextConfig.governorateDelivery.enabled) {
+      return {
+        deliveryAvailable: false,
+        reason: 'GOVERNORATE_DELIVERY_DISABLED',
+        deliveryContext,
+        configVersion: ctxConfigVersion,
+        quoteExpiresAt,
+        distanceKm,
+        durationMinutes,
+        zoneId: null,
+        zoneName: 'التوصيل بين المحافظات غير مفعل حالياً',
+        baseFee: 0,
+        extraSellerFee: 0,
+        weightFee: 0,
+        slotFee: 0,
+        expressFee: 0,
+        deliveryDiscount: 0,
+        deliveryFee: 0,
+        currency,
+        pricingVersion: versionedPricingVersion,
+        isExpress,
+        isInterGovernorate: true,
+      };
+    }
+
     // 1.2 Product-Driven Shipment Partitioning & Heavy Cargo Logistics Evaluation (§2 - §6)
-    // Filter out any digital items from heavy cargo and weight evaluation
     const physicalHeavyItems = options.heavyItems && options.heavyItems.length > 0
       ? options.heavyItems.filter(
           (it) => !it.isDigital && it.fulfillmentType !== 'DIGITAL' && it.fulfillmentType !== 'NO_PHYSICAL_DELIVERY',
         )
       : undefined;
 
-    // Check if shipment has mixed products requiring independent calculation (§14, §15 Scenario D)
-    // Standard + Heavy cargo must always split into independent sub-shipments so standard parcel pricing
-    // and heavy vehicle hire never collapse or duplicate each other. Normal + Medium consolidate safely
-    // into SMALL_VEHICLE unless safety compatibility rules forbid sharing.
     if (physicalHeavyItems && physicalHeavyItems.length > 1) {
-      const partition = heavyDeliveryService.partitionShipment(physicalHeavyItems);
+      const partition = heavyDeliveryService.partitionShipment(physicalHeavyItems, {
+        deliveryContext,
+        contextConfig,
+      });
       const hasStandardAndHeavy = partition.heavyItems.length > 0 && partition.standardItems.length > 0;
       if (hasStandardAndHeavy || (partition.hasMixedShipments && !partition.canConsolidate)) {
         if (hasStandardAndHeavy) {
@@ -682,8 +751,14 @@ export class DeliveryFeeService {
           }
         }
 
-        const heavyCargo = heavyDeliveryService.analyzeShipmentCargo(partition.heavyItems);
-        const vehicleMatch = await heavyDeliveryService.matchVehicle(heavyCargo);
+        const heavyCargo = heavyDeliveryService.analyzeShipmentCargo(partition.heavyItems, {
+          deliveryContext,
+          contextConfig,
+        });
+        const vehicleMatch = await heavyDeliveryService.matchVehicle(heavyCargo, {
+          deliveryContext,
+          contextConfig,
+        });
         const heavyPricing = await heavyDeliveryService.calculateHeavyPricing(heavyCargo, vehicleMatch, {
           distanceKm: mixedDistanceKm,
           isInterGovernorate: isDifferentAreas,
@@ -770,6 +845,9 @@ export class DeliveryFeeService {
         const mixedResult: DeliveryQuoteResult = {
           deliveryAvailable: standardResult.deliveryAvailable && !heavyPricing.requiresManualQuote,
           reason: heavyPricing.requiresManualQuote ? (heavyPricing.quoteReason || 'MANUAL_QUOTE_REQUIRED') : standardResult.reason,
+          deliveryContext,
+          configVersion: ctxConfigVersion,
+          quoteExpiresAt,
           distanceKm,
           durationMinutes: Math.max(standardResult.durationMinutes, isDifferentAreas ? Math.round((distanceKm / 45) * 60) + 15 : durationMinutes),
           zoneId: standardResult.zoneId,
@@ -785,7 +863,7 @@ export class DeliveryFeeService {
           discountFundedBy,
           deliveryFee: totalMixedFee,
           currency,
-          pricingVersion,
+          pricingVersion: versionedPricingVersion,
           isExpress: standardResult.isExpress,
           isHeavyDelivery: true,
           isInterGovernorate: isDifferentAreas,
@@ -818,35 +896,42 @@ export class DeliveryFeeService {
           freightBillingCharge: heavyPricing.freightBillingCharge,
         };
 
-        setCached(cacheKey, mixedResult);
+        setCached(contextCacheKey, mixedResult);
         return mixedResult;
-        } else if (partition.normalItems.length > 0 && partition.mediumItems.length > 0) {
-          // Normal and Medium products incompatible -> split into motorcycle + small vehicle sub-shipments!
-          const normalResult = await this.calculateFee(
+        } else {
+          // Incompatible items (e.g. hazardous vs food, or normal vs medium incompatible): split into separate sub-shipments
+          const groupAItems = partition.normalItems.length > 0 && partition.mediumItems.length > 0
+            ? partition.normalItems
+            : [physicalHeavyItems[0]];
+          const groupBItems = partition.normalItems.length > 0 && partition.mediumItems.length > 0
+            ? partition.mediumItems
+            : physicalHeavyItems.slice(1);
+
+          const groupAResult = await this.calculateFee(
             sellerLat, sellerLng,
             customerLat, customerLng,
             {
               ...options,
-              heavyItems: partition.normalItems,
-              weightKg: partition.normalItems.reduce((s, it) => s + ((it.weightKg || it.packageWeightKg || 0) * (it.quantity || 1)), 0),
+              heavyItems: groupAItems,
+              weightKg: groupAItems.reduce((s, it) => s + ((it.weightKg || it.packageWeightKg || 0) * (it.quantity || 1)), 0),
             }
           );
-          const mediumResult = await this.calculateFee(
+          const groupBResult = await this.calculateFee(
             sellerLat, sellerLng,
             customerLat, customerLng,
             {
               ...options,
-              heavyItems: partition.mediumItems,
-              weightKg: partition.mediumItems.reduce((s, it) => s + ((it.weightKg || it.packageWeightKg || 0) * (it.quantity || 1)), 0),
+              heavyItems: groupBItems,
+              weightKg: groupBItems.reduce((s, it) => s + ((it.weightKg || it.packageWeightKg || 0) * (it.quantity || 1)), 0),
             }
           );
 
-          const normalSubShipment: DeliverySubShipment = {
-            id: `sub_norm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            shipmentType: 'STANDARD',
-            titleAr: 'شحنة دراجة نارية (منتجات عادية وخفيفة)',
-            titleEn: 'Motorcycle Shipment (Normal Items)',
-            items: partition.normalItems.map((it) => ({
+          const subA: DeliverySubShipment = {
+            id: `sub_grpA_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            shipmentType: groupAResult.isHeavyDelivery ? 'HEAVY' : 'STANDARD',
+            titleAr: groupAResult.vehicleClassNameAr || 'شحنة مستقلة أ',
+            titleEn: groupAResult.vehicleClassNameEn || 'Separate Shipment A',
+            items: groupAItems.map((it) => ({
               productId: it.productId,
               name: it.name,
               quantity: it.quantity,
@@ -854,26 +939,26 @@ export class DeliveryFeeService {
               sellingUnit: it.sellingUnit || undefined,
               isDigital: false,
             })),
-            totalWeightKg: partition.normalItems.reduce((s, it) => s + ((it.weightKg || it.packageWeightKg || 0) * (it.quantity || 1)), 0),
-            deliveryFee: normalResult.deliveryFee,
-            baseFee: normalResult.baseFee,
-            distanceCharge: normalResult.extraSellerFee,
-            handlingFee: normalResult.weightFee,
-            deliveryMode: 'STANDARD_PARCEL',
-            vehicleCode: 'MOTORCYCLE',
-            vehicleNameAr: 'دراجة نارية',
-            vehicleNameEn: 'Motorcycle Delivery',
-            allowedDeliveryMethods: normalResult.allowedDeliveryMethods || [
+            totalWeightKg: groupAItems.reduce((s, it) => s + ((it.weightKg || it.packageWeightKg || 0) * (it.quantity || 1)), 0),
+            deliveryFee: groupAResult.deliveryFee,
+            baseFee: groupAResult.baseFee,
+            distanceCharge: groupAResult.extraSellerFee,
+            handlingFee: groupAResult.weightFee,
+            deliveryMode: groupAResult.deliveryMode || 'STANDARD_PARCEL',
+            vehicleCode: groupAResult.vehicleClass || 'MOTORCYCLE',
+            vehicleNameAr: groupAResult.vehicleClassNameAr || 'دراجة نارية',
+            vehicleNameEn: groupAResult.vehicleClassNameEn || 'Motorcycle Delivery',
+            allowedDeliveryMethods: groupAResult.allowedDeliveryMethods || [
               { code: 'standard', nameAr: 'توصيل عادي', nameEn: 'Standard Delivery', surcharge: 0, isAvailable: true },
             ],
           };
 
-          const mediumSubShipment: DeliverySubShipment = {
-            id: `sub_med_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          const subB: DeliverySubShipment = {
+            id: `sub_grpB_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             shipmentType: 'HEAVY',
-            titleAr: 'شحنة مركبة صغيرة / فان (منتجات متوسطة)',
-            titleEn: 'Small Vehicle Shipment (Medium Items)',
-            items: partition.mediumItems.map((it) => ({
+            titleAr: groupBResult.vehicleClassNameAr || 'شحنة مستقلة ب',
+            titleEn: groupBResult.vehicleClassNameEn || 'Separate Shipment B',
+            items: groupBItems.map((it) => ({
               productId: it.productId,
               name: it.name,
               quantity: it.quantity,
@@ -881,57 +966,60 @@ export class DeliveryFeeService {
               sellingUnit: it.sellingUnit || undefined,
               isDigital: false,
             })),
-            totalWeightKg: partition.mediumItems.reduce((s, it) => s + ((it.weightKg || it.packageWeightKg || 0) * (it.quantity || 1)), 0),
-            deliveryFee: mediumResult.deliveryFee,
-            baseFee: mediumResult.baseFee,
-            distanceCharge: mediumResult.extraSellerFee,
-            handlingFee: mediumResult.weightFee,
-            deliveryMode: mediumResult.deliveryMode || 'STANDARD_PARCEL',
-            vehicleCode: 'SMALL_VEHICLE',
-            vehicleNameAr: 'مركبة صغيرة / فان',
-            vehicleNameEn: 'Small Delivery Vehicle',
-            allowedDeliveryMethods: mediumResult.allowedDeliveryMethods || [
+            totalWeightKg: groupBItems.reduce((s, it) => s + ((it.weightKg || it.packageWeightKg || 0) * (it.quantity || 1)), 0),
+            deliveryFee: groupBResult.deliveryFee,
+            baseFee: groupBResult.baseFee,
+            distanceCharge: groupBResult.extraSellerFee,
+            handlingFee: groupBResult.weightFee,
+            deliveryMode: groupBResult.deliveryMode || 'STANDARD_PARCEL',
+            vehicleCode: groupBResult.vehicleClass || 'SMALL_VEHICLE',
+            vehicleNameAr: groupBResult.vehicleClassNameAr || 'مركبة صغيرة / فان',
+            vehicleNameEn: groupBResult.vehicleClassNameEn || 'Small Delivery Vehicle',
+            allowedDeliveryMethods: groupBResult.allowedDeliveryMethods || [
               { code: 'small_vehicle', nameAr: 'توصيل مركبة صغيرة', nameEn: 'Small Vehicle Delivery', surcharge: 0, isAvailable: true },
             ],
           };
 
-          const totalMixedFee = normalResult.deliveryFee + mediumResult.deliveryFee;
+          const totalMixedFee = groupAResult.deliveryFee + groupBResult.deliveryFee;
           const mixedResult: DeliveryQuoteResult = {
-            deliveryAvailable: normalResult.deliveryAvailable && mediumResult.deliveryAvailable,
-            reason: normalResult.reason || mediumResult.reason,
+            deliveryAvailable: groupAResult.deliveryAvailable && groupBResult.deliveryAvailable,
+            reason: groupAResult.reason || groupBResult.reason,
+            deliveryContext,
+            configVersion: ctxConfigVersion,
+            quoteExpiresAt,
             distanceKm,
-            durationMinutes: Math.max(normalResult.durationMinutes, mediumResult.durationMinutes),
-            zoneId: normalResult.zoneId,
-            zoneName: `${normalSubShipment.titleAr} + ${mediumSubShipment.titleAr}`,
-            baseFee: normalResult.baseFee + mediumResult.baseFee,
-            extraSellerFee: normalResult.extraSellerFee + mediumResult.extraSellerFee,
-            weightFee: normalResult.weightFee + mediumResult.weightFee,
-            slotFee: normalResult.slotFee,
-            expressFee: normalResult.expressFee,
-            deliveryDiscount: normalResult.deliveryDiscount + mediumResult.deliveryDiscount,
+            durationMinutes: Math.max(groupAResult.durationMinutes, groupBResult.durationMinutes),
+            zoneId: groupAResult.zoneId,
+            zoneName: `${subA.titleAr} + ${subB.titleAr}`,
+            baseFee: groupAResult.baseFee + groupBResult.baseFee,
+            extraSellerFee: groupAResult.extraSellerFee + groupBResult.extraSellerFee,
+            weightFee: groupAResult.weightFee + groupBResult.weightFee,
+            slotFee: groupAResult.slotFee,
+            expressFee: groupAResult.expressFee,
+            deliveryDiscount: groupAResult.deliveryDiscount + groupBResult.deliveryDiscount,
             discountFundedBy,
             deliveryFee: totalMixedFee,
             currency,
-            pricingVersion,
+            pricingVersion: versionedPricingVersion,
             isExpress: false,
             isInterGovernorate: isDifferentAreas,
             deliveryMode: 'STANDARD_PARCEL',
             transportClass: 'MEDIUM',
-            vehicleClass: 'SMALL_VEHICLE',
-            vehicleClassNameAr: 'مركبة صغيرة + دراجة نارية (شحنات منفصلة)',
-            vehicleClassNameEn: 'Small Vehicle + Motorcycle (Separate Shipments)',
+            vehicleClass: groupBResult.vehicleClass || 'SMALL_VEHICLE',
+            vehicleClassNameAr: `${subA.titleAr} + ${subB.titleAr} (شحنات منفصلة)`,
+            vehicleClassNameEn: 'Separate Incompatible Shipments',
             tripsCount: 2,
-            utilizationPercent: Math.max(normalResult.utilizationPercent || 0, mediumResult.utilizationPercent || 0),
-            fixedHireCost: normalResult.baseFee + mediumResult.baseFee,
-            productHandlingCost: (normalResult.weightFee || 0) + (mediumResult.weightFee || 0),
+            utilizationPercent: Math.max(groupAResult.utilizationPercent || 0, groupBResult.utilizationPercent || 0),
+            fixedHireCost: groupAResult.baseFee + groupBResult.baseFee,
+            productHandlingCost: (groupAResult.weightFee || 0) + (groupBResult.weightFee || 0),
             originalDeliveryFee: totalMixedFee,
             adjustedDeliveryFee: totalMixedFee,
             deliveryFeeRefundAmount: 0,
             hasMixedShipments: true,
-            subShipments: [normalSubShipment, mediumSubShipment],
+            subShipments: [subA, subB],
           };
 
-          setCached(cacheKey, mixedResult);
+          setCached(contextCacheKey, mixedResult);
           return mixedResult;
         }
       }
@@ -942,17 +1030,29 @@ export class DeliveryFeeService {
       : [
           {
             quantity: 1,
-            weightKg: options.weightKg || 0,
-            lengthCm: options.lengthCm || 0,
-            widthCm: options.widthCm || 0,
-            heightCm: options.heightCm || 0,
+            weightKg: options.weightKg || 1,
+            lengthCm: options.lengthCm || 10,
+            widthCm: options.widthCm || 10,
+            heightCm: options.heightCm || 10,
             isSpecialHandling: options.isSpecialHandling,
           },
         ];
 
-    const cargo = heavyDeliveryService.analyzeShipmentCargo(itemsToAnalyze);
+    const cargo = heavyDeliveryService.analyzeShipmentCargo(itemsToAnalyze, {
+      deliveryContext,
+      contextConfig,
+    });
 
-    if (cargo.isHeavyOrBulky || cargo.transportClass === 'MEDIUM' || itemsToAnalyze.some((it) => it.transportClass === 'MEDIUM' || it.sellerRequiresVehicle === 'SMALL_VEHICLE')) {
+    const isMotorcycleUnavailableInCity =
+      deliveryContext === 'CITY_DELIVERY' &&
+      contextConfig.cityDelivery.vehicleCapacities?.MOTORCYCLE?.isAvailable === false;
+
+    if (
+      cargo.isHeavyOrBulky ||
+      cargo.transportClass === 'MEDIUM' ||
+      isMotorcycleUnavailableInCity ||
+      itemsToAnalyze.some((it) => it.transportClass === 'MEDIUM' || it.sellerRequiresVehicle === 'SMALL_VEHICLE')
+    ) {
       let routeObj: any = null;
       let effectiveDistanceKm = distanceKm;
       if (isDifferentAreas && originAreaId && destAreaId) {
@@ -967,7 +1067,43 @@ export class DeliveryFeeService {
         }
       }
 
-      const vehicleMatch = await heavyDeliveryService.matchVehicle(cargo);
+      // Check route-level heavy_transport availability for inter-governorate
+      if (isDifferentAreas && routeObj) {
+        const heavyMethodRule = routeObj.routeMethods?.find?.(
+          (rm: any) => rm.methodCode === 'heavy_transport',
+        );
+        if (heavyMethodRule && heavyMethodRule.isAvailable === false) {
+          return {
+            deliveryAvailable: false,
+            reason: 'ROUTE_HEAVY_TRANSPORT_UNAVAILABLE',
+            deliveryContext,
+            configVersion: ctxConfigVersion,
+            quoteExpiresAt,
+            distanceKm: effectiveDistanceKm,
+            durationMinutes,
+            zoneId: null,
+            zoneName: routeObj.nameAr || 'النقل الثقيل غير متاح لهذا المسار',
+            baseFee: 0,
+            extraSellerFee: 0,
+            weightFee: 0,
+            slotFee: 0,
+            expressFee: 0,
+            deliveryDiscount: 0,
+            deliveryFee: 0,
+            currency,
+            pricingVersion: versionedPricingVersion,
+            isExpress: false,
+            isInterGovernorate: true,
+            routeId: routeObj.id,
+            routeKey: routeObj.routeKey,
+          };
+        }
+      }
+
+      const vehicleMatch = await heavyDeliveryService.matchVehicle(cargo, {
+        deliveryContext,
+        contextConfig,
+      });
       const heavyPricing = await heavyDeliveryService.calculateHeavyPricing(cargo, vehicleMatch, {
         distanceKm: effectiveDistanceKm,
         isInterGovernorate: isDifferentAreas,
@@ -1095,8 +1231,13 @@ export class DeliveryFeeService {
       };
 
       const heavyResult: DeliveryQuoteResult = {
-        deliveryAvailable: !heavyPricing.requiresManualQuote,
-        reason: heavyPricing.requiresManualQuote ? (heavyPricing.quoteReason || 'MANUAL_QUOTE_REQUIRED') : undefined,
+        deliveryAvailable: !heavyPricing.requiresManualQuote && Boolean(vehicleMatch.matchedVehicle),
+        reason: !vehicleMatch.matchedVehicle
+          ? (vehicleMatch.reason || heavyPricing.quoteReason || 'NO_SUITABLE_TRANSPORT_AVAILABLE')
+          : (heavyPricing.requiresManualQuote ? (heavyPricing.quoteReason || 'MANUAL_QUOTE_REQUIRED') : undefined),
+        deliveryContext,
+        configVersion: ctxConfigVersion,
+        quoteExpiresAt,
         distanceKm: effectiveDistanceKm,
         durationMinutes: isDifferentAreas ? Math.round((effectiveDistanceKm / 45) * 60) + 15 : durationMinutes,
         zoneId: null,
@@ -1113,7 +1254,7 @@ export class DeliveryFeeService {
         discountFundedBy,
         deliveryFee: finalVehicleDeliveryFee,
         currency,
-        pricingVersion,
+        pricingVersion: versionedPricingVersion,
         isExpress: isActuallyHeavy ? false : effectiveMediumIsExpress,
         isInterGovernorate: isDifferentAreas,
         routeId: isDifferentAreas ? (heavyPricing.routeId || routeObj?.id) : undefined,
@@ -1150,7 +1291,7 @@ export class DeliveryFeeService {
         freightBillingCharge: heavyPricing.freightBillingCharge,
       };
 
-      setCached(cacheKey, heavyResult);
+      setCached(contextCacheKey, heavyResult);
       return heavyResult;
     }
 
@@ -1228,6 +1369,9 @@ export class DeliveryFeeService {
 
         const result: DeliveryQuoteResult = {
           deliveryAvailable: true,
+          deliveryContext: 'GOVERNORATE_DELIVERY',
+          configVersion: ctxConfigVersion,
+          quoteExpiresAt,
           distanceKm: interPricing.roadDistanceKm,
           durationMinutes: Math.round((interPricing.roadDistanceKm / 45) * 60) + 15,
           zoneId: null,
@@ -1241,7 +1385,7 @@ export class DeliveryFeeService {
           discountFundedBy,
           deliveryFee: interTotalFee,
           currency,
-          pricingVersion: interPricing.pricingVersion,
+          pricingVersion: `${interPricing.pricingVersion}-cfg${ctxConfigVersion}`,
           isExpress,
           isInterGovernorate: true,
           routeId: interPricing.routeId,
@@ -1268,11 +1412,20 @@ export class DeliveryFeeService {
           expressSupported: interPricing.expressSupported,
           expressSurcharge: interPricing.expressSurcharge,
           transportClass: 'NORMAL',
-          vehicleClass: 'MOTORCYCLE',
+          vehicleClass: contextConfig.governorateDelivery.allowMotorcycleForInterGovernorate
+            ? 'MOTORCYCLE'
+            : 'INTERCITY_PARCEL',
           vehicleClassNameAr: 'طرد عادي بين المحافظات',
           vehicleClassNameEn: 'Inter-Governorate Standard Parcel',
           tripsCount: 1,
-          utilizationPercent: Math.min(100, Math.round(((interPricing.actualWeightKg || 1) / 30.0) * 1000) / 10),
+          utilizationPercent: Math.min(
+            100,
+            Math.round(
+              ((interPricing.actualWeightKg || 1) /
+                (contextConfig.governorateDelivery.normalLimits.maxWeightKg || 30.0)) *
+                1000,
+            ) / 10,
+          ),
           fixedHireCost: interPricing.routeBaseFee,
           productHandlingCost: (interPricing.weightSurcharge || 0) + (interPricing.oversizedSurcharge || 0) + (interPricing.specialHandlingCharge || 0),
           originalDeliveryFee: interTotalFee,
@@ -1282,7 +1435,7 @@ export class DeliveryFeeService {
           subShipments: [stdSubShipment],
         };
 
-        setCached(cacheKey, result);
+        setCached(contextCacheKey, result);
         return result;
       } catch (err: any) {
         return {
@@ -1363,20 +1516,24 @@ export class DeliveryFeeService {
       distanceCharge = Math.round(extraKm * zone.extraFeePerKm);
     }
 
-    // 5. Weight/size fee
+    // 5. Weight/size fee (respects both explicit weightFeePerKg and configured city context weight adjustment)
+    const cityPricing = contextConfig.cityDelivery.pricingRules;
     let effectiveWeightKg = weightKg;
     if (options.heavyItems && options.heavyItems.length > 0) {
       const physicalItems = options.heavyItems.filter((it) => !it.isDigital);
       effectiveWeightKg = physicalItems.reduce((sum, it) => sum + ((it.weightKg || it.packageWeightKg || 0) * (it.quantity || 1)), 0);
     }
-    const weightFee = Math.round(effectiveWeightKg * weightFeePerKg);
+    const effectiveWeightRate = weightFeePerKg > 0 ? weightFeePerKg : (cityPricing.extraWeightFeePerKg || 0);
+    const weightThreshold = weightFeePerKg > 0 ? 0 : (cityPricing.weightAdjustmentThresholdKg ?? 0);
+    const chargeableExtraWeightKg = Math.max(0, effectiveWeightKg - weightThreshold);
+    const weightFee = Math.round(chargeableExtraWeightKg * effectiveWeightRate);
 
     // 6. Express fee (§19)
     const expressFee = (isExpress && settings.expressEnabled) ? settings.expressFeeFixed : 0;
 
     // 7. Special handling & remote area charges (if applicable)
-    const specialHandlingCharge = options.isSpecialHandling ? 500 : 0;
-    const remoteAreaCharge = options.isRemoteArea ? 500 : 0;
+    const specialHandlingCharge = options.isSpecialHandling ? (cityPricing.specialHandlingFee ?? 500) : 0;
+    const remoteAreaCharge = options.isRemoteArea ? (cityPricing.remoteAreaFee ?? 500) : 0;
 
     // 8. Raw Subtotal before discounts
     let rawCityFee =
@@ -1432,6 +1589,9 @@ export class DeliveryFeeService {
 
     const result: DeliveryQuoteResult = {
       deliveryAvailable: true,
+      deliveryContext: 'CITY_DELIVERY',
+      configVersion: ctxConfigVersion,
+      quoteExpiresAt,
       distanceKm,
       durationMinutes,
       zoneId: zone.zoneId,
@@ -1448,14 +1608,21 @@ export class DeliveryFeeService {
       ...(discountFundedBy ? { discountFundedBy } : {}),
       deliveryFee,
       currency: zone.currency || currency,
-      pricingVersion,
+      pricingVersion: versionedPricingVersion,
       isExpress,
       transportClass: 'NORMAL',
       vehicleClass: 'MOTORCYCLE',
       vehicleClassNameAr: 'دراجة نارية (طرود عادية)',
       vehicleClassNameEn: 'Motorcycle Delivery',
       tripsCount: 1,
-      utilizationPercent: Math.min(100, Math.round(((effectiveWeightKg || 1) / 15.0) * 1000) / 10),
+      utilizationPercent: Math.min(
+        100,
+        Math.round(
+          ((effectiveWeightKg || 1) /
+            (contextConfig.cityDelivery.normalLimits.maxWeightKg || 15.0)) *
+            1000,
+        ) / 10,
+      ),
       fixedHireCost: baseFee,
       productHandlingCost: weightFee + specialHandlingCharge,
       originalDeliveryFee: deliveryFee,
@@ -1465,7 +1632,7 @@ export class DeliveryFeeService {
       subShipments: [stdSubShipment],
     };
 
-    setCached(cacheKey, result);
+    setCached(contextCacheKey, result);
     return result;
   }
 
@@ -1539,8 +1706,24 @@ export class DeliveryFeeService {
         currency: config.marketplace.currency,
       } as any;
     }
-    this._settingsCache = { data: settings, expiresAt: Date.now() + 60_000 };
-    return settings!;
+    const normalizedSettings = {
+      ...settings!,
+      expressFeeFixed: TaxMath.toNumber((settings as any).expressFeeFixed ?? config.marketplace.expressFeeFixed),
+      freeDeliveryThreshold:
+        (settings as any).freeDeliveryThreshold != null
+          ? TaxMath.toNumber((settings as any).freeDeliveryThreshold)
+          : null,
+      minDeliveryFee:
+        (settings as any).minDeliveryFee != null
+          ? TaxMath.toNumber((settings as any).minDeliveryFee)
+          : 0,
+      maxDeliveryFee:
+        (settings as any).maxDeliveryFee != null
+          ? TaxMath.toNumber((settings as any).maxDeliveryFee)
+          : null,
+    };
+    this._settingsCache = { data: normalizedSettings, expiresAt: Date.now() + 60_000 };
+    return normalizedSettings;
   }
 
   clearCache(): void {
@@ -1549,6 +1732,7 @@ export class DeliveryFeeService {
     _distanceCache.clear();
     this._zonesCache = null;
     this._settingsCache = null;
+    deliveryContextConfigService.invalidateCache();
   }
 }
 

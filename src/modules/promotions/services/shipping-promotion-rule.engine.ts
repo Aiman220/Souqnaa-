@@ -10,6 +10,7 @@ import {
   RuleEvaluationResult,
   PromotionReasonCode,
 } from '../universal-shipping-promotion.types';
+import { TaxMath } from '../../tax/tax.math';
 
 export class ShippingPromotionRuleEngine {
   /**
@@ -242,8 +243,8 @@ export class ShippingPromotionRuleEngine {
     const order = context.order;
 
     // Minimum Order Amount
-    const minAmount = promotion.minimumOrderAmount || 0;
-    if (order.subtotal < minAmount) {
+    const minAmount = TaxMath.toNumber(promotion.minimumOrderAmount || 0);
+    if (TaxMath.toDecimal(order.subtotal).lt(minAmount)) {
       results.push({
         ruleName: 'MINIMUM_ORDER_AMOUNT',
         passed: false,

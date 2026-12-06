@@ -120,12 +120,19 @@ async function runMonetaryPrecisionMigrationSuite() {
     __dirname,
     '../prisma/migrations/20261201120000_monetary_precision_expand_stage'
   );
+  const stage2Dir = path.resolve(
+    __dirname,
+    '../prisma/migrations/20261201140000_monetary_precision_cutover_stage2'
+  );
   const expandSql = fs.readFileSync(path.join(migrationDir, 'migration.sql'), 'utf8');
   const rollbackSql = fs.readFileSync(path.join(migrationDir, 'rollback.sql'), 'utf8');
+  const stage2CutoverSql = fs.readFileSync(path.join(stage2Dir, 'migration.sql'), 'utf8');
+  const stage2RollbackSql = fs.readFileSync(path.join(stage2Dir, 'rollback.sql'), 'utf8');
 
-  // Ensure clean pre-expand schema state before testing
-  await execSqlScript(prisma, rollbackSql);
+  // Ensure clean pre-expand DOUBLE PRECISION state before testing Stage 1
   await cleanupDb();
+  await execSqlScript(prisma, stage2RollbackSql);
+  await execSqlScript(prisma, rollbackSql);
 
   // 1. Seed realistic multi-table financial dataset + non-financial measurements
   const now = new Date();
@@ -343,7 +350,12 @@ async function runMonetaryPrecisionMigrationSuite() {
   `;
   const afterRollbackWal = await prisma.walletAccount.findUnique({ where: { id: 'wa-mp-1' } });
   assert(afterRollbackCols[0].cnt === 0, 'Rollback SQL cleanly dropped all *_exact shadow columns and triggers');
-  assert(afterRollbackWal?.availableBalance === 13000.75, 'Rollback preserved all historical operational data intact');
+  assert(Boolean(afterRollbackWal?.availableBalance.eq(13000.75)), 'Rollback preserved all historical operational data intact');
+
+  // Restore NUMERIC primary column state matching schema.prisma
+  await cleanupDb();
+  await execSqlScript(prisma, expandSql);
+  await execSqlScript(prisma, stage2CutoverSql);
 
   console.log('\nALL MONETARY PRECISION MIGRATION, BACKFILL & ROLLBACK CHECKS PASSED!');
   await prisma.$disconnect();

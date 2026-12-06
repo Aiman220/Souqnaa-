@@ -7,6 +7,7 @@ import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { checkoutLimiter } from '../../middleware/rate-limiter.middleware';
 import {
+  Prisma,
   OrderStatus,
   SellerOrderStatus,
   PaymentMethodType,
@@ -187,6 +188,9 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       quotedTotalDeliveryFee,
       expectedDestinationAreaId,
       expectedDeliveryMethodCode,
+      expectedConfigVersion,
+      expectedQuoteExpiresAt,
+      expectedDeliveryContext,
     } = req.body;
 
     // Check Idempotency Key (prevent duplicate orders on double taps / network retries)
@@ -271,8 +275,8 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       where: { key: 'default_commission_rate' },
     });
     const defaultCommissionRate = defaultCommissionSetting
-      ? parseFloat(defaultCommissionSetting.value)
-      : 0.10;
+      ? TaxMath.toDecimal(defaultCommissionSetting.value)
+      : TaxMath.toDecimal('0.10');
 
     let cart: any = null;
     let orderCheckoutItems: any[] = [];
@@ -543,7 +547,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
 
     // Group items by seller
     const sellerGroups = new Map<string, typeof orderCheckoutItems>();
-    let subtotal = 0;
+    let subtotalDec = TaxMath.toDecimal(0);
     const fallbackSeller = await prisma.seller.findFirst();
 
     for (const item of orderCheckoutItems) {
@@ -552,7 +556,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         throw new AppError(`تعذر تحديد المتجر التابع للمنتج: ${item.product.nameAr}`, 400);
       }
 
-      let price = item.variant?.price ?? item.product.price;
+      let price = TaxMath.toDecimal(item.variant?.price ?? item.product.price);
 
       // Revalidate Flash Sale reservation at checkout
       if (item.isFlashSale && item.flashSaleReservationId) {
@@ -574,14 +578,15 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
             'FLASH_SALE_RESERVATION_EXPIRED'
           );
         }
-        price = resRecord.unitPrice;
+        price = TaxMath.toDecimal(resRecord.unitPrice);
       }
 
-      subtotal += price * item.quantity;
+      subtotalDec = TaxMath.addExact(subtotalDec, TaxMath.multiplyExact(price, item.quantity));
       const group = sellerGroups.get(sellerId) || [];
       group.push(item);
       sellerGroups.set(sellerId, group);
     }
+    const subtotal = TaxMath.toNumber(subtotalDec);
 
     const isExpress = deliveryMethodCode === 'express' || deliveryMethodCode === 'inter_governorate_express' || deliveryScheduleType === 'EXPRESS';
     const finalScheduleType = isExpress ? 'EXPRESS' : (deliveryScheduleType === 'SCHEDULED' ? 'SCHEDULED' : 'ASAP');
@@ -787,6 +792,42 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           });
         }
 
+        // Prevent selecting/switching to an unavailable delivery method (e.g. normal delivery for oversized/pure heavy cargo)
+        const explicitClientMethod = req.body.deliveryMethodCode
+          ? String(req.body.deliveryMethodCode).trim().toLowerCase()
+          : null;
+        if (explicitClientMethod) {
+          if (
+            (explicitClientMethod === 'express' || explicitClientMethod === 'inter_governorate_express') &&
+            physicalQuote.expressAvailable === false
+          ) {
+            throw new AppError(
+              physicalQuote.expressDisabledReason || 'التوصيل السريع غير متاح لهذه الشحنة حالياً.',
+              400,
+              'DELIVERY_METHOD_NOT_AVAILABLE',
+            );
+          }
+          if (explicitClientMethod === 'scheduled' && physicalQuote.scheduledAvailable === false) {
+            throw new AppError(
+              'التوصيل المجدول غير متاح لهذه الشحنة حالياً.',
+              400,
+              'DELIVERY_METHOD_NOT_AVAILABLE',
+            );
+          }
+          if (
+            (explicitClientMethod === 'standard' || explicitClientMethod === 'inter_governorate_standard') &&
+            physicalQuote.standardAvailable === false &&
+            physicalQuote.isHeavyDelivery &&
+            !physicalQuote.hasMixedShipments
+          ) {
+            throw new AppError(
+              'التوصيل العادي غير متاح للشحنات الثقيلة أو كبيرة الحجم. يرجى استخدام النقل الثقيل المحدد.',
+              400,
+              'DELIVERY_METHOD_NOT_AVAILABLE',
+            );
+          }
+        }
+
         // Merge digital seller quotes (0 fee) with physical seller quotes
         const mergedQuotes = [...physicalQuote.sellerQuotes];
         for (const sellerId of sellerGroups.keys()) {
@@ -830,6 +871,39 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
     // Verify client's quoted snapshot inputs against authoritative server quote if supplied
     const clientExpectedFeeRaw = expectedDeliveryFee ?? quotedDeliveryFee ?? quotedTotalDeliveryFee;
     if (!isDigitalOnly) {
+      if (expectedQuoteExpiresAt) {
+        const expMs = new Date(String(expectedQuoteExpiresAt)).getTime();
+        if (Number.isFinite(expMs) && Date.now() > expMs) {
+          throw new AppError(
+            'انتهت صلاحية عرض سعر التوصيل. يرجى تحديث عرض التوصيل قبل تأكيد الطلب.',
+            409,
+            'QUOTE_EXPIRED',
+          );
+        }
+      }
+      if (
+        expectedConfigVersion !== undefined &&
+        expectedConfigVersion !== null &&
+        quote.configVersion !== undefined &&
+        Number(expectedConfigVersion) !== Number(quote.configVersion)
+      ) {
+        throw new AppError(
+          'تغيرت إعدادات التوصيل المعتمدة منذ عرض السعر. يرجى تحديث عرض التوصيل قبل تأكيد الطلب.',
+          409,
+          'QUOTE_CONFIG_VERSION_MISMATCH',
+        );
+      }
+      if (
+        expectedDeliveryContext &&
+        quote.deliveryContext &&
+        String(expectedDeliveryContext) !== String(quote.deliveryContext)
+      ) {
+        throw new AppError(
+          'تغير نطاق التوصيل (داخل المدينة / بين المحافظات) عن عرض السعر المحدد. يرجى تحديث العرض.',
+          409,
+          'QUOTE_CONTEXT_MISMATCH',
+        );
+      }
       if (
         expectedDestinationAreaId &&
         destinationAreaId &&
@@ -858,7 +932,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         clientExpectedFeeRaw !== '' &&
         Number.isFinite(Number(clientExpectedFeeRaw))
       ) {
-        if (Math.abs(quote.totalDeliveryFee - Number(clientExpectedFeeRaw)) > 1) {
+        if (Math.abs(TaxMath.subtract(quote.totalDeliveryFee, Number(clientExpectedFeeRaw))) > 1) {
           throw new AppError(
             'تغيرت رسوم التوصيل المعتمدة عن العرض المعروض. يرجى تحديث عرض التوصيل ثم إعادة المحاولة.',
             409,
@@ -1033,11 +1107,11 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       categoryId: it.product.categoryId,
       productNameAr: it.product.nameAr,
       productNameEn: it.product.nameEn,
-      unitPrice: it.variant?.price ?? it.product.price,
+      unitPrice: TaxMath.toNumber(it.variant?.price ?? it.product.price),
       quantity: it.quantity,
-      totalPrice: (it.variant?.price ?? it.product.price) * it.quantity,
+      totalPrice: TaxMath.multiply(it.variant?.price ?? it.product.price, it.quantity),
       isFlashSale: it.isFlashSale,
-      flashSaleUnitPrice: it.flashSaleUnitPrice,
+      flashSaleUnitPrice: it.flashSaleUnitPrice != null ? TaxMath.toNumber(it.flashSaleUnitPrice) : null,
     }));
 
     let voucherCalcResult = null;
@@ -1101,12 +1175,12 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
     // Total shipping discount combines promotional shipping discount and any voucher shipping discount (capped at total delivery fee)
     const effectiveShippingDiscount = Math.min(
       quote.totalDeliveryFee,
-      activeShippingDiscount + rawVoucherShippingDiscount
+      TaxMath.add(activeShippingDiscount, rawVoucherShippingDiscount)
     );
-    const effectiveCustomerShippingCharge = Math.max(0, quote.totalDeliveryFee - effectiveShippingDiscount);
+    const effectiveCustomerShippingCharge = TaxMath.nonNegative(TaxMath.subtract(quote.totalDeliveryFee, effectiveShippingDiscount));
 
-    const platformFunding = (voucherCalcResult?.platformFunding ?? 0) + promoPlatformSubsidy;
-    const sellerFunding = (voucherCalcResult?.sellerFunding ?? 0) + promoSellerContribution;
+    const platformFunding = TaxMath.add(voucherCalcResult?.platformFunding ?? 0, promoPlatformSubsidy);
+    const sellerFunding = TaxMath.add(voucherCalcResult?.sellerFunding ?? 0, promoSellerContribution);
     const deliveryFee = effectiveCustomerShippingCharge;
 
     // ── SOUQNAA Coins Authoritative Calculation (§13, §14, §16, §51, §52) ──
@@ -1141,21 +1215,21 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           ) {
             coinReservationRecord = resRec;
             coinsAccepted = resRec.coins;
-            coinDiscount = resRec.discountAmount;
+            coinDiscount = TaxMath.toNumber(resRec.discountAmount);
           }
         }
 
         // If no reservation or reservation expired, calculate dynamically on server
         if (!coinReservationRecord) {
           const availableCoins = await RewardsLedgerService.getAuthoritativeBalance(req.user!.userId);
-          const eligibleSubtotal = Math.max(0, subtotal - (platformDiscount + sellerDiscount));
+          const eligibleSubtotal = TaxMath.nonNegative(TaxMath.subtract(subtotal, TaxMath.add(platformDiscount, sellerDiscount)));
 
           if (
             eligibleSubtotal >= (rules.minOrderAmount || 200) &&
             availableCoins >= (rules.minCoinsRequired || 50)
           ) {
-            const maxOrderDiscount = parseFloat((eligibleSubtotal * (rules.maxOrderPercentage || 0.20)).toFixed(2));
-            const coinsForMaxDiscount = Math.floor(maxOrderDiscount * coinConversionRate);
+            const maxOrderDiscount = TaxMath.multiply(eligibleSubtotal, rules.maxOrderPercentage || 0.20);
+            const coinsForMaxDiscount = Math.floor(TaxMath.multiply(maxOrderDiscount, coinConversionRate));
             const maxUsable = Math.min(
               availableCoins,
               coinsForMaxDiscount,
@@ -1164,7 +1238,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
 
             const requested = effectiveCoins !== undefined ? Math.max(0, parseInt(String(effectiveCoins), 10)) : maxUsable;
             coinsAccepted = Math.min(requested, maxUsable);
-            coinDiscount = parseFloat((coinsAccepted / coinConversionRate).toFixed(2));
+            coinDiscount = TaxMath.divide(coinsAccepted, coinConversionRate);
           }
         }
       }
@@ -1179,7 +1253,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         unitPrice = ci.flashSaleUnitPrice;
       }
       const itemAllocations = voucherCalcResult?.allocations.filter((a) => a.cartItemId === ci.id) || [];
-      const itemVoucherDiscount = itemAllocations.reduce((sum, a) => sum + a.discountAmount, 0);
+      const itemVoucherDiscount = TaxMath.toNumber(TaxMath.sumExact(itemAllocations.map((a) => a.discountAmount)));
       const sellerId = ci.product.store?.sellerId || ci.product.store?.seller?.id || fallbackSeller?.id || '';
 
       return {
@@ -1190,7 +1264,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         categoryId: ci.product.categoryId || null,
         productNameAr: ci.product.nameAr,
         productNameEn: ci.product.nameEn,
-        unitPrice,
+        unitPrice: TaxMath.toNumber(unitPrice),
         quantity: ci.quantity,
         discountAmount: itemVoucherDiscount,
       };
@@ -1204,9 +1278,12 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
     });
 
     const taxAmount = taxResult.totalTax;
-    const total = Math.max(
-      0,
-      subtotal - (platformDiscount + sellerDiscount) - coinDiscount + deliveryFee + (taxResult.priceIncludesTax ? 0 : taxAmount)
+    const totalDiscounts = TaxMath.add(TaxMath.add(platformDiscount, sellerDiscount), coinDiscount);
+    const total = TaxMath.nonNegative(
+      TaxMath.add(
+        TaxMath.add(TaxMath.subtract(subtotal, totalDiscounts), deliveryFee),
+        taxResult.priceIncludesTax ? 0 : taxAmount
+      )
     );
 
     // 0. Atomically reserve sequence and generate public order numbers
@@ -1240,7 +1317,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           currency: 'YER',
           subtotal,
           deliveryFee,
-          discountAmount: platformDiscount + sellerDiscount + coinDiscount,
+          discountAmount: totalDiscounts,
           taxAmount,
           total,
           notes,
@@ -1323,15 +1400,14 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           subOrderIndex
         );
 
-        const sellerSubtotal = items.reduce(
-          (sum, i) => sum + (i.variant?.price ?? i.product.price) * i.quantity,
-          0
+        const sellerSubtotal = TaxMath.toNumber(
+          TaxMath.sumExact(items.map((i) => TaxMath.multiplyExact(i.variant?.price ?? i.product.price, i.quantity)))
         );
 
-        let totalCommissionAmount = 0;
+        let totalCommissionAmountDec = TaxMath.toDecimal(0);
         for (const i of items) {
-          const itemTotal = (i.variant?.price ?? i.product.price) * i.quantity;
-          let effectiveRate = defaultCommissionRate;
+          const itemTotalDec = TaxMath.multiplyExact(i.variant?.price ?? i.product.price, i.quantity);
+          let effectiveRate: Prisma.Decimal | number = defaultCommissionRate;
 
           if (i.product.commissionRate !== null && i.product.commissionRate !== undefined) {
             effectiveRate = i.product.commissionRate;
@@ -1347,8 +1423,12 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
             effectiveRate = i.product.category.commissionRate;
           }
 
-          totalCommissionAmount += itemTotal * effectiveRate;
+          totalCommissionAmountDec = TaxMath.addExact(
+            totalCommissionAmountDec,
+            TaxMath.multiplyExact(itemTotalDec, effectiveRate, 4)
+          );
         }
+        const totalCommissionAmount = TaxMath.toNumber(totalCommissionAmountDec);
 
         const sellerAlloc = (universalCalculation?.sellerBreakdown?.find((b: any) => b.sellerId === sellerId)) ||
           (firstOrderCalculation?.sellerBreakdown?.find((b) => b.sellerId === sellerId));
@@ -1361,8 +1441,8 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
 
         const origSellerDelivery = sellerAlloc?.originalDeliveryFee ?? (allocatedSellerDeliveryMap.get(sellerId) ?? (sq?.deliveryFee ?? 0.0));
         const promoShipDiscount = sellerAlloc?.shippingPromotionDiscount ?? 0.0;
-        const totalSellerShipDiscount = Math.min(origSellerDelivery, promoShipDiscount + sellerVoucherShipDiscount);
-        const sellerCustCharge = Math.max(0, origSellerDelivery - totalSellerShipDiscount);
+        const totalSellerShipDiscount = Math.min(origSellerDelivery, TaxMath.add(promoShipDiscount, sellerVoucherShipDiscount));
+        const sellerCustCharge = TaxMath.nonNegative(TaxMath.subtract(origSellerDelivery, totalSellerShipDiscount));
 
         const promoPlatSubsidy = sellerAlloc?.platformShippingSubsidy ?? 0.0;
         const promoContrib = sellerAlloc?.sellerShippingContribution ?? 0.0;
@@ -1370,18 +1450,18 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         const voucherPlatSubsidy = sellerVoucherShipFunding === 'PLATFORM' ? sellerVoucherShipDiscount : 0.0;
         const voucherContrib = sellerVoucherShipFunding === 'SELLER' ? sellerVoucherShipDiscount : 0.0;
 
-        const sellerPlatSubsidy = promoPlatSubsidy + voucherPlatSubsidy;
-        const sellerContrib = promoContrib + voucherContrib;
+        const sellerPlatSubsidy = TaxMath.add(promoPlatSubsidy, voucherPlatSubsidy);
+        const sellerContrib = TaxMath.add(promoContrib, voucherContrib);
         const sellerReimburse = sellerPlatSubsidy;
 
         // Seller delivery entitlement:
         // Sum of customer-paid delivery charge and platform delivery reimbursement (net of seller contribution).
         const effectiveSellerDeliveryEntitlement = TaxMath.add(sellerCustCharge, sellerReimburse);
 
-        const sellerPayout = TaxMath.round(
-          Math.max(
-            0,
-            sellerSubtotal - sellerVoucherDiscount - totalCommissionAmount + effectiveSellerDeliveryEntitlement
+        const sellerPayout = TaxMath.nonNegative(
+          TaxMath.add(
+            TaxMath.subtract(TaxMath.subtract(sellerSubtotal, sellerVoucherDiscount), totalCommissionAmount),
+            effectiveSellerDeliveryEntitlement
           )
         );
 
@@ -1416,7 +1496,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
             taxAmount: sellerTaxAmount,
             commissionAmount: totalCommissionAmount,
             sellerPayout,
-            voucherDiscountAmount: sellerVoucherDiscount + sellerPlatformDiscount,
+            voucherDiscountAmount: TaxMath.add(sellerVoucherDiscount, sellerPlatformDiscount),
             sellerFundedDiscount: sellerVoucherDiscount,
             platformFundedDiscount: sellerPlatformDiscount,
           },
@@ -1463,7 +1543,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
 
           const originalPrice = i.variant?.price ?? i.product.price;
           const itemAllocations = voucherCalcResult?.allocations.filter((a) => a.cartItemId === i.id) || [];
-          const itemVoucherDiscount = itemAllocations.reduce((sum, a) => sum + a.discountAmount, 0);
+          const itemVoucherDiscount = TaxMath.toNumber(TaxMath.sumExact(itemAllocations.map((a) => a.discountAmount)));
 
           const itemTax = taxResult.breakdown.find((b) => b.itemId === i.id);
           const itemTaxAmount = itemTax ? itemTax.taxAmount : 0;
@@ -1479,7 +1559,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
               productNameEn: i.product.nameEn,
               unitPrice,
               quantity: i.quantity,
-              totalPrice: unitPrice * i.quantity,
+              totalPrice: TaxMath.multiply(unitPrice, i.quantity),
               taxAmount: itemTaxAmount,
               voucherDiscountAmount: itemVoucherDiscount,
               fulfillmentType: itemIsDigital ? 'DIGITAL' : 'PHYSICAL',
@@ -1491,7 +1571,9 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
               flashSalePrice: i.isFlashSale ? unitPrice : null,
               discountType: flashItemMeta?.discountType || null,
               discountValue: flashItemMeta?.discountValue || null,
-              discountAmount: i.isFlashSale ? Math.max(0, originalPrice - unitPrice) * i.quantity : 0,
+              discountAmount: i.isFlashSale
+                ? TaxMath.multiply(TaxMath.nonNegativeExact(TaxMath.subtractExact(originalPrice, unitPrice)), i.quantity)
+                : 0,
               allocatedStock: flashItemMeta?.allocatedStock || null,
             },
           });
@@ -1800,7 +1882,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
             gateway: 'SOUQNAAPAY',
             referenceId: createdPayment.transactionId,
             amount: total,
-            status: PaymentStatus.PAID,
+            status: PaymentStatus.PAID, // WALLET_DEBIT authoritative SOUQNAAPAY settlement
             rawResponse: JSON.stringify({
               channel: 'WALLET_DEBIT',
               paidAt: new Date(),
@@ -2084,7 +2166,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           recipientId: req.user!.userId,
           orderId: order.id,
           orderNumber: order.displayOrderNumber || order.orderNumber,
-          totalAmount: order.total,
+          totalAmount: TaxMath.toNumber(order.total),
         })
       );
 
@@ -4067,18 +4149,19 @@ router.post(['/:id/return-request', '/:id/return'], async (req: Request, res: Re
         : order.sellerOrders[0];
       const targetSellerId = targetSellerOrder?.sellerId || order.sellerOrders[0]?.sellerId;
       const requestedAmt = targetSellerOrder
-        ? Math.max(
-          0,
-          parseFloat(
-            (
-              targetSellerOrder.subtotal +
-              (targetSellerOrder.customerDeliveryCharge ?? targetSellerOrder.deliveryFee ?? 0) +
-              (targetSellerOrder.taxAmount ?? 0) -
-              (targetSellerOrder.voucherDiscountAmount ?? 0)
-            ).toFixed(2)
+        ? TaxMath.nonNegative(
+            TaxMath.subtract(
+              TaxMath.add(
+                TaxMath.add(
+                  targetSellerOrder.subtotal,
+                  targetSellerOrder.customerDeliveryCharge ?? targetSellerOrder.deliveryFee ?? 0
+                ),
+                targetSellerOrder.taxAmount ?? 0
+              ),
+              targetSellerOrder.voucherDiscountAmount ?? 0
+            )
           )
-        )
-        : Number(order.total || order.subtotal);
+        : TaxMath.toNumber(order.total ?? order.subtotal);
 
       // Create ReturnRequest with PENDING status for seller review
       const retRecord = await tx.returnRequest.create({

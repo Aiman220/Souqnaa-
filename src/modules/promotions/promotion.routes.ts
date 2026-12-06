@@ -7,6 +7,7 @@ import { storageService } from '../../services/storage/storage.service';
 import firstOrderShippingRouter from './routes/first-order-shipping.routes';
 import universalShippingRouter from './routes/universal-shipping-promotion.routes';
 import { invalidateHomeFeedCache } from '../home/home.routes';
+import { TaxMath } from '../tax/tax.math';
 
 const router = Router();
 
@@ -49,7 +50,7 @@ router.get('/flash-sales', async (req: Request, res: Response, next: NextFunctio
         .map((item) => {
           const p = item.product;
           const finalPrice =
-            item.flashSalePrice && item.flashSalePrice > 0
+            item.flashSalePrice && TaxMath.toDecimal(item.flashSalePrice).gt(0)
               ? item.flashSalePrice
               : item.originalPrice ?? p.price;
 
