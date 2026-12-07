@@ -111,6 +111,28 @@ export class NotificationDeepLinkService {
         };
       }
 
+      // 3b. Seller Verification / KYC Screen
+      const subSegment = (parts[1] || '').split('?')[0];
+      if (parts[0] === 'seller' && subSegment === 'verification') {
+        const seller = await prisma.seller.findUnique({
+          where: { userId },
+          select: { id: true },
+        });
+        if (!seller) {
+          return {
+            isValid: false,
+            isAuthorized: false,
+            destination: '/home',
+            reason: 'Seller account required for store verification deep link',
+          };
+        }
+        return {
+          isValid: true,
+          isAuthorized: true,
+          destination: `/${path}`,
+        };
+      }
+
       // 4. Products & Campaigns & Rewards are publicly accessible to authenticated users
       return { isValid: true, isAuthorized: true, destination: `/${path}` };
     } catch (err: any) {

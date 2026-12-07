@@ -1,11 +1,24 @@
-import nodemailer, { Transporter } from 'nodemailer';
+import crypto from 'crypto';
 import { prisma } from '../../../database/prisma';
-import { NotificationChannel } from '../notification.types';
+import { config, EmailProviderId, EmailProviderSelectionMode, resolveEmailConfig } from '../../../config';
+import { NotificationChannel, NotificationDeliveryStatus } from '../notification.types';
 import {
   NotificationProvider,
   ProviderSendParams,
   ProviderSendResult,
 } from './notification-provider.interface';
+import {
+  EmailAdapter,
+  EmailAdapterSendResult,
+  EmailErrorCode,
+  EmailSendPayload,
+  ProviderIdentityHealth,
+  sanitizeErrorMessage,
+} from './email-adapter.types';
+import { resendEmailAdapter } from './resend-email.adapter';
+import { sesEmailAdapter } from './ses-email.adapter';
+import { smtpEmailAdapter } from './smtp-email.adapter';
+import { emailTrackingService } from '../services/email-tracking.service';
 import {
   renderEmailTemplate,
   EmailTemplateKey,
@@ -13,51 +26,116 @@ import {
   EmailTemplateData,
 } from '../templates/email-templates';
 
-export class SmtpEmailProvider implements NotificationProvider {
-  channel = NotificationChannel.EMAIL;
-  providerName = 'EMAIL_SMTP';
+export interface EmailBatchSendItem {
+  to: string;
+  recipientId?: string;
+  templateKey: EmailTemplateKey;
+  locale?: LocaleCode;
+  data?: EmailTemplateData;
+  idempotencyKey?: string;
+  correlationId?: string;
+  category?: string;
+  priority?: string;
+}
 
-  private transporter: Transporter | null = null;
-  private isConfigured = false;
+export class EmailEngineProvider implements NotificationProvider {
+  public channel = NotificationChannel.EMAIL;
+  public providerName = 'EMAIL_ENGINE';
 
-  constructor() {
-    this.initTransporter();
+  private adapters: Record<EmailProviderId, EmailAdapter>;
+
+  constructor(customAdapters?: Partial<Record<EmailProviderId, EmailAdapter>>) {
+    this.adapters = {
+      RESEND: customAdapters?.RESEND || resendEmailAdapter,
+      SES: customAdapters?.SES || sesEmailAdapter,
+      SMTP: customAdapters?.SMTP || smtpEmailAdapter,
+    };
   }
 
-  private initTransporter(): void {
-    const host = process.env.SMTP_HOST;
-    const port = parseInt(process.env.SMTP_PORT || '587', 10);
-    const user = process.env.SMTP_USER;
-    const pass = process.env.SMTP_PASS;
-    const secure = process.env.SMTP_SECURE === 'true' || port === 465;
+  public setAdapter(providerId: EmailProviderId, adapter: EmailAdapter): void {
+    this.adapters[providerId] = adapter;
+  }
 
-    if (host && user && pass) {
-      try {
-        this.transporter = nodemailer.createTransport({
-          host,
-          port,
-          secure,
-          auth: { user, pass },
-          tls: {
-            rejectUnauthorized: process.env.NODE_ENV === 'production',
-          },
-        });
-        this.isConfigured = true;
-      } catch (e) {
-        console.warn('[Email Provider] Failed to initialize nodemailer transporter:', e);
-      }
+  public getAdapter(providerId: EmailProviderId): EmailAdapter {
+    return this.adapters[providerId];
+  }
+
+  /**
+   * Resolves deep links (including souqnaa:// mobile schemes) into universally clickable HTTPS URLs for email clients.
+   */
+  public resolveWebActionUrl(rawUrl?: string): string | undefined {
+    if (!rawUrl || typeof rawUrl !== 'string') return undefined;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return undefined;
+
+    if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+      return trimmed;
     }
+
+    if (trimmed.startsWith('souqnaa-seller://')) {
+      const pathPart = trimmed.replace('souqnaa-seller://', '').replace(/^\/+/, '');
+      const base = config.domains.sellerBaseUrl.replace(/\/+$/, '');
+      return `${base}/${pathPart}`;
+    }
+
+    if (trimmed.startsWith('souqnaa://')) {
+      const pathPart = trimmed.replace('souqnaa://', '').replace(/^\/+/, '');
+      if (pathPart.startsWith('seller/')) {
+        const base = config.domains.sellerBaseUrl.replace(/\/+$/, '');
+        return `${base}/${pathPart.slice('seller/'.length)}`;
+      }
+      if (pathPart.startsWith('admin/') || pathPart === 'admin') {
+        const base = config.domains.adminBaseUrl.replace(/\/+$/, '');
+        const sub = pathPart === 'admin' ? '' : pathPart.slice('admin/'.length);
+        return sub ? `${base}/${sub}` : base;
+      }
+      const base = config.domains.webBaseUrl.replace(/\/+$/, '');
+      return `${base}/${pathPart}`;
+    }
+
+    return undefined;
   }
 
-  private resolveTemplateFromEvent(params: ProviderSendParams): EmailTemplateKey | undefined {
+  /**
+   * Maps domain event types and categories across Customer, Seller, and Admin audiences
+   * into one of the 14 canonical EmailTemplateKey templates while preserving existing mappings.
+   */
+  public resolveTemplateFromEvent(params: ProviderSendParams): EmailTemplateKey | undefined {
     const rawTemplate = (params.metadata?.emailTemplate || params.data?.emailTemplate) as EmailTemplateKey | undefined;
     if (rawTemplate) return rawTemplate;
 
-    const eventType = String(params.metadata?.eventType || params.data?.eventType || '');
-    const category = String(params.category || params.metadata?.category || params.data?.category || '');
+    const eventType = String(params.metadata?.eventType || params.data?.eventType || '').toUpperCase();
+    const category = String(params.category || params.metadata?.category || params.data?.category || '').toUpperCase();
+    const recipientType = String(params.metadata?.recipientType || params.data?.recipientType || '').toUpperCase();
+
+    // 0. Authentication & Account Lifecycle
+    if (
+      eventType.startsWith('EMAIL_VERIFICATION') ||
+      eventType === 'ACCOUNT_VERIFICATION' ||
+      eventType === 'VERIFY_EMAIL'
+    ) {
+      return 'EMAIL_VERIFICATION';
+    }
+    if (
+      eventType.startsWith('PASSWORD_RESET') ||
+      eventType === 'RESET_PASSWORD' ||
+      eventType === 'FORGOT_PASSWORD'
+    ) {
+      return 'PASSWORD_RESET';
+    }
+    if (eventType === 'WELCOME') {
+      return 'WELCOME';
+    }
 
     // 1. Order Lifecycle
-    if (eventType === 'ORDER_CREATED' || eventType === 'ORDER_CONFIRMED' || eventType === 'ORDER_ACCEPTED') {
+    if (
+      eventType === 'ORDER_CREATED' ||
+      eventType === 'ORDER_CONFIRMED' ||
+      eventType === 'ORDER_ACCEPTED' ||
+      eventType === 'ORDER_PROCESSING' ||
+      eventType === 'ORDER_CANCELLED' ||
+      eventType === 'DIGITAL_ORDER_FULFILLED'
+    ) {
       return 'ORDER_CONFIRMATION';
     }
     if (eventType === 'ORDER_SHIPPED' || eventType === 'ORDER_READY_TO_SHIP' || eventType === 'ORDER_OUT_FOR_DELIVERY') {
@@ -67,53 +145,146 @@ export class SmtpEmailProvider implements NotificationProvider {
       return 'ORDER_DELIVERED';
     }
 
-    // 2. Payments & Invoices
-    if (eventType === 'PAYMENT_SUCCESS' || eventType === 'PAYMENT_RECEIVED') {
-      return 'PAYMENT_RECEIPT';
-    }
+    // 2. Payments, Invoices & Wallets
     if (eventType === 'INVOICE_GENERATED' || eventType === 'ORDER_INVOICE') {
       return 'INVOICE';
     }
+    if (
+      recipientType !== 'ADMIN' &&
+      category !== 'ADMIN' &&
+      !eventType.includes('OUTAGE') &&
+      (eventType.startsWith('PAYMENT_') || eventType.startsWith('COD_'))
+    ) {
+      return 'PAYMENT_RECEIPT';
+    }
+    if (
+      recipientType !== 'SELLER' &&
+      (eventType.startsWith('WALLET_') || eventType.startsWith('WITHDRAWAL_'))
+    ) {
+      return 'PAYMENT_RECEIPT';
+    }
 
-    // 3. Refunds
+    // 3. Refunds & Disputes
+    if (
+      recipientType !== 'SELLER' &&
+      recipientType !== 'ADMIN' &&
+      (eventType.startsWith('REFUND_') || eventType.startsWith('DISPUTE_'))
+    ) {
+      return 'REFUND_COMPLETED';
+    }
     if (eventType === 'REFUND_COMPLETED' || eventType === 'REFUND_ACCEPTED') {
       return 'REFUND_COMPLETED';
     }
 
     // 4. Coupons & Vouchers
-    if (eventType === 'COUPON_AVAILABLE' || eventType === 'VOUCHER_ISSUED' || category === 'COUPON') {
+    if (eventType.startsWith('COUPON_') || eventType === 'VOUCHER_ISSUED' || category === 'COUPON') {
       return 'VOUCHER';
     }
 
-    // 5. Promotions & Flash Sales
-    if (eventType.startsWith('FLASH_SALE_') || eventType === 'PRICE_DROPPED' || eventType === 'BACK_IN_STOCK') {
+    // 5. Promotions, Flash Sales, Cart Recovery & Rewards
+    if (
+      eventType.startsWith('FLASH_SALE_') ||
+      eventType === 'PRICE_DROPPED' ||
+      eventType === 'BACK_IN_STOCK' ||
+      eventType === 'LOW_STOCK' ||
+      eventType.startsWith('CART_ABANDONMENT_') ||
+      eventType.startsWith('COINS_') ||
+      eventType === 'REWARD_COMPLETED'
+    ) {
       return 'PROMOTION';
     }
 
     // 6. Broadcast Campaigns & Mega Campaigns
-    if (eventType === 'BROADCAST_CAMPAIGN' || eventType === 'MEGA_CAMPAIGN_STARTED' || eventType === 'CAMPAIGN_STARTED') {
+    if (
+      eventType === 'BROADCAST_CAMPAIGN' ||
+      eventType === 'MEGA_CAMPAIGN_STARTED' ||
+      eventType === 'CAMPAIGN_STARTED' ||
+      eventType === 'CAMPAIGN_ENDING'
+    ) {
       return 'CAMPAIGN';
     }
 
-    // 7. Seller Notifications
-    if (eventType.startsWith('SELLER_') || params.data?.recipientType === 'SELLER') {
+    // 7. Seller Notifications (Orders, Verification, Settlements, Payouts, Disputes, Wallet)
+    if (
+      eventType.startsWith('SELLER_') ||
+      eventType.startsWith('STORE_') ||
+      recipientType === 'SELLER'
+    ) {
       return 'SELLER_NOTIFICATION';
     }
 
-    // 8. Security Alerts
-    if (category === 'SECURITY' || eventType.startsWith('NEW_LOGIN') || eventType.startsWith('PASSWORD_') || eventType === 'ADMIN_ALERT') {
+    // 8. Security & Admin Alerts
+    if (
+      category === 'SECURITY' ||
+      category === 'ADMIN' ||
+      recipientType === 'ADMIN' ||
+      eventType.startsWith('NEW_LOGIN') ||
+      eventType.startsWith('NEW_DEVICE') ||
+      eventType.startsWith('PASSWORD_') ||
+      eventType.startsWith('EMAIL_') ||
+      eventType.startsWith('PHONE_') ||
+      eventType.startsWith('SUSPICIOUS_') ||
+      eventType === 'TWO_FACTOR_EVENT' ||
+      eventType === 'DIGITAL_CODE_ACCESSED' ||
+      eventType === 'ADMIN_ALERT' ||
+      eventType === 'CRITICAL_SECURITY_INCIDENT' ||
+      eventType === 'MAJOR_OUTAGE' ||
+      eventType === 'PAYMENT_GATEWAY_OUTAGE' ||
+      eventType === 'DATA_INTEGRITY_ALERT' ||
+      eventType === 'SETTLEMENT_FAILURE' ||
+      eventType === 'SELLER_DEBT_THRESHOLD' ||
+      eventType === 'DEPOSIT_APPROVAL_REQUEST' ||
+      eventType === 'NEW_SELLER_REGISTRATION' ||
+      eventType === 'REFUND_DISPUTE' ||
+      eventType === 'QUEUE_PROVIDER_FAILURE'
+    ) {
       return 'SECURITY_ALERT';
     }
 
     return undefined;
   }
 
-  async send(params: ProviderSendParams): Promise<ProviderSendResult> {
-    // 1. Resolve recipient email and full name
+  private resolveDeterministicIdempotencyKey(
+    params: ProviderSendParams,
+    email: string,
+    templateKey?: EmailTemplateKey
+  ): string {
+    const explicit =
+      params.idempotencyKey ||
+      params.metadata?.idempotencyKey ||
+      params.data?.idempotencyKey;
+    if (explicit) {
+      return String(explicit).trim().slice(0, 200);
+    }
+
+    const emailHash = emailTrackingService.hashEmail(email).slice(0, 12);
+
+    if (params.notificationId) {
+      return `notif_${params.notificationId}_${emailHash}`;
+    }
+
+    if (params.correlationId) {
+      return `corr_${params.correlationId}_${templateKey || 'DEFAULT'}_${emailHash}`;
+    }
+
+    const merged = { ...(params.data || {}), ...(params.metadata || {}) };
+    if (merged.otpCode) {
+      const otpHash = crypto.createHash('sha256').update(String(merged.otpCode)).digest('hex').slice(0, 10);
+      return `otp_${templateKey || 'OTP'}_${emailHash}_${otpHash}`;
+    }
+
+    if (merged.invoiceNumber) {
+      return `inv_${merged.invoiceNumber}_${emailHash}`;
+    }
+
+    return `email_${templateKey || 'DIRECT'}_${emailHash}_${crypto.randomUUID()}`;
+  }
+
+  private async resolveRecipient(params: ProviderSendParams): Promise<{ email?: string; name?: string }> {
     let email = params.recipientEmail || params.data?.recipientEmail || params.metadata?.recipientEmail;
     let recipientName = params.data?.name || params.metadata?.name;
 
-    if (!email || !recipientName) {
+    if ((!email || !recipientName) && params.recipientId && params.recipientId !== 'direct') {
       try {
         const user = await prisma.user.findUnique({
           where: { id: params.recipientId },
@@ -126,148 +297,996 @@ export class SmtpEmailProvider implements NotificationProvider {
       } catch (_) {}
     }
 
-    if (!email) {
-      return {
-        success: true,
-        provider: this.providerName,
-        channel: this.channel,
-        messageId: 'no_email_noop',
-      };
-    }
+    return {
+      email: email ? String(email).trim() : undefined,
+      name: recipientName ? String(recipientName).trim() : undefined,
+    };
+  }
 
-    // 2. Merge event payload data and resolve template
+  private buildRenderedEmail(
+    params: ProviderSendParams,
+    email: string,
+    recipientName?: string
+  ): { templateKey?: EmailTemplateKey; locale: LocaleCode; subject: string; html: string; text: string } {
     const mergedData = { ...(params.data || {}), ...(params.metadata || {}) };
     const templateKey = this.resolveTemplateFromEvent(params);
-    const locale: LocaleCode = (mergedData.locale as LocaleCode) || 'ar';
+    const locale: LocaleCode = (mergedData.locale as LocaleCode) === 'en' ? 'en' : 'ar';
+
+    const resolvedActionUrl =
+      this.resolveWebActionUrl(mergedData.actionUrl || params.content.deepLink) ||
+      undefined;
 
     const templateData: EmailTemplateData = {
       ...mergedData,
-      name: recipientName || mergedData.customerName || mergedData.userName || 'عميلنا العزيز',
+      name:
+        recipientName ||
+        mergedData.customerName ||
+        mergedData.userName ||
+        (locale === 'ar' ? 'عميلنا العزيز' : 'Valued Customer'),
       email,
+      eventType: mergedData.eventType,
       orderId: mergedData.orderId || params.content.deepLink?.split('/').pop(),
-      orderNumber: mergedData.orderNumber || (mergedData.orderId ? String(mergedData.orderId).slice(0, 8).toUpperCase() : undefined),
-      totalAmount: mergedData.totalAmount !== undefined ? Number(mergedData.totalAmount) : undefined,
-      currency: mergedData.currency || 'YER',
+      orderNumber:
+        mergedData.orderNumber ||
+        (mergedData.orderId ? String(mergedData.orderId).slice(0, 8).toUpperCase() : undefined),
+      totalAmount:
+        mergedData.totalAmount !== undefined
+          ? Number(mergedData.totalAmount)
+          : mergedData.amount !== undefined
+            ? Number(mergedData.amount)
+            : undefined,
+      currency: mergedData.currency || (locale === 'ar' ? 'ر.ي' : 'YER'),
       subtotal: mergedData.subtotal !== undefined ? Number(mergedData.subtotal) : undefined,
       deliveryFee: mergedData.deliveryFee !== undefined ? Number(mergedData.deliveryFee) : undefined,
       discount: mergedData.discount !== undefined ? Number(mergedData.discount) : undefined,
-      paymentMethod: mergedData.paymentMethod || 'الدفع عند الاستلام',
-      transactionId: mergedData.transactionId,
-      paidAt: mergedData.paidAt || (mergedData.createdAt ? new Date(mergedData.createdAt).toLocaleDateString(locale === 'ar' ? 'ar-YE' : 'en-US') : undefined),
-      invoiceNumber: mergedData.invoiceNumber || (mergedData.orderNumber ? `INV-${mergedData.orderNumber}` : undefined),
+      paymentMethod:
+        mergedData.paymentMethod ||
+        (locale === 'ar' ? 'الدفع عند الاستلام' : 'Cash on Delivery'),
+      transactionId: mergedData.transactionId || mergedData.referenceId,
+      paidAt:
+        mergedData.paidAt ||
+        (mergedData.createdAt
+          ? new Date(mergedData.createdAt).toLocaleDateString(locale === 'ar' ? 'ar-YE' : 'en-US')
+          : undefined),
+      invoiceNumber:
+        mergedData.invoiceNumber ||
+        (mergedData.orderNumber ? `INV-${String(mergedData.orderNumber).replace('#', '')}` : undefined),
       storeName: mergedData.storeName || mergedData.sellerName,
       trackingNumber: mergedData.trackingNumber,
-      carrierName: mergedData.carrierName || 'مندوب سوقناا',
+      carrierName: mergedData.carrierName || (locale === 'ar' ? 'مندوب سوقناا' : 'Souqnaa Express'),
       shippingAddress: mergedData.shippingAddress || mergedData.deliveryAddress,
-      refundAmount: mergedData.refundAmount !== undefined ? Number(mergedData.refundAmount) : (mergedData.amount !== undefined ? Number(mergedData.amount) : undefined),
-      refundReason: mergedData.refundReason || mergedData.reason,
-      refundId: mergedData.refundId || mergedData.refundNumber,
+      refundAmount:
+        mergedData.refundAmount !== undefined
+          ? Number(mergedData.refundAmount)
+          : mergedData.amount !== undefined
+            ? Number(mergedData.amount)
+            : undefined,
+      refundReason: mergedData.refundReason || mergedData.reason || mergedData.resolution,
+      refundId: mergedData.refundId || mergedData.refundNumber || mergedData.disputeId,
       voucherCode: mergedData.voucherCode || mergedData.couponCode,
       discountValue: mergedData.discountValue,
       minSpend: mergedData.minSpend,
       expiresAt: mergedData.expiresAt || mergedData.expiryDate,
-      promotionTitle: mergedData.promotionTitle || params.content.titleAr,
-      promotionDescription: mergedData.promotionDescription || params.content.bodyAr,
-      campaignName: mergedData.campaignName || mergedData.campaignTitleAr || params.content.titleAr,
-      campaignDiscount: mergedData.campaignDiscount || (mergedData.discountPercentage ? `${mergedData.discountPercentage}%` : undefined),
-      sellerTitle: mergedData.sellerTitle || params.content.titleAr,
-      sellerMessage: mergedData.sellerMessage || params.content.bodyAr,
-      alertType: mergedData.alertType || mergedData.eventType,
+      promotionTitle: mergedData.promotionTitle || (locale === 'ar' ? params.content.titleAr : params.content.titleEn),
+      promotionDescription:
+        mergedData.promotionDescription ||
+        (locale === 'ar' ? params.content.bodyAr : params.content.bodyEn),
+      campaignName:
+        mergedData.campaignName ||
+        (locale === 'ar' ? mergedData.campaignTitleAr || params.content.titleAr : mergedData.campaignTitleEn || params.content.titleEn),
+      campaignDiscount:
+        mergedData.campaignDiscount ||
+        (mergedData.discountPercentage ? `${mergedData.discountPercentage}%` : undefined),
+      sellerTitle:
+        mergedData.sellerTitle ||
+        (locale === 'ar' ? params.content.titleAr : params.content.titleEn),
+      sellerMessage:
+        mergedData.sellerMessage ||
+        (locale === 'ar' ? params.content.bodyAr : params.content.bodyEn),
+      alertType:
+        mergedData.alertType ||
+        (locale === 'ar' ? mergedData.titleAr || params.content.titleAr : mergedData.titleEn || params.content.titleEn) ||
+        mergedData.eventType,
+      alertMessage:
+        mergedData.alertMessage ||
+        (locale === 'ar' ? mergedData.messageAr || params.content.bodyAr : mergedData.messageEn || params.content.bodyEn),
       ipAddress: mergedData.ipAddress,
       deviceInfo: mergedData.deviceInfo,
-      actionUrl: mergedData.actionUrl || params.content.deepLink,
-      title: params.content.titleAr,
-      body: params.content.bodyAr,
+      actionUrl: resolvedActionUrl,
+      title: locale === 'ar' ? params.content.titleAr : params.content.titleEn,
+      body: locale === 'ar' ? params.content.bodyAr : params.content.bodyEn,
     };
-
-    let subject = params.content.titleAr;
-    let htmlBody: string;
-    let textBody: string = params.content.bodyAr;
 
     if (templateKey) {
       const rendered = renderEmailTemplate(templateKey, locale, templateData);
-      subject = rendered.subject;
-      htmlBody = rendered.html;
-      textBody = rendered.text;
-    } else {
-      // Default branded Souqnaa wrapper
-      const rendered = renderEmailTemplate('WELCOME', locale, {
-        name: recipientName,
-        promotionTitle: params.content.titleAr,
-        promotionDescription: params.content.bodyAr,
-        actionUrl: params.content.deepLink,
-      });
-      subject = params.content.titleAr || rendered.subject;
-      htmlBody = rendered.html;
+      return {
+        templateKey,
+        locale,
+        subject: rendered.subject,
+        html: rendered.html,
+        text: rendered.text,
+      };
     }
 
-    const fromAddress = process.env.EMAIL_FROM_ADDRESS || 'noreply@souqnaa.com';
-    const fromName = process.env.EMAIL_FROM_NAME || 'سوقناا';
+    const fallbackSubject =
+      (locale === 'ar' ? params.content.titleAr : params.content.titleEn) || 'SOUQNAA Notification';
+    const fallbackBody =
+      (locale === 'ar' ? params.content.bodyAr : params.content.bodyEn) || '';
+    const rendered = renderEmailTemplate('WELCOME', locale, {
+      name: recipientName,
+      promotionTitle: fallbackSubject,
+      promotionDescription: fallbackBody,
+      actionUrl: resolvedActionUrl,
+    });
 
-    // 3. Send via Nodemailer SMTP if configured, else log in development
-    if (this.isConfigured && this.transporter) {
+    return {
+      templateKey: undefined,
+      locale,
+      subject: fallbackSubject || rendered.subject,
+      html: rendered.html,
+      text: fallbackBody || rendered.text,
+    };
+  }
+
+  private resolveProviderChain(mode: EmailProviderSelectionMode): {
+    primary: EmailProviderId;
+    secondary: EmailProviderId | null;
+  } {
+    switch (mode) {
+      case 'RESEND_ONLY':
+        return { primary: 'RESEND', secondary: null };
+      case 'SES_ONLY':
+        return { primary: 'SES', secondary: null };
+      case 'RESEND_PRIMARY_SES_FALLBACK':
+        return { primary: 'RESEND', secondary: 'SES' };
+      case 'SES_PRIMARY_RESEND_FALLBACK':
+        return { primary: 'SES', secondary: 'RESEND' };
+      case 'SMTP_ONLY':
+        return { primary: 'SMTP', secondary: null };
+      case 'SANDBOX':
+      default:
+        return { primary: 'RESEND', secondary: 'SES' };
+    }
+  }
+
+  private getProviderMaxSendRate(providerId: EmailProviderId): number {
+    const cfg = resolveEmailConfig();
+    if (providerId === 'RESEND') return cfg.resend.maxSendRate;
+    if (providerId === 'SES') return sesEmailAdapter.getEffectiveMaxSendRate();
+    return 20;
+  }
+
+  private getProviderRetries(providerId: EmailProviderId): number {
+    const cfg = resolveEmailConfig();
+    if (providerId === 'RESEND') return cfg.resend.maxRetries;
+    if (providerId === 'SES') return cfg.ses.maxRetries;
+    return cfg.smtp.maxRetries;
+  }
+
+  private getProviderTimeout(providerId: EmailProviderId): number {
+    const cfg = resolveEmailConfig();
+    if (providerId === 'RESEND') return cfg.resend.timeoutMs;
+    if (providerId === 'SES') return cfg.ses.timeoutMs;
+    return cfg.smtp.timeoutMs;
+  }
+
+  private async ensureDeliveryRecord(
+    params: ProviderSendParams,
+    initialProvider: string
+  ): Promise<string | undefined> {
+    const existingId = params.metadata?.deliveryId || params.data?.deliveryId;
+    if (existingId) return String(existingId);
+
+    // Only create a standalone NotificationDelivery row when invoked directly (outside NotificationDeliveryService)
+    if (params.metadata?.skipDeliveryRecord || params.data?.skipDeliveryRecord) {
+      return undefined;
+    }
+
+    try {
+      const created = await prisma.notificationDelivery.create({
+        data: {
+          notificationId: params.notificationId || null,
+          recipientId: params.recipientId || 'direct',
+          channel: NotificationChannel.EMAIL,
+          provider: initialProvider,
+          status: NotificationDeliveryStatus.PROCESSING,
+          attemptCount: 1,
+        },
+      });
+      return created.id;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private async finalizeDeliveryRecord(
+    deliveryId: string | undefined,
+    notificationId: string | undefined,
+    data: {
+      provider: string;
+      status: NotificationDeliveryStatus;
+      error?: string;
+      messageId?: string;
+      idempotencyKey?: string;
+      failoverFrom?: string;
+    }
+  ): Promise<void> {
+    if (deliveryId) {
       try {
-        const info = await this.transporter.sendMail({
-          from: `"${fromName}" <${fromAddress}>`,
-          to: email,
-          subject,
-          text: textBody,
-          html: htmlBody,
+        await prisma.notificationDelivery.update({
+          where: { id: deliveryId },
+          data: {
+            provider: data.provider,
+            status: data.status,
+            sentAt: data.status === NotificationDeliveryStatus.SENT ? new Date() : undefined,
+            lastError: data.error ? data.error.slice(0, 500) : null,
+          },
         });
+      } catch (_) {}
+    }
 
-        console.log(`[Email Provider] Sent email to ${email} via SMTP | Template: ${templateKey || 'DEFAULT'} | MessageID: ${info.messageId}`);
-        return {
-          success: true,
-          provider: this.providerName,
-          channel: this.channel,
-          messageId: info.messageId,
+    if (notificationId && data.messageId) {
+      try {
+        const emailMeta = {
+          provider: data.provider,
+          messageId: data.messageId,
+          idempotencyKey: data.idempotencyKey,
+          status: data.status,
+          failoverFrom: data.failoverFrom,
+          updatedAt: new Date().toISOString(),
         };
-      } catch (err: any) {
-        console.error(`[Email Provider] SMTP delivery error to ${email}:`, err.message);
-        if (process.env.NODE_ENV !== 'production' || process.env.SMTP_SANDBOX === 'true') {
-          console.warn(`[Email Provider] Development mode: Gracefully falling back to sandbox delivery.`);
-          const simulatedId = `email_dev_${Date.now()}_${Math.random().toString(36).substring(7)}`;
+        await prisma.$executeRaw`
+          UPDATE "Notification"
+          SET "metadata" = jsonb_set(
+            CASE
+              WHEN "metadata" IS NOT NULL AND LEFT(BTRIM("metadata"), 1) = '{'
+                THEN "metadata"::jsonb
+              ELSE '{}'::jsonb
+            END,
+            '{email}',
+            ${JSON.stringify(emailMeta)}::jsonb,
+            true
+          )::text
+          WHERE "id" = ${notificationId}
+        `;
+      } catch (_) {}
+    }
+  }
+
+  private async triggerCircuitTripAdminAlert(providerId: EmailProviderId, lastError: string): Promise<void> {
+    if (process.env.EMAIL_SUPPRESS_CIRCUIT_ADMIN_ALERT === 'true') {
+      return;
+    }
+    try {
+      const { adminNotificationRouter } = await import('../services/admin-notification-router.service');
+      await adminNotificationRouter.routeAndDispatch({
+        eventType: 'QUEUE_PROVIDER_FAILURE',
+        category: 'ADMIN' as any,
+        priority: 'P1',
+        titleAr: `تنبيه: تعطل مزود البريد الإلكتروني (${providerId})`,
+        titleEn: `Alert: Email provider circuit opened (${providerId})`,
+        messageAr: `تم تفعيل قاطع الدائرة لمزود البريد ${providerId} بسبب تكرار الأخطاء: ${lastError}`,
+        messageEn: `Circuit breaker opened for email provider ${providerId} due to repeated failures: ${lastError}`,
+        incidentId: `email_circuit_${providerId}_${Math.floor(Date.now() / 300000)}`,
+        data: {
+          provider: providerId,
+          skipEmailChannel: true, // Prevent recursive email dispatch while email provider is degraded
+        },
+      });
+    } catch (_) {}
+  }
+
+  /**
+   * Executes sending through a single provider with per-provider rate-limiting and retry policy.
+   * Never retries permanent errors or non-idempotent ambiguous timeouts.
+   */
+  private async executeProviderAttempt(
+    providerId: EmailProviderId,
+    payload: EmailSendPayload,
+    priority?: string
+  ): Promise<EmailAdapterSendResult> {
+    const adapter = this.adapters[providerId];
+    if (!adapter) {
+      return {
+        success: false,
+        provider: providerId,
+        transport: 'REST_API',
+        idempotencyKey: payload.idempotencyKey,
+        error: `No adapter registered for provider ${providerId}`,
+        classification: {
+          code: 'PROVIDER_NOT_CONFIGURED',
+          retryableSameProvider: false,
+          failoverEligible: true,
+          ambiguous: false,
+          permanentGlobal: false,
+          permanentOnProvider: true,
+        },
+        latencyMs: 0,
+      };
+    }
+
+    if (!adapter.isConfigured()) {
+      return {
+        success: false,
+        provider: providerId,
+        transport: providerId === 'SES' ? 'AWS_SDK' : providerId === 'SMTP' ? 'SMTP' : 'REST_API',
+        idempotencyKey: payload.idempotencyKey,
+        error: `Email provider ${providerId} is not configured`,
+        classification: {
+          code: 'PROVIDER_NOT_CONFIGURED',
+          retryableSameProvider: false,
+          failoverEligible: true,
+          ambiguous: false,
+          permanentGlobal: false,
+          permanentOnProvider: true,
+        },
+        latencyMs: 0,
+      };
+    }
+
+    if (emailTrackingService.isCircuitOpen(providerId)) {
+      return {
+        success: false,
+        provider: providerId,
+        transport: providerId === 'SES' ? 'AWS_SDK' : 'REST_API',
+        idempotencyKey: payload.idempotencyKey,
+        error: `Circuit breaker is OPEN for ${providerId}`,
+        classification: {
+          code: 'CIRCUIT_OPEN',
+          retryableSameProvider: false,
+          failoverEligible: true,
+          ambiguous: false,
+          permanentGlobal: false,
+          permanentOnProvider: false,
+          statusCode: 503,
+        },
+        latencyMs: 0,
+      };
+    }
+
+    // Per-provider sliding-window rate limit guard
+    const maxRate = this.getProviderMaxSendRate(providerId);
+    const slot = await emailTrackingService.acquireProviderSendSlot(providerId, maxRate);
+    if (!slot.allowed) {
+      const isUrgent = priority === 'P0' || priority === 'P1' || priority === 'URGENT' || priority === 'HIGH';
+      if (!isUrgent && slot.waitMs && slot.waitMs <= 1100) {
+        await new Promise((r) => setTimeout(r, slot.waitMs));
+        const retrySlot = await emailTrackingService.acquireProviderSendSlot(providerId, maxRate);
+        if (!retrySlot.allowed) {
           return {
-            success: true,
-            provider: `${this.providerName}_SANDBOX`,
-            channel: this.channel,
-            messageId: simulatedId,
+            success: false,
+            provider: providerId,
+            transport: providerId === 'SES' ? 'AWS_SDK' : 'REST_API',
+            idempotencyKey: payload.idempotencyKey,
+            error: `Local send rate limit reached for ${providerId} (${maxRate}/sec)`,
+            classification: {
+              code: 'RATE_LIMITED',
+              retryableSameProvider: false,
+              failoverEligible: true,
+              ambiguous: false,
+              permanentGlobal: false,
+              permanentOnProvider: false,
+              statusCode: 429,
+              retryAfterMs: retrySlot.waitMs,
+            },
+            latencyMs: 0,
           };
         }
+      } else {
         return {
           success: false,
-          provider: this.providerName,
-          channel: this.channel,
-          error: err.message,
+          provider: providerId,
+          transport: providerId === 'SES' ? 'AWS_SDK' : 'REST_API',
+          idempotencyKey: payload.idempotencyKey,
+          error: `Local send rate limit reached for ${providerId} (${maxRate}/sec)`,
+          classification: {
+            code: 'RATE_LIMITED',
+            retryableSameProvider: false,
+            failoverEligible: true,
+            ambiguous: false,
+            permanentGlobal: false,
+            permanentOnProvider: false,
+            statusCode: 429,
+            retryAfterMs: slot.waitMs,
+          },
+          latencyMs: 0,
         };
       }
     }
 
-    // Dev/Sandbox fallback mode: Log formatted output without throwing
-    const simulatedId = `email_sim_${Date.now()}_${Math.random().toString(36).substring(7)}`;
-    console.log(`[Email Provider (Sandbox)] To: ${email} | Subject: "${subject}" | Template: ${templateKey || 'DEFAULT'}`);
+    const maxRetries =
+      emailTrackingService.getCircuitState(providerId) === 'HALF_OPEN'
+        ? 0
+        : this.getProviderRetries(providerId);
+    const timeoutMs = this.getProviderTimeout(providerId);
+    let lastResult!: EmailAdapterSendResult;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      lastResult = await adapter.send(payload, { timeoutMs });
+
+      if (lastResult.success) {
+        emailTrackingService.recordProviderSuccess(providerId, lastResult.latencyMs);
+        return lastResult;
+      }
+
+      const cls = lastResult.classification;
+      const errCode: EmailErrorCode = cls?.code || 'UNKNOWN_ERROR';
+      const { circuitTripped } = emailTrackingService.recordProviderFailure(
+        providerId,
+        errCode,
+        lastResult.error || 'Provider error',
+        lastResult.latencyMs
+      );
+      if (circuitTripped) {
+        void this.triggerCircuitTripAdminAlert(providerId, lastResult.error || errCode);
+      }
+
+      if (!cls?.retryableSameProvider || attempt >= maxRetries) {
+        break;
+      }
+
+      const baseDelay = cls.retryAfterMs
+        ? Math.min(2000, cls.retryAfterMs)
+        : Math.min(2000, 200 * Math.pow(2, attempt));
+      const jitter = Math.floor(Math.random() * 50);
+      await new Promise((r) => setTimeout(r, baseDelay + jitter));
+    }
+
+    return lastResult;
+  }
+
+  async send(params: ProviderSendParams): Promise<ProviderSendResult> {
+    const cfg = resolveEmailConfig();
+    const correlationId =
+      params.correlationId ||
+      (params.metadata?.correlationId as string) ||
+      (params.data?.correlationId as string) ||
+      undefined;
+
+    // 1. Resolve recipient email & name
+    const { email, name: recipientName } = await this.resolveRecipient(params);
+    if (!email || email.endsWith('@social.souqna.ye')) {
+      return {
+        success: true,
+        provider: this.providerName,
+        channel: this.channel,
+        messageId: email ? 'placeholder_email_noop' : 'no_email_noop',
+        correlationId,
+      };
+    }
+
+    // 2. Render provider-independent Shopee-inspired template
+    const rendered = this.buildRenderedEmail(params, email, recipientName);
+    const idempotencyKey = this.resolveDeterministicIdempotencyKey(params, email, rendered.templateKey);
+
+    // 3. Suppression list check (bounces & spam complaints)
+    const suppressed = await emailTrackingService.isSuppressed(email);
+    if (suppressed) {
+      emailTrackingService.recordSuppressedSkip();
+      return {
+        success: false,
+        provider: this.providerName,
+        channel: this.channel,
+        error: `Recipient suppressed (${suppressed.eventType}): ${suppressed.reason}`,
+        errorCode: 'SUPPRESSED_RECIPIENT',
+        statusCode: 400,
+        suppressed: true,
+        permanentError: true,
+        retryable: false,
+        correlationId,
+      };
+    }
+
+    // 4. Check idempotency / duplicate prevention state
+    const existingIdemp = await emailTrackingService.getIdempotencyRecord(idempotencyKey);
+    if (existingIdemp && (existingIdemp.state === 'SENT' || existingIdemp.state === 'DELIVERED')) {
+      emailTrackingService.recordDuplicatePrevented();
+      return {
+        success: true,
+        provider: `EMAIL_${existingIdemp.provider || cfg.primaryProvider}`,
+        channel: this.channel,
+        messageId: existingIdemp.providerMessageId || `dedup_${idempotencyKey}`,
+        deduplicated: true,
+        providerAccepted: true,
+        deliveryId: existingIdemp.deliveryId,
+        correlationId,
+      };
+    }
+
+    // 5. Handle Sandbox Mode when explicitly enabled OR when no providers are configured in non-production
+    const { primary, secondary } = this.resolveProviderChain(cfg.mode);
+    const primaryConfigured = this.adapters[primary]?.isConfigured() ?? false;
+    const secondaryConfigured = secondary ? (this.adapters[secondary]?.isConfigured() ?? false) : false;
+
+    const shouldUseSandbox =
+      cfg.mode === 'SANDBOX' ||
+      process.env.EMAIL_SANDBOX === 'true' ||
+      process.env.SMTP_SANDBOX === 'true' ||
+      (process.env.NODE_ENV !== 'production' &&
+        !primaryConfigured &&
+        !secondaryConfigured &&
+        process.env.EMAIL_FAIL_ON_UNCONFIGURED !== 'true');
+
+    if (shouldUseSandbox) {
+      const simulatedId = `email_sim_${Date.now()}_${Math.random().toString(36).substring(7)}`;
+      const deliveryId = await this.ensureDeliveryRecord(params, 'EMAIL_SANDBOX');
+      await emailTrackingService.saveIdempotencyRecord({
+        idempotencyKey,
+        state: 'SENT',
+        provider: primary,
+        providerMessageId: simulatedId,
+        deliveryId,
+        notificationId: params.notificationId,
+        recipientEmail: email,
+        updatedAt: new Date().toISOString(),
+      });
+      await this.finalizeDeliveryRecord(deliveryId, params.notificationId, {
+        provider: 'EMAIL_SANDBOX',
+        status: NotificationDeliveryStatus.SENT,
+        messageId: simulatedId,
+        idempotencyKey,
+      });
+      console.log(
+        `[Email Engine (Sandbox)] To: ${emailTrackingService.maskEmail(email)} | Template: ${rendered.templateKey || 'DEFAULT'} | Mode: ${cfg.mode}`
+      );
+      return {
+        success: true,
+        provider: 'EMAIL_SANDBOX',
+        channel: this.channel,
+        messageId: simulatedId,
+        deliveryId,
+        providerAccepted: true,
+        correlationId,
+      };
+    }
+
+    // 6. Create/resolve delivery record
+    const deliveryId = await this.ensureDeliveryRecord(params, `EMAIL_${primary}`);
+
+    // 7. Ambiguous Timeout Reconciliation Guard:
+    // If a previous attempt left this email in AMBIGUOUS state, reconcile BEFORE attempting any send or failover.
+    if (existingIdemp?.state === 'AMBIGUOUS' && existingIdemp.lockedProvider) {
+      const reconciliation = await emailTrackingService.reconcileAmbiguousDelivery({
+        idempotencyKey,
+        primaryProvider: existingIdemp.lockedProvider,
+        providerMessageId: existingIdemp.providerMessageId,
+        waitMs: 0,
+      });
+
+      if (reconciliation.outcome === 'CONFIRMED_ACCEPTED') {
+        emailTrackingService.recordDuplicatePrevented();
+        await emailTrackingService.saveIdempotencyRecord({
+          ...existingIdemp,
+          state: 'SENT',
+          providerMessageId: reconciliation.messageId || existingIdemp.providerMessageId,
+          updatedAt: new Date().toISOString(),
+        });
+        await this.finalizeDeliveryRecord(deliveryId, params.notificationId, {
+          provider: `EMAIL_${existingIdemp.lockedProvider}`,
+          status: NotificationDeliveryStatus.SENT,
+          messageId: reconciliation.messageId || existingIdemp.providerMessageId,
+          idempotencyKey,
+        });
+        return {
+          success: true,
+          provider: `EMAIL_${existingIdemp.lockedProvider}`,
+          channel: this.channel,
+          messageId: reconciliation.messageId || existingIdemp.providerMessageId,
+          deduplicated: true,
+          providerAccepted: true,
+          deliveryId,
+          correlationId,
+        };
+      }
+
+      if (reconciliation.outcome === 'STILL_AMBIGUOUS') {
+        // Only Resend supports Idempotency-Key safe same-provider retry; cross-provider fallback remains blocked!
+        if (existingIdemp.lockedProvider !== 'RESEND') {
+          emailTrackingService.recordAmbiguousFallbackBlocked();
+          return {
+            success: false,
+            provider: `EMAIL_${existingIdemp.lockedProvider}`,
+            channel: this.channel,
+            error: `Ambiguous timeout on ${existingIdemp.lockedProvider} unresolved; resend/failover blocked to prevent duplicate email`,
+            errorCode: 'AMBIGUOUS_TIMEOUT',
+            statusCode: 504,
+            ambiguous: true,
+            retryable: false,
+            failoverAttempted: false,
+            deliveryId,
+            correlationId,
+          };
+        }
+      }
+    }
+
+    const fromEmailForProvider = (pid: EmailProviderId) =>
+      pid === 'RESEND'
+        ? cfg.resend.fromEmail
+        : pid === 'SES'
+          ? cfg.ses.fromEmail
+          : cfg.fromAddress;
+
+    const categoryUpper = String(params.category || params.data?.category || 'SYSTEM').toUpperCase();
+    const isMarketing = ['PROMOTION', 'FLASH_SALE', 'MEGA_CAMPAIGN', 'CART_ABANDONMENT'].includes(categoryUpper);
+    const marketingHeaders: Record<string, string> = isMarketing
+      ? {
+          'List-Unsubscribe': `<${config.domains.webBaseUrl.replace(/\/+$/, '')}/notifications/preferences>, <mailto:unsubscribe@souqnaa.com>`,
+          'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+        }
+      : {};
+
+    const buildPayloadForProvider = (pid: EmailProviderId): EmailSendPayload => ({
+      to: email,
+      fromEmail: fromEmailForProvider(pid),
+      fromName: cfg.fromName,
+      replyTo: params.replyTo || cfg.replyTo,
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+      idempotencyKey,
+      correlationId,
+      category: categoryUpper,
+      priority: params.priority || params.data?.priority,
+      templateKey: rendered.templateKey,
+      recipientType: String(params.metadata?.recipientType || params.data?.recipientType || 'CUSTOMER'),
+      recipientId: params.recipientId,
+      notificationId: params.notificationId,
+      tags: params.tags,
+      headers: marketingHeaders,
+    });
+
+    // If locked onto Resend due to prior ambiguous timeout, ONLY attempt Resend with same Idempotency-Key
+    const targetPrimary: EmailProviderId =
+      existingIdemp?.state === 'AMBIGUOUS' && existingIdemp.lockedProvider
+        ? existingIdemp.lockedProvider
+        : primary;
+    const allowSecondary =
+      existingIdemp?.state === 'AMBIGUOUS'
+        ? null
+        : secondary;
+
+    await emailTrackingService.saveIdempotencyRecord({
+      idempotencyKey,
+      state: 'PENDING',
+      provider: targetPrimary,
+      deliveryId,
+      notificationId: params.notificationId,
+      recipientEmail: email,
+      updatedAt: new Date().toISOString(),
+    });
+
+    // 8. Attempt Primary Provider
+    const primaryRes = await this.executeProviderAttempt(
+      targetPrimary,
+      buildPayloadForProvider(targetPrimary),
+      params.priority
+    );
+
+    if (primaryRes.success) {
+      const providerLabel = `EMAIL_${primaryRes.provider}`;
+      await emailTrackingService.saveIdempotencyRecord(
+        {
+          idempotencyKey,
+          state: 'SENT',
+          provider: primaryRes.provider,
+          providerMessageId: primaryRes.messageId,
+          deliveryId,
+          notificationId: params.notificationId,
+          recipientEmail: email,
+          updatedAt: new Date().toISOString(),
+        },
+        true
+      );
+      if (primaryRes.messageId) {
+        const orderRef =
+          params.entityType === 'ORDER'
+            ? params.entityId
+            : (params.data?.orderId || params.data?.orderNumber || params.metadata?.orderId || params.metadata?.orderNumber);
+        await emailTrackingService.recordMessageReference({
+          provider: primaryRes.provider,
+          providerMessageId: primaryRes.messageId,
+          idempotencyKey,
+          deliveryId,
+          notificationId: params.notificationId,
+          recipientEmail: email,
+          subject: rendered.subject,
+          eventType: String(params.metadata?.eventType || params.data?.eventType || rendered.templateKey || 'CUSTOM'),
+          audience: String(params.metadata?.recipientType || params.data?.recipientType || 'CUSTOMER'),
+          templateKey: rendered.templateKey,
+          orderId: orderRef ? String(orderRef) : undefined,
+          status: 'SENT',
+          createdAt: new Date().toISOString(),
+        });
+      }
+      await this.finalizeDeliveryRecord(deliveryId, params.notificationId, {
+        provider: providerLabel,
+        status: NotificationDeliveryStatus.SENT,
+        messageId: primaryRes.messageId,
+        idempotencyKey,
+      });
+
+      return {
+        success: true,
+        provider: providerLabel,
+        channel: this.channel,
+        messageId: primaryRes.messageId,
+        providerAccepted: true,
+        deliveryId,
+        rawStatus: primaryRes.rawStatus,
+        correlationId,
+      };
+    }
+
+    // 9. Handle Ambiguous Timeout on Primary Provider
+    if (primaryRes.classification?.ambiguous) {
+      await emailTrackingService.saveIdempotencyRecord(
+        {
+          idempotencyKey,
+          state: 'AMBIGUOUS',
+          provider: targetPrimary,
+          lockedProvider: targetPrimary,
+          deliveryId,
+          notificationId: params.notificationId,
+          recipientEmail: email,
+          errorCode: 'AMBIGUOUS_TIMEOUT',
+          lastError: primaryRes.error,
+          updatedAt: new Date().toISOString(),
+        },
+        true
+      );
+
+      const reconciled = await emailTrackingService.reconcileAmbiguousDelivery({
+        idempotencyKey,
+        primaryProvider: targetPrimary,
+        waitMs: cfg.queue.ambiguousReconcileWaitMs,
+      });
+
+      if (reconciled.outcome === 'CONFIRMED_ACCEPTED') {
+        const providerLabel = `EMAIL_${targetPrimary}`;
+        await emailTrackingService.saveIdempotencyRecord({
+          idempotencyKey,
+          state: 'SENT',
+          provider: targetPrimary,
+          providerMessageId: reconciled.messageId,
+          deliveryId,
+          notificationId: params.notificationId,
+          recipientEmail: email,
+          updatedAt: new Date().toISOString(),
+        });
+        await this.finalizeDeliveryRecord(deliveryId, params.notificationId, {
+          provider: providerLabel,
+          status: NotificationDeliveryStatus.SENT,
+          messageId: reconciled.messageId,
+          idempotencyKey,
+        });
+        return {
+          success: true,
+          provider: providerLabel,
+          channel: this.channel,
+          messageId: reconciled.messageId,
+          providerAccepted: true,
+          deliveryId,
+          correlationId,
+        };
+      }
+
+      if (reconciled.outcome === 'STILL_AMBIGUOUS') {
+        if (allowSecondary) {
+          emailTrackingService.recordAmbiguousFallbackBlocked();
+        }
+        await this.finalizeDeliveryRecord(deliveryId, params.notificationId, {
+          provider: `EMAIL_${targetPrimary}`,
+          status: NotificationDeliveryStatus.FAILED,
+          error: `AMBIGUOUS_TIMEOUT: ${primaryRes.error || 'Uncertain delivery acceptance; cross-provider fallback blocked'}`,
+          idempotencyKey,
+        });
+        return {
+          success: false,
+          provider: `EMAIL_${targetPrimary}`,
+          channel: this.channel,
+          error: primaryRes.error || 'Ambiguous provider timeout; fallback blocked to prevent duplicate delivery',
+          errorCode: 'AMBIGUOUS_TIMEOUT',
+          statusCode: 504,
+          ambiguous: true,
+          retryable: targetPrimary === 'RESEND',
+          failoverAttempted: false,
+          deliveryId,
+          correlationId,
+        };
+      }
+      // If reconciled === 'CONFIRMED_NOT_ACCEPTED', fall through safely to secondary failover!
+    }
+
+    // 10. Controlled Cross-Provider Failover (ONLY when primary definitively did not accept)
+    const canFailover =
+      Boolean(allowSecondary) &&
+      Boolean(primaryRes.classification?.failoverEligible) &&
+      !primaryRes.classification?.permanentGlobal;
+
+    if (canFailover && allowSecondary) {
+      const secondaryRes = await this.executeProviderAttempt(
+        allowSecondary,
+        buildPayloadForProvider(allowSecondary),
+        params.priority
+      );
+
+      emailTrackingService.recordFailoverTriggered(secondaryRes.success);
+
+      if (secondaryRes.success) {
+        const providerLabel = `EMAIL_${secondaryRes.provider}`;
+        await emailTrackingService.saveIdempotencyRecord(
+          {
+            idempotencyKey,
+            state: 'SENT',
+            provider: secondaryRes.provider,
+            providerMessageId: secondaryRes.messageId,
+            deliveryId,
+            notificationId: params.notificationId,
+            recipientEmail: email,
+            updatedAt: new Date().toISOString(),
+          },
+          true
+        );
+        if (secondaryRes.messageId) {
+          const orderRef =
+            params.entityType === 'ORDER'
+              ? params.entityId
+              : (params.data?.orderId || params.data?.orderNumber || params.metadata?.orderId || params.metadata?.orderNumber);
+          await emailTrackingService.recordMessageReference({
+            provider: secondaryRes.provider,
+            providerMessageId: secondaryRes.messageId,
+            idempotencyKey,
+            deliveryId,
+            notificationId: params.notificationId,
+            recipientEmail: email,
+            subject: rendered.subject,
+            eventType: String(params.metadata?.eventType || params.data?.eventType || rendered.templateKey || 'CUSTOM'),
+            audience: String(params.metadata?.recipientType || params.data?.recipientType || 'CUSTOMER'),
+            templateKey: rendered.templateKey,
+            orderId: orderRef ? String(orderRef) : undefined,
+            status: 'SENT',
+            createdAt: new Date().toISOString(),
+          });
+        }
+        await this.finalizeDeliveryRecord(deliveryId, params.notificationId, {
+          provider: providerLabel,
+          status: NotificationDeliveryStatus.SENT,
+          messageId: secondaryRes.messageId,
+          idempotencyKey,
+          failoverFrom: targetPrimary,
+        });
+
+        return {
+          success: true,
+          provider: providerLabel,
+          channel: this.channel,
+          messageId: secondaryRes.messageId,
+          providerAccepted: true,
+          failoverAttempted: true,
+          failoverFrom: targetPrimary,
+          deliveryId,
+          rawStatus: secondaryRes.rawStatus,
+          correlationId,
+        };
+      }
+
+      if (secondaryRes.classification?.ambiguous) {
+        await emailTrackingService.saveIdempotencyRecord(
+          {
+            idempotencyKey,
+            state: 'AMBIGUOUS',
+            provider: allowSecondary,
+            lockedProvider: allowSecondary,
+            deliveryId,
+            notificationId: params.notificationId,
+            recipientEmail: email,
+            errorCode: 'AMBIGUOUS_TIMEOUT',
+            lastError: secondaryRes.error,
+            updatedAt: new Date().toISOString(),
+          },
+          true
+        );
+      } else {
+        await emailTrackingService.saveIdempotencyRecord({
+          idempotencyKey,
+          state: 'FAILED',
+          provider: allowSecondary,
+          deliveryId,
+          notificationId: params.notificationId,
+          recipientEmail: email,
+          errorCode: secondaryRes.classification?.code || 'PROVIDER_UNAVAILABLE',
+          lastError: secondaryRes.error,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
+      const combinedError = `Primary(${targetPrimary}): ${primaryRes.error}; Fallback(${allowSecondary}): ${secondaryRes.error}`;
+      await this.finalizeDeliveryRecord(deliveryId, params.notificationId, {
+        provider: `EMAIL_${allowSecondary}`,
+        status: NotificationDeliveryStatus.FAILED,
+        error: combinedError,
+        idempotencyKey,
+        failoverFrom: targetPrimary,
+      });
+
+      return {
+        success: false,
+        provider: `EMAIL_${allowSecondary}`,
+        channel: this.channel,
+        error: combinedError,
+        errorCode: secondaryRes.classification?.code || 'PROVIDER_UNAVAILABLE',
+        statusCode: secondaryRes.classification?.statusCode || 503,
+        ambiguous: secondaryRes.classification?.ambiguous,
+        retryable: !secondaryRes.classification?.permanentGlobal,
+        permanentError: secondaryRes.classification?.permanentGlobal,
+        failoverAttempted: true,
+        failoverFrom: targetPrimary,
+        deliveryId,
+        correlationId,
+      };
+    }
+
+    // 11. Single-provider failure or non-failover permanent rejection
+    await emailTrackingService.saveIdempotencyRecord({
+      idempotencyKey,
+      state: 'FAILED',
+      provider: targetPrimary,
+      deliveryId,
+      notificationId: params.notificationId,
+      recipientEmail: email,
+      errorCode: primaryRes.classification?.code || 'UNKNOWN_ERROR',
+      lastError: primaryRes.error,
+      updatedAt: new Date().toISOString(),
+    });
+    await this.finalizeDeliveryRecord(deliveryId, params.notificationId, {
+      provider: `EMAIL_${targetPrimary}`,
+      status: NotificationDeliveryStatus.FAILED,
+      error: primaryRes.error,
+      idempotencyKey,
+    });
 
     return {
-      success: true,
-      provider: this.providerName,
+      success: false,
+      provider: `EMAIL_${targetPrimary}`,
       channel: this.channel,
-      messageId: simulatedId,
+      error: primaryRes.error || 'Email delivery failed',
+      errorCode: primaryRes.classification?.code || 'UNKNOWN_ERROR',
+      statusCode: primaryRes.classification?.statusCode || 503,
+      ambiguous: primaryRes.classification?.ambiguous,
+      retryable: Boolean(primaryRes.classification?.retryableSameProvider || (!primaryRes.classification?.permanentGlobal && !primaryRes.classification?.permanentOnProvider)),
+      permanentError: Boolean(primaryRes.classification?.permanentGlobal || primaryRes.classification?.permanentOnProvider),
+      rateLimited: primaryRes.classification?.code === 'RATE_LIMITED',
+      retryAfterMs: primaryRes.classification?.retryAfterMs,
+      failoverAttempted: false,
+      deliveryId,
+      correlationId,
     };
   }
 
   /**
-   * Helper to send a predefined template directly without constructing manual payloads
+   * Sends a predefined Shopee-inspired template directly without constructing manual payloads.
    */
   async sendTemplate(
     to: string,
     templateKey: EmailTemplateKey,
     locale: LocaleCode = 'ar',
-    data: EmailTemplateData = {}
+    data: EmailTemplateData = {},
+    options?: {
+      idempotencyKey?: string;
+      correlationId?: string;
+      priority?: string;
+      category?: string;
+    }
   ): Promise<ProviderSendResult> {
     const rendered = renderEmailTemplate(templateKey, locale, data);
     return this.send({
       recipientEmail: to,
       recipientId: data.userId || 'direct',
+      priority: options?.priority,
+      category: options?.category,
+      idempotencyKey: options?.idempotencyKey,
+      correlationId: options?.correlationId,
       content: {
         titleAr: rendered.subject,
         titleEn: rendered.subject,
@@ -278,10 +1297,251 @@ export class SmtpEmailProvider implements NotificationProvider {
       metadata: {
         emailTemplate: templateKey,
         locale,
+        idempotencyKey: options?.idempotencyKey,
+        correlationId: options?.correlationId,
         ...data,
       },
     });
   }
+
+  /**
+   * Batch processing for campaigns & high-volume notifications.
+   * Uses Resend native batch API when primary is Resend and failover/suppression allow,
+   * otherwise runs concurrency-bounded parallel dispatch respecting provider rate limits.
+   */
+  async sendBatch(items: EmailBatchSendItem[]): Promise<ProviderSendResult[]> {
+    if (items.length === 0) return [];
+    const cfg = resolveEmailConfig();
+    const { primary } = this.resolveProviderChain(cfg.mode);
+    const results: ProviderSendResult[] = new Array(items.length);
+
+    // Filter out suppressed, placeholder, or already-deduplicated emails first
+    const eligibleEntries: Array<{ idx: number; item: EmailBatchSendItem; payload: EmailSendPayload }> = [];
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const cleanEmail = emailTrackingService.normalizeEmail(item.to);
+      if (!cleanEmail || cleanEmail.endsWith('@social.souqna.ye')) {
+        results[i] = {
+          success: true,
+          provider: this.providerName,
+          channel: this.channel,
+          messageId: 'placeholder_email_noop',
+        };
+        continue;
+      }
+
+      const suppressed = await emailTrackingService.isSuppressed(cleanEmail);
+      if (suppressed) {
+        emailTrackingService.recordSuppressedSkip();
+        results[i] = {
+          success: false,
+          provider: this.providerName,
+          channel: this.channel,
+          suppressed: true,
+          permanentError: true,
+          errorCode: 'SUPPRESSED_RECIPIENT',
+          error: `Recipient suppressed (${suppressed.eventType})`,
+        };
+        continue;
+      }
+
+      const rendered = renderEmailTemplate(item.templateKey, item.locale || 'ar', item.data || {});
+      const idempotencyKey =
+        item.idempotencyKey ||
+        `batch_${item.templateKey}_${emailTrackingService.hashEmail(cleanEmail).slice(0, 12)}_${crypto.randomUUID()}`;
+
+      const existing = await emailTrackingService.getIdempotencyRecord(idempotencyKey);
+      if (existing && (existing.state === 'SENT' || existing.state === 'DELIVERED')) {
+        emailTrackingService.recordDuplicatePrevented();
+        results[i] = {
+          success: true,
+          provider: `EMAIL_${existing.provider || primary}`,
+          channel: this.channel,
+          messageId: existing.providerMessageId,
+          deduplicated: true,
+        };
+        continue;
+      }
+
+      eligibleEntries.push({
+        idx: i,
+        item,
+        payload: {
+          to: cleanEmail,
+          fromEmail: primary === 'RESEND' ? cfg.resend.fromEmail : primary === 'SES' ? cfg.ses.fromEmail : cfg.fromAddress,
+          fromName: cfg.fromName,
+          replyTo: cfg.replyTo,
+          subject: rendered.subject,
+          html: rendered.html,
+          text: rendered.text,
+          idempotencyKey,
+          correlationId: item.correlationId,
+          category: item.category || 'PROMOTION',
+          priority: item.priority || 'P3',
+          templateKey: item.templateKey,
+          recipientId: item.recipientId || 'direct',
+        },
+      });
+    }
+
+    if (eligibleEntries.length === 0) {
+      return results;
+    }
+
+    // Native Resend batch API fast-path when Resend is primary, configured, healthy, and not in sandbox
+    const resendAdapter = this.adapters.RESEND;
+    const canUseResendBatch =
+      primary === 'RESEND' &&
+      !cfg.sandboxEnabled &&
+      cfg.mode !== 'SANDBOX' &&
+      resendAdapter?.isConfigured() &&
+      !cfg.resend.useSmtp &&
+      !emailTrackingService.isCircuitOpen('RESEND') &&
+      typeof resendAdapter.sendBatch === 'function';
+
+    if (canUseResendBatch) {
+      const batchRes = await resendAdapter.sendBatch!(eligibleEntries.map((e) => e.payload));
+      for (let j = 0; j < eligibleEntries.length; j++) {
+        const entry = eligibleEntries[j];
+        const res = batchRes[j];
+        if (res?.success) {
+          emailTrackingService.recordProviderSuccess('RESEND', res.latencyMs);
+          await emailTrackingService.saveIdempotencyRecord({
+            idempotencyKey: entry.payload.idempotencyKey,
+            state: 'SENT',
+            provider: 'RESEND',
+            providerMessageId: res.messageId,
+            recipientEmail: entry.payload.to,
+            updatedAt: new Date().toISOString(),
+          });
+          if (res.messageId) {
+            await emailTrackingService.recordMessageReference({
+              provider: 'RESEND',
+              providerMessageId: res.messageId,
+              idempotencyKey: entry.payload.idempotencyKey,
+              recipientEmail: entry.payload.to,
+              status: 'SENT',
+              createdAt: new Date().toISOString(),
+            });
+          }
+          results[entry.idx] = {
+            success: true,
+            provider: 'EMAIL_RESEND',
+            channel: this.channel,
+            messageId: res.messageId,
+            providerAccepted: true,
+          };
+        } else {
+          // Fallback individual send (allows SES failover if eligible and non-ambiguous!)
+          results[entry.idx] = await this.send({
+            recipientEmail: entry.item.to,
+            recipientId: entry.item.recipientId || 'direct',
+            priority: entry.item.priority,
+            category: entry.item.category,
+            idempotencyKey: entry.payload.idempotencyKey,
+            correlationId: entry.item.correlationId,
+            content: {
+              titleAr: entry.payload.subject,
+              titleEn: entry.payload.subject,
+              bodyAr: entry.payload.text,
+              bodyEn: entry.payload.text,
+            },
+            metadata: {
+              emailTemplate: entry.item.templateKey,
+              locale: entry.item.locale || 'ar',
+              ...(entry.item.data || {}),
+            },
+          });
+        }
+      }
+      return results;
+    }
+
+    // Concurrency-bounded worker pool for SES / SMTP / Sandbox
+    const concurrency = cfg.queue.concurrency;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, eligibleEntries.length) }, async () => {
+      while (cursor < eligibleEntries.length) {
+        const current = eligibleEntries[cursor++];
+        results[current.idx] = await this.sendTemplate(
+          current.item.to,
+          current.item.templateKey,
+          current.item.locale || 'ar',
+          { ...(current.item.data || {}), userId: current.item.recipientId },
+          {
+            idempotencyKey: current.payload.idempotencyKey,
+            correlationId: current.item.correlationId,
+            priority: current.item.priority,
+            category: current.item.category,
+          }
+        );
+      }
+    });
+    await Promise.all(workers);
+
+    return results;
+  }
+
+  /**
+   * Checks identity verification, sandbox/production status, and quotas for configured providers.
+   */
+  async verifyProvidersHealth(): Promise<{
+    config: {
+      mode: EmailProviderSelectionMode;
+      primaryProvider: EmailProviderId;
+      fallbackProvider: EmailProviderId | null;
+      failoverEnabled: boolean;
+      sandboxEnabled: boolean;
+    };
+    identities: ProviderIdentityHealth[];
+    metrics: ReturnType<typeof emailTrackingService.getMetricsSnapshot>;
+  }> {
+    const cfg = resolveEmailConfig();
+    const checks = await Promise.all([
+      this.adapters.RESEND.verifyIdentityAndHealth
+        ? this.adapters.RESEND.verifyIdentityAndHealth()
+        : Promise.resolve({
+            provider: 'RESEND' as const,
+            configured: false,
+            healthy: false,
+            fromEmail: cfg.resend.fromEmail,
+            domain: '',
+            domainVerified: null,
+            sandboxMode: null,
+            productionAccessEnabled: null,
+            checkedAt: new Date().toISOString(),
+          }),
+      this.adapters.SES.verifyIdentityAndHealth
+        ? this.adapters.SES.verifyIdentityAndHealth()
+        : Promise.resolve({
+            provider: 'SES' as const,
+            configured: false,
+            healthy: false,
+            fromEmail: cfg.ses.fromEmail,
+            domain: '',
+            domainVerified: null,
+            sandboxMode: null,
+            productionAccessEnabled: null,
+            checkedAt: new Date().toISOString(),
+          }),
+    ]);
+
+    return {
+      config: {
+        mode: cfg.mode,
+        primaryProvider: cfg.primaryProvider,
+        fallbackProvider: cfg.fallbackProvider,
+        failoverEnabled: cfg.failoverEnabled,
+        sandboxEnabled: cfg.sandboxEnabled,
+      },
+      identities: checks,
+      metrics: emailTrackingService.getMetricsSnapshot(),
+    };
+  }
 }
 
-export const smtpEmailProvider = new SmtpEmailProvider();
+export class SmtpEmailProvider extends EmailEngineProvider {}
+
+export const emailProvider = new EmailEngineProvider();
+export const smtpEmailProvider = emailProvider;

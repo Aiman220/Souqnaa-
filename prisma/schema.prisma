@@ -36,6 +36,22 @@ enum SellerStatus {
   REJECTED
 }
 
+enum VerificationDocumentType {
+  ID_FRONT
+  ID_BACK
+  SELFIE
+  BUSINESS_LICENSE
+  STORE_INFO
+  BANK_PAYMENT
+}
+
+enum VerificationItemStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  RESUBMITTED
+}
+
 enum AddressType {
   HOME
   WORK
@@ -748,6 +764,12 @@ model Seller {
   businessDocUrl    String?        // CR or Freelance certificate document URL
   verificationNotes String?        // Admin verification approval notes
   rejectionReason   String?        // Admin rejection reason
+  rejectionReasonCode    String?   // Predefined application-level rejection reason code
+  correctiveInstructions String?   // Application-level corrective instructions
+  resubmissionEligible   Boolean   @default(true)
+  lastReviewedByAdminId  String?
+  lastReviewedAt         DateTime?
+  verificationVersion    Int       @default(0) // Optimistic concurrency guard for reviews
   isOnboarded       Boolean        @default(false) // Completed onboarding wizard
   verifiedAt     DateTime?
   // Seller Cash On Delivery & Financial Standing
@@ -793,9 +815,71 @@ model Seller {
   settlements           Settlement[]
   performance           SellerPerformance?
   performanceSnapshots  SellerPerformanceSnapshot[]
+  verificationDocuments SellerVerificationDocument[]
+  verificationHistory   SellerVerificationHistory[]
 
   @@index([status])
   @@index([isFinanciallyRestricted])
+}
+
+model SellerVerificationDocument {
+  id                      String                    @id @default(uuid())
+  sellerId                String
+  seller                  Seller                    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  documentType            VerificationDocumentType
+  status                  VerificationItemStatus    @default(PENDING)
+  fileUrl                 String?
+  storageKey              String?
+  mimeType                String?
+  fileSize                Int?
+  checksum                String?
+  rejectionReasonCode     String?
+  rejectionReason         String?
+  correctiveInstructions  String?
+  reviewNotes             String?
+  reviewedByAdminId       String?
+  reviewedAt              DateTime?
+  resubmissionEligible    Boolean                   @default(true)
+  reverificationRequired  Boolean                   @default(false)
+  submissionCount         Int                       @default(0)
+  version                 Int                       @default(1)
+  submittedAt             DateTime?
+  resubmittedAt           DateTime?
+  createdAt               DateTime                  @default(now())
+  updatedAt               DateTime                  @updatedAt
+
+  history                 SellerVerificationHistory[]
+
+  @@unique([sellerId, documentType])
+  @@index([sellerId])
+  @@index([status])
+}
+
+model SellerVerificationHistory {
+  id                      String                      @id @default(uuid())
+  sellerId                String
+  seller                  Seller                      @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  documentId              String?
+  document                SellerVerificationDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  documentType            VerificationDocumentType?
+  action                  String                      // SUBMITTED, RESUBMITTED, DOCUMENT_APPROVED, DOCUMENT_REJECTED, REVERIFICATION_REQUESTED, APPLICATION_APPROVED, APPLICATION_REJECTED
+  previousStatus          String?
+  newStatus               String
+  previousFileUrl         String?
+  newFileUrl              String?
+  rejectionReasonCode     String?
+  rejectionReason         String?
+  correctiveInstructions  String?
+  reviewNotes             String?
+  actorId                 String
+  actorRole               String                      // ADMIN, SELLER, SYSTEM
+  resubmissionEligible    Boolean?
+  metadata                String?                     // JSON details
+  createdAt               DateTime                    @default(now())
+
+  @@index([sellerId, createdAt(sort: Desc)])
+  @@index([documentId, createdAt(sort: Desc)])
+  @@index([documentType])
 }
 
 model Store {

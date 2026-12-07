@@ -5,6 +5,7 @@ import {
   NotificationPriority,
   AppType,
 } from '../notification.types';
+import { VERIFICATION_DOCUMENT_DEFINITIONS } from '../../sellers/seller-verification.constants';
 
 export class NotificationEventFactory {
   // ── Orders ────────────────────────────────────────────────────────────────
@@ -938,7 +939,12 @@ export class NotificationEventFactory {
     eventType:
       | 'STORE_VERIFICATION_APPROVED'
       | 'STORE_VERIFICATION_REJECTED'
+      | 'STORE_VERIFICATION_DOCUMENT_REJECTED'
+      | 'STORE_VERIFICATION_DOCUMENT_APPROVED'
       | 'STORE_VERIFICATION_SUBMITTED'
+      | 'STORE_VERIFICATION_RESUBMITTED'
+      | 'STORE_VERIFICATION_REVIEW_COMPLETED'
+      | 'STORE_VERIFICATION_REVERIFICATION_REQUIRED'
       | 'STORE_SUSPENDED'
       | 'STORE_ACTIVATED'
       | 'STORE_BADGE_GRANTED'
@@ -950,24 +956,97 @@ export class NotificationEventFactory {
     sellerName?: string;
     notes?: string;
     reason?: string;
+    reasonCode?: string;
+    correctiveInstructions?: string;
+    documentType?: string;
+    documentNameAr?: string;
+    documentNameEn?: string;
+    nextActionAr?: string;
+    nextActionEn?: string;
+    approvedCount?: number;
+    rejectedCount?: number;
+    pendingCount?: number;
+    verificationVersion?: number;
+    operationId?: string;
+    idempotencyKey?: string;
     deepLink?: string;
   }): DomainNotificationEvent {
     const isUrgent =
       params.eventType === 'STORE_VERIFICATION_REJECTED' ||
+      params.eventType === 'STORE_VERIFICATION_DOCUMENT_REJECTED' ||
+      params.eventType === 'STORE_VERIFICATION_REVERIFICATION_REQUIRED' ||
       params.eventType === 'STORE_SUSPENDED';
 
-    const defaultDeepLink =
-      params.eventType === 'STORE_SUSPENDED'
-        ? 'souqnaa://seller/settings'
-        : params.eventType === 'STORE_ACTIVATED' ||
-          params.eventType === 'STORE_BADGE_GRANTED' ||
-          params.eventType === 'STORE_BADGE_REVOKED'
-        ? 'souqnaa://seller/store'
-        : 'souqnaa://seller/verification';
+    const docTypeNormalized = params.documentType
+      ? params.documentType.trim().toUpperCase()
+      : undefined;
+    const docDef =
+      docTypeNormalized &&
+      Object.prototype.hasOwnProperty.call(VERIFICATION_DOCUMENT_DEFINITIONS, docTypeNormalized)
+        ? VERIFICATION_DOCUMENT_DEFINITIONS[
+            docTypeNormalized as keyof typeof VERIFICATION_DOCUMENT_DEFINITIONS
+          ]
+        : undefined;
+
+    const documentNameAr =
+      params.documentNameAr || docDef?.titleAr || docTypeNormalized || '';
+    const documentNameEn =
+      params.documentNameEn || docDef?.titleEn || docTypeNormalized || '';
+
+    const instructions = (params.correctiveInstructions || params.notes || '').trim();
+    const isRejection =
+      params.eventType === 'STORE_VERIFICATION_REJECTED' ||
+      params.eventType === 'STORE_VERIFICATION_DOCUMENT_REJECTED' ||
+      params.eventType === 'STORE_VERIFICATION_REVERIFICATION_REQUIRED';
+
+    const resolvedNextActionAr =
+      params.nextActionAr ||
+      (instructions
+        ? `الإجراء المطلوب: ${instructions}`
+        : isRejection
+        ? docTypeNormalized
+          ? 'يرجى استبدال المستند المرفوض وإعادة إرساله للمراجعة.'
+          : 'يرجى مراجعة أسباب الرفض وتحديث المستندات المطلوبة ثم إعادة الإرسال.'
+        : '');
+    const resolvedNextActionEn =
+      params.nextActionEn ||
+      (instructions
+        ? `Next action: ${instructions}`
+        : isRejection
+        ? docTypeNormalized
+          ? 'Please replace the rejected document and resubmit it for review.'
+          : 'Please review the rejection reasons, update the required items, and resubmit.'
+        : '');
+
+    const nextActionSuffixAr = resolvedNextActionAr ? ` — ${resolvedNextActionAr}` : '';
+    const nextActionSuffixEn = resolvedNextActionEn ? ` — ${resolvedNextActionEn}` : '';
+
+    let defaultDeepLink = 'souqnaa://seller/verification';
+    if (params.eventType === 'STORE_SUSPENDED') {
+      defaultDeepLink = 'souqnaa://seller/settings';
+    } else if (
+      params.eventType === 'STORE_ACTIVATED' ||
+      params.eventType === 'STORE_BADGE_GRANTED' ||
+      params.eventType === 'STORE_BADGE_REVOKED'
+    ) {
+      defaultDeepLink = 'souqnaa://seller/store';
+    } else if (docTypeNormalized) {
+      defaultDeepLink = `souqnaa://seller/verification?documentType=${encodeURIComponent(
+        docTypeNormalized
+      )}`;
+    }
+
+    const versionOrOp =
+      params.operationId ||
+      (params.verificationVersion !== undefined ? `v${params.verificationVersion}` : 'latest');
+
+    const resolvedIdempotencyKey =
+      params.idempotencyKey ||
+      `store_verif_${params.sellerId}_${params.eventType}_${docTypeNormalized || 'APP'}_${versionOrOp}`;
 
     return {
       eventId: randomUUID(),
-      idempotencyKey: `store_verif_${params.sellerId}_${params.eventType}_${Date.now()}`,
+      idempotencyKey: resolvedIdempotencyKey,
       eventType: params.eventType,
       category: NotificationCategory.SELLER,
       priority: isUrgent ? NotificationPriority.URGENT : NotificationPriority.HIGH,
@@ -982,6 +1061,20 @@ export class NotificationEventFactory {
         sellerName: params.sellerName,
         notes: params.notes,
         reason: params.reason,
+        reasonCode: params.reasonCode,
+        correctiveInstructions: instructions || undefined,
+        documentType: docTypeNormalized,
+        documentNameAr: documentNameAr || undefined,
+        documentNameEn: documentNameEn || undefined,
+        nextActionAr: resolvedNextActionAr || undefined,
+        nextActionEn: resolvedNextActionEn || undefined,
+        nextActionSuffixAr,
+        nextActionSuffixEn,
+        approvedCount: params.approvedCount,
+        rejectedCount: params.rejectedCount,
+        pendingCount: params.pendingCount,
+        verificationVersion: params.verificationVersion,
+        operationId: params.operationId,
         deepLink: params.deepLink || defaultDeepLink,
       },
       bypassQuietHours: true,

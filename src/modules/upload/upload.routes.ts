@@ -260,9 +260,19 @@ router.post('/', uploadFileLimiter, upload.single('file'), async (req: Request, 
     enforceFolderFileSizeLimit(req.file, folder);
 
     // Deep magic-bytes validation (§7: "Do not trust client-provided MIME types or file extensions")
-    ImageProcessorService.detectMimeFromBuffer(req.file.buffer);
+    const detected = ImageProcessorService.detectMimeFromBuffer(req.file.buffer);
+    if (detected.isImage && (folder === 'seller-verification' || folder === 'documents')) {
+      const meta = await ImageProcessorService.inspectImage(req.file.buffer);
+      if (meta.width < 100 || meta.height < 100) {
+        throw new AppError('أبعاد صورة المستند صغيرة جداً (الحد الأدنى 100x100 بكسل)', 400, 'IMAGE_DIMENSIONS_TOO_SMALL');
+      }
+    }
 
-    const result = await storageService.uploadFile(req.file, folder);
+    const ownerPrefix =
+      (folder === 'seller-verification' || folder === 'documents') && (req as any).user?.userId
+        ? String((req as any).user.userId)
+        : undefined;
+    const result = await storageService.uploadFile(req.file, folder, { ownerPrefix });
 
     ResponseUtil.created(res, result, 'File uploaded successfully');
   } catch (error) {
@@ -281,11 +291,21 @@ router.post('/multiple', uploadFileLimiter, upload.array('files', 10), async (re
 
     for (const f of files) {
       enforceFolderFileSizeLimit(f, folder);
-      ImageProcessorService.detectMimeFromBuffer(f.buffer);
+      const detected = ImageProcessorService.detectMimeFromBuffer(f.buffer);
+      if (detected.isImage && (folder === 'seller-verification' || folder === 'documents')) {
+        const meta = await ImageProcessorService.inspectImage(f.buffer);
+        if (meta.width < 100 || meta.height < 100) {
+          throw new AppError('أبعاد صورة المستند صغيرة جداً (الحد الأدنى 100x100 بكسل)', 400, 'IMAGE_DIMENSIONS_TOO_SMALL');
+        }
+      }
     }
 
+    const ownerPrefix =
+      (folder === 'seller-verification' || folder === 'documents') && (req as any).user?.userId
+        ? String((req as any).user.userId)
+        : undefined;
     const results = await Promise.all(
-      files.map((f) => storageService.uploadFile(f, folder))
+      files.map((f) => storageService.uploadFile(f, folder, { ownerPrefix }))
     );
 
     ResponseUtil.created(res, results, 'Files uploaded successfully');
@@ -384,11 +404,16 @@ router.post('/presign', uploadFileLimiter, async (req: Request, res: Response, n
     const maxSize = FOLDER_MAX_SIZES[folder] || 15 * 1024 * 1024;
     validatePresignFileSize(fileSize, maxSize);
 
+    const ownerPrefix =
+      (folder === 'seller-verification' || folder === 'documents') && (req as any).user?.userId
+        ? String((req as any).user.userId)
+        : undefined;
     const presigned = await storageService.createPresignedUploadUrl(
       folder,
       filename,
       mimeType,
-      fileSize
+      fileSize,
+      { ownerPrefix }
     );
 
     ResponseUtil.success(res, presigned, 'تم إنشاء رابط الرفع المباشر بنجاح');

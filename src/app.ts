@@ -336,7 +336,14 @@ export const createApp = (): Application => {
     next();
   });
 
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({
+    limit: '10mb',
+    verify: (req: any, _res, buf) => {
+      if (req.originalUrl && req.originalUrl.includes('/notifications/webhooks/')) {
+        req.rawBody = buf;
+      }
+    },
+  }));
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
   app.use(cookieParser());
   app.use(morgan(config.env === 'development' ? 'dev' : 'combined'));
@@ -347,7 +354,32 @@ export const createApp = (): Application => {
   app.use(trafficProtectionService.loadSheddingMiddleware());
   app.use(appVersionGate);
 
-  // Static uploads directory with seamless fallback to R2 storage endpoint
+  // Static uploads directory with private-prefix protection & seamless fallback to R2 storage endpoint
+  const PRIVATE_UPLOAD_PREFIXES = [
+    'chat/',
+    'refunds/',
+    'refund-evidence/',
+    'support/',
+    'disputes/',
+    'documents/',
+    'seller-verification/',
+    'customer-deposits/',
+    'finance_proofs/',
+    'withdrawals/',
+    'reports/',
+  ];
+  app.use('/uploads', (req: Request, res: Response, next) => {
+    const relPath = (req.path || '').replace(/^\/+/, '');
+    if (PRIVATE_UPLOAD_PREFIXES.some((prefix) => relPath.startsWith(prefix))) {
+      res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN_PRIVATE_ASSET',
+        message: 'Access to private documents requires authenticated authorization.',
+      });
+      return;
+    }
+    next();
+  });
   app.use('/uploads', express.static(path.resolve(process.cwd(), config.storage.uploadDir)));
   app.get('/uploads/*', (req: Request, res: Response) => {
     const fileKey = req.params[0];

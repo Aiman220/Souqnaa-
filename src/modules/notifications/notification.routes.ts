@@ -1,5 +1,5 @@
 import { SocketService } from '../../services/websocket/socket.service';
-import { Router, Request, Response, NextFunction } from 'express';
+import express, { Router, Request, Response, NextFunction } from 'express';
 import { prisma } from '../../database/prisma';
 import { authenticate } from '../../middleware/auth.middleware';
 import { ResponseUtil } from '../../utils/response.util';
@@ -12,10 +12,71 @@ import { NotificationEventFactory } from './events/domain-events';
 import { NotificationCategory, NotificationPriority, NotificationChannel, AppType, normalizePriority } from './notification.types';
 import { adminNotificationRouter } from './services/admin-notification-router.service';
 import { smtpEmailProvider } from './providers/email.provider';
+import { emailTrackingService } from './services/email-tracking.service';
 import { smsNotificationProvider } from './providers/sms.provider';
 import { EmailTemplateKey } from './templates/email-templates';
+import { adminEmailRoutes } from './admin-email.routes';
 
 const router = Router();
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// EMAIL PROVIDER WEBHOOKS (Unauthenticated — protected by Svix / SNS signatures)
+// Mounted BEFORE router.use(authenticate)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// POST /api/v1/notifications/webhooks/resend — Resend delivery, bounce, complaint events
+router.post('/webhooks/resend', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rawBody = (req as any).rawBody || JSON.stringify(req.body || {});
+    const result = await emailTrackingService.processResendWebhook({
+      rawBody,
+      headers: req.headers,
+      payload: req.body,
+    });
+
+    if (!result.accepted) {
+      const statusCode = result.eventType === 'SIGNATURE_INVALID' ? 401 : 400;
+      return res.status(statusCode).json({ success: false, ...result });
+    }
+
+    return res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /api/v1/notifications/webhooks/ses — Amazon SES SNS bounce, complaint, delivery, reject
+router.post(
+  '/webhooks/ses',
+  express.text({ type: 'text/plain', limit: '1mb' }),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const rawBody = (req as any).rawBody || (typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}));
+      let parsedPayload: any = typeof req.body === 'object' ? req.body : undefined;
+      if (!parsedPayload && typeof req.body === 'string') {
+        try {
+          parsedPayload = JSON.parse(req.body);
+        } catch (_) {}
+      }
+
+      const result = await emailTrackingService.processSesSnsWebhook({
+        rawBody,
+        headers: req.headers,
+        payload: parsedPayload,
+      });
+
+      if (!result.accepted) {
+        const statusCode = result.eventType === 'SIGNATURE_INVALID' ? 403 : 400;
+        return res.status(statusCode).json({ success: false, ...result });
+      }
+
+      return res.status(200).json({ success: true, ...result });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
 router.use(authenticate);
 
 // ==============================================================================
@@ -543,6 +604,11 @@ router.post('/admin/test-send', async (req: Request, res: Response, next: NextFu
     next(error);
   }
 });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ADMIN: CENTRALIZED EMAIL ENGINE MANAGEMENT & MONITORING
+// ═══════════════════════════════════════════════════════════════════════════════
+router.use('/admin/email', adminEmailRoutes);
 
 // POST /api/v1/notifications/test-email — Test sending any of the 14 email templates
 router.post('/test-email', async (req: Request, res: Response, next: NextFunction) => {

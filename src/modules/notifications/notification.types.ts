@@ -72,6 +72,9 @@ export interface AdminNotificationPreferences {
   // Temporary Mute
   mutedUntil: string | null;
 
+  // Optional Email Channel Override (defaults to enabled for P0/P1 operational alerts)
+  emailEnabled?: boolean;
+
   // Subscribed Categories
   subscribedCategories: string[];
 }

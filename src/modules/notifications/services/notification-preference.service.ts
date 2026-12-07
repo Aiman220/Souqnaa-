@@ -354,8 +354,11 @@ export class NotificationPreferenceService {
 
       // ── P0: Critical Incidents ──────────────────────────────────────────────
       if (priority === 'P0') {
-        // Critical alerts ALWAYS deliver immediate push; sound/vibration subject to explicit pref
+        // Critical alerts ALWAYS deliver immediate push; also send email unless explicitly skipped (e.g. email provider outage loop guard)
         allowedChannels.push(NotificationChannel.PUSH);
+        if (!event.data?.skipEmailChannel && adminPrefs.emailEnabled !== false) {
+          allowedChannels.push(NotificationChannel.EMAIL);
+        }
         return {
           allowedChannels,
           suppressedChannels,
@@ -387,6 +390,9 @@ export class NotificationPreferenceService {
           allowedChannels.push(NotificationChannel.PUSH);
         } else {
           suppressedChannels.push(NotificationChannel.PUSH);
+        }
+        if (!event.data?.skipEmailChannel && adminPrefs.emailEnabled !== false) {
+          allowedChannels.push(NotificationChannel.EMAIL);
         }
         return {
           allowedChannels,

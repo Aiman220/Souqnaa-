@@ -488,9 +488,23 @@ export class NotificationTemplateService {
     STORE_VERIFICATION_REJECTED: {
       titleAr: 'تعذر اعتماد توثيق المتجر ⚠️',
       titleEn: 'Store Verification Rejected ⚠️',
-      bodyAr: 'تم رفض طلب توثيق متجرك {{storeName}}. السبب: {{reason}}',
-      bodyEn: 'Your store {{storeName}} verification was rejected. Reason: {{reason}}',
+      bodyAr: 'تم رفض طلب توثيق متجرك {{storeName}}. السبب: {{reason}}{{nextActionSuffixAr}}',
+      bodyEn: 'Your store {{storeName}} verification was rejected. Reason: {{reason}}{{nextActionSuffixEn}}',
       deepLinkPattern: 'souqnaa://seller/verification',
+    },
+    STORE_VERIFICATION_DOCUMENT_REJECTED: {
+      titleAr: 'مستند توثيق مرفوض: {{documentNameAr}} ⚠️',
+      titleEn: 'Verification Document Rejected: {{documentNameEn}} ⚠️',
+      bodyAr: 'تم رفض ({{documentNameAr}}) لمتجرك {{storeName}}. السبب: {{reason}}{{nextActionSuffixAr}}',
+      bodyEn: 'Your document ({{documentNameEn}}) for {{storeName}} was rejected. Reason: {{reason}}{{nextActionSuffixEn}}',
+      deepLinkPattern: 'souqnaa://seller/verification?documentType={{documentType}}',
+    },
+    STORE_VERIFICATION_DOCUMENT_APPROVED: {
+      titleAr: 'تم اعتماد مستند التوثيق ✓',
+      titleEn: 'Verification Document Approved ✓',
+      bodyAr: 'تمت مراجعة واعتماد ({{documentNameAr}}) لمتجرك {{storeName}} بنجاح.',
+      bodyEn: 'Your document ({{documentNameEn}}) for {{storeName}} has been approved.',
+      deepLinkPattern: 'souqnaa://seller/verification?documentType={{documentType}}',
     },
     STORE_VERIFICATION_SUBMITTED: {
       titleAr: 'تم استلام طلب التوثيق 📋',
@@ -498,6 +512,27 @@ export class NotificationTemplateService {
       bodyAr: 'تم استلام وثائق توثيق متجرك {{storeName}} بنجاح، وهي قيد المراجعة والتدقيق من قبل فريق الإدارة.',
       bodyEn: 'Your store {{storeName}} verification documents were received and are under review.',
       deepLinkPattern: 'souqnaa://seller/verification',
+    },
+    STORE_VERIFICATION_RESUBMITTED: {
+      titleAr: 'تم إعادة إرسال مستند التوثيق للمراجعة 📋',
+      titleEn: 'Corrected Document Resubmitted 📋',
+      bodyAr: 'تم استلام المستند المحدّث ({{documentNameAr}}) لمتجرك {{storeName}} بنجاح وهو الآن قيد المراجعة مع الإبقاء على المستندات المعتمدة سابقاً.',
+      bodyEn: 'Your updated document ({{documentNameEn}}) for {{storeName}} has been resubmitted for review while previously approved items remain preserved.',
+      deepLinkPattern: 'souqnaa://seller/verification?documentType={{documentType}}',
+    },
+    STORE_VERIFICATION_REVIEW_COMPLETED: {
+      titleAr: 'اكتملت مراجعة توثيق متجرك 🔍',
+      titleEn: 'Store Verification Review Completed 🔍',
+      bodyAr: 'أنهى فريق المراجعة فحص وثائق متجرك {{storeName}} (معتمد: {{approvedCount}}، مرفوض: {{rejectedCount}}).{{nextActionSuffixAr}}',
+      bodyEn: 'Review completed for {{storeName}} (Approved: {{approvedCount}}, Rejected: {{rejectedCount}}).{{nextActionSuffixEn}}',
+      deepLinkPattern: 'souqnaa://seller/verification',
+    },
+    STORE_VERIFICATION_REVERIFICATION_REQUIRED: {
+      titleAr: 'مطلوب إعادة التحقق من مستند التوثيق 🔄',
+      titleEn: 'Document Reverification Required 🔄',
+      bodyAr: 'طلب فريق المراجعة إعادة التحقق من ({{documentNameAr}}) لمتجرك {{storeName}}. السبب: {{reason}}{{nextActionSuffixAr}}',
+      bodyEn: 'Reverification was requested for ({{documentNameEn}}) of {{storeName}}. Reason: {{reason}}{{nextActionSuffixEn}}',
+      deepLinkPattern: 'souqnaa://seller/verification?documentType={{documentType}}',
     },
     STORE_SUSPENDED: {
       titleAr: 'تم إيقاف حساب المتجر مؤقتاً ⚠️',

@@ -40,13 +40,18 @@ export interface PresignedUploadResult {
 }
 
 export interface IStorageService {
-  uploadFile(file: Express.Multer.File, folder?: string): Promise<UploadResult>;
+  uploadFile(
+    file: Express.Multer.File,
+    folder?: string,
+    options?: { ownerPrefix?: string }
+  ): Promise<UploadResult>;
   deleteFile(key: string): Promise<void>;
   createPresignedUploadUrl(
     folder: string,
     filename: string,
     mimeType: string,
-    fileSize?: number
+    fileSize?: number,
+    options?: { ownerPrefix?: string }
   ): Promise<PresignedUploadResult>;
   verifyUploadedObject(key: string, expectedFolder?: string): Promise<UploadResult>;
   getFileStream(key: string, range?: string): Promise<{
@@ -321,9 +326,13 @@ class CloudflareR2StorageService implements IStorageService {
     folder = 'general',
     filename: string,
     mimeType: string,
-    fileSize: number
+    fileSize: number,
+    options?: { ownerPrefix?: string }
   ): Promise<PresignedUploadResult> {
     const cleanFolder = folder.replace(/^\/+|\/+$/g, '') || 'general';
+    const cleanOwner = options?.ownerPrefix
+      ? options.ownerPrefix.replace(/[^a-zA-Z0-9_-]/g, '')
+      : '';
     const ext =
       path.extname(filename || '').toLowerCase() ||
       (mimeType === 'image/jpeg'
@@ -338,15 +347,11 @@ class CloudflareR2StorageService implements IStorageService {
         ? '.mp4'
         : '.bin');
     const nonce = crypto.randomBytes(8).toString('hex');
-    const key = `${cleanFolder}/${Date.now()}-${nonce}${ext}`;
+    const key = cleanOwner
+      ? `${cleanFolder}/${cleanOwner}/${Date.now()}-${nonce}${ext}`
+      : `${cleanFolder}/${Date.now()}-${nonce}${ext}`;
 
-    const isPrivate =
-      cleanFolder.startsWith('refund') ||
-      cleanFolder.startsWith('dispute') ||
-      cleanFolder.startsWith('support') ||
-      cleanFolder.startsWith('chat') ||
-      cleanFolder.startsWith('document') ||
-      cleanFolder.startsWith('report');
+    const isPrivate = this.isPrivatePrefix(`${cleanFolder}/`);
 
     const cacheControl = isPrivate ? 'private, no-store' : 'public, max-age=31536000, immutable';
 
@@ -468,12 +473,21 @@ class CloudflareR2StorageService implements IStorageService {
     };
   }
 
-  async uploadFile(file: Express.Multer.File, folder = 'general'): Promise<UploadResult> {
+  async uploadFile(
+    file: Express.Multer.File,
+    folder = 'general',
+    options?: { ownerPrefix?: string }
+  ): Promise<UploadResult> {
     // 1. Magic bytes validation (do not trust client-supplied MIME or extension)
     const detected = ImageProcessorService.detectMimeFromBuffer(file.buffer);
     const ext = detected.ext;
     const fileName = `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
-    const key = `${folder}/${fileName}`;
+    const cleanOwner = options?.ownerPrefix
+      ? options.ownerPrefix.replace(/[^a-zA-Z0-9_-]/g, '')
+      : '';
+    const key = cleanOwner
+      ? `${folder}/${cleanOwner}/${fileName}`
+      : `${folder}/${fileName}`;
 
     let width: number | undefined;
     let height: number | undefined;
@@ -497,13 +511,15 @@ class CloudflareR2StorageService implements IStorageService {
     }
 
     // 3. Upload primary / original object to Cloudflare R2
+    const isPrivateFolder = this.isPrivatePrefix(key);
+    const cacheControl = isPrivateFolder
+      ? 'private, no-store'
+      : 'public, max-age=31536000, immutable';
     await this.putObject(
       key,
       uploadBuffer,
       detected.mime,
-      folder.startsWith('refunds') || folder.startsWith('disputes') || folder.startsWith('support') || folder.startsWith('chat')
-        ? 'private, no-store'
-        : 'public, max-age=31536000, immutable'
+      cacheControl
     );
 
     console.log(
@@ -525,7 +541,7 @@ class CloudflareR2StorageService implements IStorageService {
         try {
           const generated = await ImageProcessorService.generateAllVariants(uploadBuffer, key);
           for (const variant of generated) {
-            await this.putObject(variant.key, variant.buffer, variant.mimeType);
+            await this.putObject(variant.key, variant.buffer, variant.mimeType, cacheControl);
             this.knownExistingKeys.add(variant.key);
           }
           console.log(`[Storage] Generated & uploaded ${generated.length} variants for ${key}`);

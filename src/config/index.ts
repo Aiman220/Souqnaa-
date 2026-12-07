@@ -241,4 +241,358 @@ export const config = {
       production: process.env.APP_ATTEST_ENVIRONMENT === 'production',
     },
   },
+
+  email: {
+    get resolved() {
+      return resolveEmailConfig();
+    },
+  },
 };
+
+export type EmailProviderId = 'RESEND' | 'SES' | 'SMTP';
+export type EmailProviderSelectionMode =
+  | 'RESEND_ONLY'
+  | 'SES_ONLY'
+  | 'RESEND_PRIMARY_SES_FALLBACK'
+  | 'SES_PRIMARY_RESEND_FALLBACK'
+  | 'SMTP_ONLY'
+  | 'SANDBOX';
+
+export interface EmailEngineConfig {
+  mode: EmailProviderSelectionMode;
+  primaryProvider: EmailProviderId;
+  fallbackProvider: EmailProviderId | null;
+  failoverEnabled: boolean;
+  sandboxEnabled: boolean;
+  fromName: string;
+  fromAddress: string;
+  replyTo?: string;
+  resend: {
+    apiKey: string;
+    fromEmail: string;
+    apiBaseUrl: string;
+    webhookSecret: string;
+    useSmtp: boolean;
+    maxSendRate: number;
+    timeoutMs: number;
+    maxRetries: number;
+  };
+  ses: {
+    region: string;
+    accessKeyId: string;
+    secretAccessKey: string;
+    sessionToken: string;
+    useIamRole: boolean;
+    fromEmail: string;
+    configurationSet: string;
+    snsTopicArn: string;
+    autoConfirmSns: boolean;
+    webhookSecret: string;
+    useSmtp: boolean;
+    smtpHost: string;
+    smtpPort: number;
+    smtpUser: string;
+    smtpPass: string;
+    maxSendRate: number;
+    timeoutMs: number;
+    maxRetries: number;
+  };
+  smtp: {
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+    pass: string;
+    timeoutMs: number;
+    maxRetries: number;
+  };
+  queue: {
+    concurrency: number;
+    campaignBatchSize: number;
+    campaignDelayMs: number;
+    circuitFailureThreshold: number;
+    circuitCooldownMs: number;
+    ambiguousReconcileWaitMs: number;
+    nonessentialPaused: boolean;
+  };
+}
+
+export interface EmailRuntimeOverrides {
+  mode?: EmailProviderSelectionMode;
+  primaryProvider?: EmailProviderId;
+  fallbackProvider?: EmailProviderId | null;
+  failoverEnabled?: boolean;
+  resendMaxSendRate?: number;
+  sesMaxSendRate?: number;
+  nonessentialQueuePaused?: boolean;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+let activeEmailRuntimeOverrides: EmailRuntimeOverrides | null = null;
+
+export function setEmailRuntimeOverrides(overrides: EmailRuntimeOverrides | null): void {
+  activeEmailRuntimeOverrides = overrides ? { ...overrides } : null;
+}
+
+export function getEmailRuntimeOverrides(): EmailRuntimeOverrides | null {
+  return activeEmailRuntimeOverrides ? { ...activeEmailRuntimeOverrides } : null;
+}
+
+function isPlaceholderConfigValue(val?: string): boolean {
+  if (!val) return true;
+  const v = val.trim().toLowerCase();
+  return (
+    v === '' ||
+    v.includes('your_') ||
+    v.includes('placeholder') ||
+    v.includes('changeme') ||
+    v.includes('change_me') ||
+    v === 'xxxx'
+  );
+}
+
+function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max?: number): number {
+  if (raw === undefined || raw === null || raw.trim() === '') return fallback;
+  const parsed = parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  let bounded = Math.max(min, parsed);
+  if (max !== undefined) bounded = Math.min(max, bounded);
+  return bounded;
+}
+
+/**
+ * Resolves authoritative backend-only email engine settings dynamically from environment variables.
+ * Isolates Amazon SES credentials/region from Cloudflare R2 S3 storage variables when AWS_REGION=auto.
+ */
+export function resolveEmailConfig(): EmailEngineConfig {
+  const fromName = (process.env.EMAIL_FROM_NAME || 'سوقناا').trim();
+  const fromAddress = (process.env.EMAIL_FROM_ADDRESS || 'noreply@souqnaa.com').trim();
+  const replyTo = process.env.EMAIL_REPLY_TO?.trim() || undefined;
+
+  const resendApiKey = isPlaceholderConfigValue(process.env.RESEND_API_KEY)
+    ? ''
+    : (process.env.RESEND_API_KEY || '').trim();
+  const resendFromEmail = (process.env.RESEND_FROM_EMAIL || fromAddress).trim();
+  const resendApiBaseUrl = (process.env.RESEND_API_BASE_URL || 'https://api.resend.com').replace(/\/+$/, '');
+  const resendWebhookSecret = (process.env.RESEND_WEBHOOK_SECRET || '').trim();
+
+  const rawAwsRegion = (process.env.AWS_REGION || '').trim();
+  const sesRegion = (
+    process.env.AWS_SES_REGION ||
+    (rawAwsRegion && rawAwsRegion.toLowerCase() !== 'auto' ? rawAwsRegion : '')
+  ).trim();
+  const sesUseIamRole = process.env.AWS_SES_USE_IAM_ROLE === 'true';
+
+  const explicitSesKey = isPlaceholderConfigValue(process.env.AWS_SES_ACCESS_KEY_ID)
+    ? ''
+    : (process.env.AWS_SES_ACCESS_KEY_ID || '').trim();
+  const explicitSesSecret = isPlaceholderConfigValue(process.env.AWS_SES_SECRET_ACCESS_KEY)
+    ? ''
+    : (process.env.AWS_SES_SECRET_ACCESS_KEY || '').trim();
+
+  // Only inherit AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY if not R2's AWS_REGION=auto
+  const canInheritSharedAwsCreds =
+    !sesUseIamRole &&
+    rawAwsRegion.toLowerCase() !== 'auto' &&
+    process.env.AWS_SES_SHARE_AWS_CREDENTIALS !== 'false';
+  const sharedAwsKey = canInheritSharedAwsCreds && !isPlaceholderConfigValue(process.env.AWS_ACCESS_KEY_ID)
+    ? (process.env.AWS_ACCESS_KEY_ID || '').trim()
+    : '';
+  const sharedAwsSecret = canInheritSharedAwsCreds && !isPlaceholderConfigValue(process.env.AWS_SECRET_ACCESS_KEY)
+    ? (process.env.AWS_SECRET_ACCESS_KEY || '').trim()
+    : '';
+
+  const sesAccessKeyId = explicitSesKey || sharedAwsKey;
+  const sesSecretAccessKey = explicitSesSecret || sharedAwsSecret;
+  const sesSessionToken = (process.env.AWS_SES_SESSION_TOKEN || process.env.AWS_SESSION_TOKEN || '').trim();
+  const sesFromEmail = (process.env.AWS_SES_FROM_EMAIL || fromAddress).trim();
+  const sesConfigSet = (process.env.AWS_SES_CONFIGURATION_SET || '').trim();
+
+  const smtpHost = (process.env.SMTP_HOST || '').trim();
+  const smtpPort = Math.max(1, parseInt(process.env.SMTP_PORT || '587', 10) || 587);
+  const smtpUser = isPlaceholderConfigValue(process.env.SMTP_USER) ? '' : (process.env.SMTP_USER || '').trim();
+  const smtpPass = isPlaceholderConfigValue(process.env.SMTP_PASS) ? '' : (process.env.SMTP_PASS || '').trim();
+  const smtpSecure = process.env.SMTP_SECURE === 'true' || smtpPort === 465;
+
+  const sesSmtpHost = (
+    process.env.AWS_SES_SMTP_HOST ||
+    (sesRegion ? `email-smtp.${sesRegion}.amazonaws.com` : '')
+  ).trim();
+  const sesSmtpPort = Math.max(1, parseInt(process.env.AWS_SES_SMTP_PORT || '587', 10) || 587);
+  const sesSmtpUser = isPlaceholderConfigValue(process.env.AWS_SES_SMTP_USER)
+    ? ''
+    : (process.env.AWS_SES_SMTP_USER || '').trim();
+  const sesSmtpPass = isPlaceholderConfigValue(process.env.AWS_SES_SMTP_PASS)
+    ? ''
+    : (process.env.AWS_SES_SMTP_PASS || '').trim();
+
+  const resendConfigured = Boolean(resendApiKey);
+  const sesConfigured = Boolean(
+    sesRegion &&
+    (sesUseIamRole || (sesAccessKeyId && sesSecretAccessKey) || (process.env.AWS_SES_USE_SMTP === 'true' && sesSmtpUser && sesSmtpPass))
+  );
+  const smtpConfigured = Boolean(smtpHost && smtpUser && smtpPass);
+
+  const rawMode = (process.env.EMAIL_PROVIDER_MODE || '').toUpperCase().trim();
+  const rawPrimary = (process.env.EMAIL_PROVIDER || '').toUpperCase().trim();
+  const rawFallback = (process.env.EMAIL_FALLBACK_PROVIDER || '').toUpperCase().trim();
+  const failoverFlag = process.env.EMAIL_FAILOVER_ENABLED === 'true';
+
+  let mode: EmailProviderSelectionMode;
+  let primaryProvider: EmailProviderId = 'RESEND';
+  let fallbackProvider: EmailProviderId | null = null;
+  let failoverEnabled = false;
+
+  if (rawMode === 'RESEND_ONLY') {
+    mode = 'RESEND_ONLY';
+    primaryProvider = 'RESEND';
+  } else if (rawMode === 'SES_ONLY') {
+    mode = 'SES_ONLY';
+    primaryProvider = 'SES';
+  } else if (rawMode === 'RESEND_PRIMARY_SES_FALLBACK') {
+    mode = 'RESEND_PRIMARY_SES_FALLBACK';
+    primaryProvider = 'RESEND';
+    fallbackProvider = 'SES';
+    failoverEnabled = true;
+  } else if (rawMode === 'SES_PRIMARY_RESEND_FALLBACK') {
+    mode = 'SES_PRIMARY_RESEND_FALLBACK';
+    primaryProvider = 'SES';
+    fallbackProvider = 'RESEND';
+    failoverEnabled = true;
+  } else if (rawMode === 'SMTP_ONLY') {
+    mode = 'SMTP_ONLY';
+    primaryProvider = 'SMTP';
+  } else if (rawMode === 'SANDBOX') {
+    mode = 'SANDBOX';
+    primaryProvider = 'RESEND';
+  } else if (rawPrimary === 'RESEND' || rawPrimary === 'SES' || rawPrimary === 'SMTP') {
+    primaryProvider = rawPrimary;
+    if (failoverFlag && (rawFallback === 'RESEND' || rawFallback === 'SES' || rawFallback === 'SMTP') && rawFallback !== primaryProvider) {
+      fallbackProvider = rawFallback;
+      failoverEnabled = true;
+      mode =
+        primaryProvider === 'RESEND' && fallbackProvider === 'SES'
+          ? 'RESEND_PRIMARY_SES_FALLBACK'
+          : primaryProvider === 'SES' && fallbackProvider === 'RESEND'
+            ? 'SES_PRIMARY_RESEND_FALLBACK'
+            : `${primaryProvider}_ONLY` as EmailProviderSelectionMode;
+    } else {
+      mode = `${primaryProvider}_ONLY` as EmailProviderSelectionMode;
+    }
+  } else if (resendConfigured && sesConfigured) {
+    mode = failoverFlag ? 'RESEND_PRIMARY_SES_FALLBACK' : 'RESEND_ONLY';
+    primaryProvider = 'RESEND';
+    fallbackProvider = failoverFlag ? 'SES' : null;
+    failoverEnabled = failoverFlag;
+  } else if (resendConfigured) {
+    mode = 'RESEND_ONLY';
+    primaryProvider = 'RESEND';
+  } else if (sesConfigured) {
+    mode = 'SES_ONLY';
+    primaryProvider = 'SES';
+  } else if (smtpConfigured) {
+    mode = 'SMTP_ONLY';
+    primaryProvider = 'SMTP';
+  } else {
+    mode = process.env.NODE_ENV === 'production' ? 'RESEND_ONLY' : 'SANDBOX';
+    primaryProvider = 'RESEND';
+  }
+
+  const sandboxEnabled =
+    mode === 'SANDBOX' ||
+    process.env.EMAIL_SANDBOX === 'true' ||
+    process.env.SMTP_SANDBOX === 'true';
+
+  const baseConfig: EmailEngineConfig = {
+    mode,
+    primaryProvider,
+    fallbackProvider,
+    failoverEnabled,
+    sandboxEnabled,
+    fromName,
+    fromAddress,
+    replyTo,
+    resend: {
+      apiKey: resendApiKey,
+      fromEmail: resendFromEmail,
+      apiBaseUrl: resendApiBaseUrl,
+      webhookSecret: resendWebhookSecret,
+      useSmtp: process.env.RESEND_USE_SMTP === 'true',
+      maxSendRate: parseBoundedInt(process.env.RESEND_MAX_SEND_RATE, 10, 1),
+      timeoutMs: parseBoundedInt(process.env.RESEND_TIMEOUT_MS, 8000, 500),
+      maxRetries: parseBoundedInt(process.env.RESEND_MAX_RETRIES, 2, 0),
+    },
+    ses: {
+      region: sesRegion,
+      accessKeyId: sesAccessKeyId,
+      secretAccessKey: sesSecretAccessKey,
+      sessionToken: sesSessionToken,
+      useIamRole: sesUseIamRole,
+      fromEmail: sesFromEmail,
+      configurationSet: sesConfigSet,
+      snsTopicArn: (process.env.AWS_SES_SNS_TOPIC_ARN || '').trim(),
+      autoConfirmSns: process.env.AWS_SES_AUTO_CONFIRM_SNS === 'true',
+      webhookSecret: (process.env.AWS_SES_WEBHOOK_SECRET || '').trim(),
+      useSmtp: process.env.AWS_SES_USE_SMTP === 'true',
+      smtpHost: sesSmtpHost,
+      smtpPort: sesSmtpPort,
+      smtpUser: sesSmtpUser,
+      smtpPass: sesSmtpPass,
+      maxSendRate: parseBoundedInt(process.env.AWS_SES_MAX_SEND_RATE, 14, 1),
+      timeoutMs: parseBoundedInt(process.env.AWS_SES_TIMEOUT_MS, 8000, 500),
+      maxRetries: parseBoundedInt(process.env.AWS_SES_MAX_RETRIES, 2, 0),
+    },
+    smtp: {
+      host: smtpHost,
+      port: smtpPort,
+      secure: smtpSecure,
+      user: smtpUser,
+      pass: smtpPass,
+      timeoutMs: parseBoundedInt(process.env.SMTP_TIMEOUT_MS, 10000, 500),
+      maxRetries: parseBoundedInt(process.env.SMTP_MAX_RETRIES, 1, 0),
+    },
+    queue: {
+      concurrency: parseBoundedInt(process.env.EMAIL_QUEUE_CONCURRENCY, 5, 1, 50),
+      campaignBatchSize: parseBoundedInt(process.env.EMAIL_CAMPAIGN_BATCH_SIZE, 50, 1, 200),
+      campaignDelayMs: parseBoundedInt(process.env.EMAIL_CAMPAIGN_DELAY_MS, 250, 0),
+      circuitFailureThreshold: parseBoundedInt(process.env.EMAIL_CIRCUIT_FAILURE_THRESHOLD, 5, 2),
+      circuitCooldownMs: parseBoundedInt(process.env.EMAIL_CIRCUIT_COOLDOWN_MS, 60000, 5000),
+      ambiguousReconcileWaitMs: parseBoundedInt(process.env.EMAIL_AMBIGUOUS_RECONCILE_WAIT_MS, 1500, 0),
+      nonessentialPaused: process.env.EMAIL_NONESSENTIAL_PAUSED === 'true',
+    },
+  };
+
+  if (activeEmailRuntimeOverrides) {
+    const ov = activeEmailRuntimeOverrides;
+    if (ov.primaryProvider) {
+      baseConfig.primaryProvider = ov.primaryProvider;
+    }
+    if (ov.fallbackProvider !== undefined) {
+      baseConfig.fallbackProvider = ov.fallbackProvider;
+    }
+    if (typeof ov.failoverEnabled === 'boolean') {
+      baseConfig.failoverEnabled = ov.failoverEnabled;
+    }
+    if (ov.mode) {
+      baseConfig.mode = ov.mode;
+    } else if (ov.primaryProvider || ov.fallbackProvider !== undefined || typeof ov.failoverEnabled === 'boolean') {
+      const p = baseConfig.primaryProvider;
+      const fb = baseConfig.failoverEnabled ? baseConfig.fallbackProvider : null;
+      if (p === 'RESEND' && fb === 'SES') baseConfig.mode = 'RESEND_PRIMARY_SES_FALLBACK';
+      else if (p === 'SES' && fb === 'RESEND') baseConfig.mode = 'SES_PRIMARY_RESEND_FALLBACK';
+      else baseConfig.mode = `${p}_ONLY` as EmailProviderSelectionMode;
+    }
+    if (typeof ov.resendMaxSendRate === 'number' && ov.resendMaxSendRate > 0) {
+      baseConfig.resend.maxSendRate = Math.min(500, Math.max(1, Math.floor(ov.resendMaxSendRate)));
+    }
+    if (typeof ov.sesMaxSendRate === 'number' && ov.sesMaxSendRate > 0) {
+      baseConfig.ses.maxSendRate = Math.min(500, Math.max(1, Math.floor(ov.sesMaxSendRate)));
+    }
+    if (typeof ov.nonessentialQueuePaused === 'boolean') {
+      baseConfig.queue.nonessentialPaused = ov.nonessentialQueuePaused;
+    }
+  }
+
+  return baseConfig;
+}

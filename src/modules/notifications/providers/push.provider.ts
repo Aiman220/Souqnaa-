@@ -56,6 +56,7 @@ export class FcmPushProvider implements NotificationProvider {
         return 'souqna_rewards_channel';
       case 'SECURITY':
       case 'AUTH':
+      case 'SELLER':
         return 'souqna_security_channel';
       default:
         return 'souqna_system_channel';
@@ -208,7 +209,7 @@ export class FcmPushProvider implements NotificationProvider {
   /**
    * Builds platform-compliant FCM HTTP v1 payload with stringified data fields.
    */
-  public buildFcmMessage(token: string, params: ProviderSendParams) {
+  public buildFcmMessage(token: string, params: ProviderSendParams, localeOverride?: string) {
     const normPriority = normalizePriority(params.priority);
     const isP0 = normPriority === 'P0';
     const isP1 = normPriority === 'P1';
@@ -284,24 +285,38 @@ export class FcmPushProvider implements NotificationProvider {
       }
     }
 
-    // Strip customer and system sensitive data to prevent credential/PII leaks (§3)
+    // Strip customer, seller KYC, and system sensitive data to prevent credential/PII/document URL leaks
     const sensitiveKeys = [
       'customerName', 'customerEmail', 'customerPhone', 'customerAddress',
       'customer_name', 'customer_email', 'customer_phone', 'customer_address',
       'buyerName', 'buyerEmail', 'buyerPhone', 'buyerAddress',
       'password', 'token', 'secret', 'creditCard', 'cardNumber', 'cvv', 'pin',
       'apiKey', 'accessToken', 'refreshToken',
+      'idNumber', 'nationalId', 'crNumber', 'taxNumber',
+      'idFrontUrl', 'idBackUrl', 'idSelfieUrl', 'businessDocUrl',
+      'fileUrl', 'signedUrl', 'accessUrl', 'documentUrl', 'storageKey',
+      'iban', 'accountNumber', 'walletNumber', 'walletNumberFull',
+      'sellerEmail', 'sellerPhone', 'email', 'phone', 'address',
     ];
     for (const sKey of sensitiveKeys) {
       delete dataEntries[sKey];
     }
 
-    const isEn = params.data?.locale === 'en' || (params as any).locale === 'en';
+    const rawLocale =
+      localeOverride ||
+      params.deviceLocales?.[token] ||
+      (params.data?.locale as string | undefined) ||
+      ((params as any).locale as string | undefined) ||
+      '';
+    const isEn = String(rawLocale).toLowerCase().startsWith('en');
     const notifTitle = isEn && params.content.titleEn ? params.content.titleEn : (params.content.titleAr || params.content.titleEn || '');
     const notifBody = isEn && params.content.bodyEn ? params.content.bodyEn : (params.content.bodyAr || params.content.bodyEn || '');
 
     dataEntries['title'] = notifTitle;
     dataEntries['body'] = notifBody;
+
+    const isVerificationEntity = resolvedEntityType === 'store_verification';
+    const safeImageUrl = isVerificationEntity ? undefined : params.content.imageUrl;
 
     return {
       message: {
@@ -309,7 +324,7 @@ export class FcmPushProvider implements NotificationProvider {
         notification: {
           title: notifTitle,
           body: notifBody,
-          ...(params.content.imageUrl ? { image: params.content.imageUrl } : {}),
+          ...(safeImageUrl ? { image: safeImageUrl } : {}),
         },
         data: dataEntries,
         android: {
@@ -445,7 +460,7 @@ export class FcmPushProvider implements NotificationProvider {
         const url = `https://fcm.googleapis.com/v1/projects/${creds.projectId}/messages:send`;
 
         for (const token of eligibleTokens) {
-          const payload = this.buildFcmMessage(token, params);
+          const payload = this.buildFcmMessage(token, params, params.deviceLocales?.[token]);
           let tokenDelivered = false;
           let lastErrStatus: number | undefined;
           let lastErrBody: string | undefined;
@@ -532,7 +547,12 @@ export class FcmPushProvider implements NotificationProvider {
     } else if (serverKey) {
       // Legacy FCM HTTP Send fallback
       try {
-          const isEnLegacy = params.data?.locale === 'en' || (params as any).locale === 'en';
+          const rawLegacyLocale =
+            (fcmTokens[0] && params.deviceLocales?.[fcmTokens[0]]) ||
+            (params.data?.locale as string | undefined) ||
+            ((params as any).locale as string | undefined) ||
+            '';
+          const isEnLegacy = String(rawLegacyLocale).toLowerCase().startsWith('en');
           const notifTitleLegacy = isEnLegacy && params.content.titleEn ? params.content.titleEn : (params.content.titleAr || params.content.titleEn || '');
           const notifBodyLegacy = isEnLegacy && params.content.bodyEn ? params.content.bodyEn : (params.content.bodyAr || params.content.bodyEn || '');
 

@@ -11,8 +11,10 @@ import {
   hasAdminPrivateStoragePermission,
   isRefundEvidenceParticipant,
   isSellerReportOwnedBy,
+  isSellerVerificationObjectOwnedBy,
   isStoredObjectMatch,
 } from '../../utils/storage-access.util';
+import { verifyPrivateStorageAccessSignature } from '../../utils/storage-signer.util';
 
 const router = Router();
 
@@ -79,9 +81,44 @@ async function canReadPrivateObject(key: string, user: { userId: string; role: s
   }
 
   // 3. Seller verification & KYC documents:
-  // Authenticated sellers can preview and access documents (onboarding, pending, or verified)
+  // Strictly restricted to authorized admins (handled above) and the document owner seller.
   if (key.startsWith('documents/') || key.startsWith('seller-verification/')) {
-    return user.role === 'SELLER';
+    if (user.role !== 'SELLER') return false;
+    if (
+      key.startsWith(`seller-verification/${user.userId}/`) ||
+      key.startsWith(`documents/${user.userId}/`)
+    ) {
+      return true;
+    }
+
+    const seller = await prisma.seller.findUnique({
+      where: { userId: user.userId },
+      select: {
+        id: true,
+        idFrontUrl: true,
+        idBackUrl: true,
+        idSelfieUrl: true,
+        businessDocUrl: true,
+        verificationDocuments: {
+          select: { fileUrl: true, storageKey: true },
+        },
+        verificationHistory: {
+          select: { previousFileUrl: true, newFileUrl: true },
+          take: 50,
+        },
+      },
+    });
+    if (!seller) return false;
+
+    const knownUrls: Array<string | null | undefined> = [
+      seller.idFrontUrl,
+      seller.idBackUrl,
+      seller.idSelfieUrl,
+      seller.businessDocUrl,
+      ...seller.verificationDocuments.flatMap((d) => [d.fileUrl, d.storageKey]),
+      ...seller.verificationHistory.flatMap((h) => [h.previousFileUrl, h.newFileUrl]),
+    ];
+    return isSellerVerificationObjectOwnedBy(user.userId, key, knownUrls);
   }
 
   // 4. Customer deposits and financial proofs:
@@ -184,17 +221,44 @@ async function handleFileRequest(req: Request, res: Response, next: NextFunction
     // --- 2. Auth gate for private folders ---
     const isPrivate = PRIVATE_FOLDER_PREFIXES.some((prefix) => key.startsWith(prefix));
     if (isPrivate) {
-      await new Promise<void>((resolve, reject) => {
-        authenticate(req, res, (err?: any) => {
-          if (err) reject(err instanceof AppError ? err : new AppError('Unauthorized', 401));
-          else resolve();
-        });
-      });
+      let authorizedUser: { userId: string; role: string } | undefined;
 
-      // Role authorization for privileged folders
-      const userRole = (req as any).user?.role;
-      const user = (req as any).user;
-      if (!user || !(await canReadPrivateObject(key, user))) {
+      // Support short-lived HMAC-signed URLs without exposing long-lived JWTs in query strings
+      if (req.query.sig && req.query.exp && req.query.uid) {
+        const sigCheck = verifyPrivateStorageAccessSignature({
+          key,
+          uid: req.query.uid,
+          exp: req.query.exp,
+          sig: req.query.sig,
+        });
+        if (!sigCheck.valid || !sigCheck.uid) {
+          return res.status(403).json({
+            success: false,
+            message: 'Forbidden: Invalid or expired signed document link',
+          });
+        }
+        const signedUser = await prisma.user.findUnique({
+          where: { id: sigCheck.uid },
+          select: { id: true, role: true, isActive: true },
+        });
+        if (!signedUser || !signedUser.isActive) {
+          return res.status(403).json({
+            success: false,
+            message: 'Forbidden: Signed access principal is inactive',
+          });
+        }
+        authorizedUser = { userId: signedUser.id, role: signedUser.role };
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          authenticate(req, res, (err?: any) => {
+            if (err) reject(err instanceof AppError ? err : new AppError('Unauthorized', 401));
+            else resolve();
+          });
+        });
+        authorizedUser = (req as any).user;
+      }
+
+      if (!authorizedUser || !(await canReadPrivateObject(key, authorizedUser))) {
         return res.status(403).json({ success: false, message: 'Forbidden: You do not have access to this file' });
       }
     }
@@ -456,15 +520,19 @@ router.get('/signed-url', authenticate, async (req: Request, res: Response, next
       }
     }
 
-    const expiresIn = parseInt(req.query.expiresIn as string, 10) || 3600;
-    const signedUrl = await storageService.createPresignedDownloadUrl(key, Math.min(expiresIn, 86400));
+    const isKyc = key.startsWith('seller-verification/') || key.startsWith('documents/');
+    const defaultTtl = isKyc ? 300 : 3600;
+    const maxTtl = isKyc ? 900 : 86400;
+    const requestedTtl = parseInt(req.query.expiresIn as string, 10);
+    const expiresIn = Math.min(Number.isFinite(requestedTtl) && requestedTtl > 0 ? requestedTtl : defaultTtl, maxTtl);
+    const signedUrl = await storageService.createPresignedDownloadUrl(key, expiresIn);
 
     res.json({
       success: true,
       data: {
         key,
         signedUrl,
-        expiresIn: Math.min(expiresIn, 86400),
+        expiresIn,
       },
     });
   } catch (error) {

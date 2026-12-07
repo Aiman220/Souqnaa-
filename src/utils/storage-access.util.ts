@@ -30,6 +30,21 @@ export function isSellerReportOwnedBy(userId: string, objectKey: string): boolea
   return objectKey.startsWith(`reports/${userId}/`);
 }
 
+export function isSellerVerificationObjectOwnedBy(
+  userId: string,
+  objectKey: string,
+  knownSellerUrls: ReadonlyArray<string | null | undefined>
+): boolean {
+  const normalizedKey = objectKey.replace(/^\/+/, '').split('?')[0];
+  if (
+    normalizedKey.startsWith(`seller-verification/${userId}/`) ||
+    normalizedKey.startsWith(`documents/${userId}/`)
+  ) {
+    return true;
+  }
+  return knownSellerUrls.some((storedUrl) => isStoredObjectMatch(storedUrl, normalizedKey));
+}
+
 export function isRefundEvidenceParticipant(userId: string, customerId: string, sellerUserId: string): boolean {
   return userId === customerId || userId === sellerUserId;
 }

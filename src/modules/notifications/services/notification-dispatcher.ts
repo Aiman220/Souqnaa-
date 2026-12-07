@@ -13,16 +13,30 @@ import { notificationDeduplicationService } from './notification-deduplication.s
 import { notificationRateLimiterService } from './notification-rate-limiter.service';
 import { notificationDeliveryService } from './notification-delivery.service';
 
+import { resolveEmailConfig } from '../../../config';
+
 export interface OutboxProcessingOptions {
   leaseDurationMs?: number;
   heartbeatIntervalMs?: number;
   maxAttempts?: number;
   baseBackoffMs?: number;
   maxBackoffMs?: number;
+  concurrency?: number;
   deliverFn?: (
     notif: any,
     allowedChannels: NotificationChannel[]
-  ) => Promise<Array<{ channel: NotificationChannel; provider: string; success: boolean; error?: string }>>;
+  ) => Promise<
+    Array<{
+      channel: NotificationChannel;
+      provider: string;
+      success: boolean;
+      error?: string;
+      errorCode?: string;
+      ambiguous?: boolean;
+      permanentError?: boolean;
+      suppressed?: boolean;
+    }>
+  >;
 }
 
 export class NotificationDispatcher {
@@ -234,20 +248,56 @@ export class NotificationDispatcher {
       notificationId: savedNotificationId,
       recipientId: event.recipientId,
       recipientType: event.recipientType,
+      idempotencyKey: effectiveIdempotencyKey,
+      correlationId: event.eventId,
       channels: allowedChannels,
       content,
       category: event.category,
       priority: event.priority,
       entityType: event.entityType,
+      entityId: event.entityId,
       data: {
         ...(event.data || {}),
         eventType: event.eventType,
         category: event.category,
         recipientType: event.recipientType,
+        idempotencyKey: effectiveIdempotencyKey,
       },
     });
 
     const channelsSent = deliveries.filter((d) => d.success).map((d) => d.channel);
+    const retryableFailed = deliveries.filter(
+      (d) => !d.success && !d.suppressed && !d.permanentError
+    );
+
+    if (savedNotificationId && retryableFailed.length > 0) {
+      const backoffMs = NotificationDispatcher.DEFAULT_BASE_BACKOFF_MS;
+      const nextRetryAt = new Date(Date.now() + backoffMs);
+      const errSummary = retryableFailed
+        .map((d) => `${d.channel}: ${d.error || 'Delivery failed'}`)
+        .join('; ')
+        .slice(0, 500);
+      try {
+        await prisma.notification.update({
+          where: { id: savedNotificationId },
+          data: {
+            status: 'FAILED',
+            scheduledAt: nextRetryAt,
+            metadata: JSON.stringify({
+              outbox: {
+                attemptCount: 1,
+                maxAttempts: NotificationDispatcher.DEFAULT_MAX_ATTEMPTS,
+                deliveredChannels: channelsSent,
+                lastError: errSummary,
+                lastFailedAt: new Date().toISOString(),
+                nextRetryAt: nextRetryAt.toISOString(),
+              },
+            }),
+          },
+        });
+      } catch (_) {}
+    }
+
     const status = channelsSent.length > 0 ? 'DELIVERED' : 'FAILED';
 
     return {
@@ -260,6 +310,164 @@ export class NotificationDispatcher {
   }
 
   /**
+   * Maps a DomainNotificationEvent category/eventType to Prisma NotificationType enum.
+   */
+  private mapPrismaNotificationType(event: DomainNotificationEvent): NotificationType {
+    if (event.category === 'ORDER') return NotificationType.ORDER_STATUS;
+    if (event.category === 'PAYMENT') return NotificationType.PAYMENT;
+    if (event.category === 'CHAT') return NotificationType.CHAT_MESSAGE;
+    if (
+      event.category === 'PROMOTION' ||
+      event.category === 'FLASH_SALE' ||
+      event.category === 'MEGA_CAMPAIGN'
+    ) {
+      return NotificationType.PROMOTION;
+    }
+    if (event.category === 'PRICE_ALERT') return NotificationType.WISHLIST_PRICE_DROP;
+    if (event.category === 'STOCK_ALERT') return NotificationType.WISHLIST_BACK_IN_STOCK;
+    if (event.category === 'REWARDS') return NotificationType.REWARD_COINS_EARNED;
+    if (event.category === 'REFUND') {
+      if (
+        event.eventType === 'DISPUTE_CREATED' ||
+        event.eventType === 'DISPUTE_SELLER_NOTIFIED' ||
+        event.eventType === 'DISPUTE_ESCALATED' ||
+        event.eventType === 'REFUND_DISPUTED' ||
+        event.eventType === 'REFUND_ESCALATED'
+      ) {
+        return NotificationType.REFUND_DISPUTED;
+      }
+      if (event.eventType === 'DISPUTE_RESOLVED' || event.eventType === 'REFUND_ADMIN_APPROVED') {
+        return NotificationType.REFUND_ADMIN_APPROVED;
+      }
+      if (event.eventType === 'REFUND_ADMIN_REJECTED') return NotificationType.REFUND_ADMIN_REJECTED;
+      if (event.eventType === 'REFUND_ACCEPTED') return NotificationType.REFUND_SELLER_APPROVED;
+      if (event.eventType === 'REFUND_REJECTED') return NotificationType.REFUND_SELLER_REJECTED;
+      if (event.eventType === 'REFUND_COMPLETED') return NotificationType.REFUND_COMPLETED;
+      return NotificationType.REFUND_REQUESTED;
+    }
+    return NotificationType.SYSTEM;
+  }
+
+  /**
+   * Durably persists a notification inside the caller's Prisma DB transaction (`tx`)
+   * in QUEUED state so IN_APP availability & idempotency commit atomically with domain state,
+   * while external push delivery executes post-commit via the outbox without ever rolling back
+   * committed verification decisions.
+   */
+  async enqueueInTransaction(
+    tx: any,
+    event: DomainNotificationEvent
+  ): Promise<{
+    notificationId?: string;
+    deduplicated: boolean;
+    allowedChannels: NotificationChannel[];
+  }> {
+    if (!event.recipientId) {
+      return { deduplicated: false, allowedChannels: [] };
+    }
+
+    const effectiveKey =
+      event.idempotencyKey || `${event.recipientId}_${event.eventType}_${event.entityId || ''}`;
+
+    const existing = await tx.notification.findFirst({
+      where: {
+        userId: event.recipientId,
+        idempotencyKey: effectiveKey,
+      },
+      select: { id: true },
+    });
+    if (existing) {
+      return {
+        notificationId: existing.id,
+        deduplicated: true,
+        allowedChannels: [],
+      };
+    }
+
+    const content = await notificationTemplateService.render(event);
+    const { allowedChannels } = await notificationPreferenceService.evaluateAllowedChannels(event);
+    const effectiveChannels =
+      allowedChannels.length > 0
+        ? allowedChannels
+        : [NotificationChannel.IN_APP, NotificationChannel.PUSH];
+
+    const hasInApp = effectiveChannels.includes(NotificationChannel.IN_APP);
+    const hasExternalChannels = effectiveChannels.some(
+      (c) => c !== NotificationChannel.IN_APP
+    );
+
+    const initialOutboxMeta = {
+      outbox: {
+        attemptCount: 0,
+        maxAttempts: NotificationDispatcher.DEFAULT_MAX_ATTEMPTS,
+        deliveredChannels: hasInApp ? [NotificationChannel.IN_APP] : [],
+      },
+    };
+
+    try {
+      await tx.$executeRawUnsafe('SAVEPOINT notif_enqueue_sp');
+      const created = await tx.notification.create({
+        data: {
+          userId: event.recipientId,
+          recipientType: event.recipientType,
+          category: event.category,
+          priority: event.priority,
+          titleAr: content.titleAr,
+          titleEn: content.titleEn,
+          bodyAr: content.bodyAr,
+          bodyEn: content.bodyEn,
+          type: this.mapPrismaNotificationType(event),
+          imageUrl: content.imageUrl,
+          data: event.data
+            ? JSON.stringify({
+                ...event.data,
+                eventType: event.eventType,
+                category: event.category,
+                recipientType: event.recipientType,
+                idempotencyKey: effectiveKey,
+              })
+            : null,
+          deepLink: content.deepLink,
+          entityType: event.entityType,
+          entityId: event.entityId,
+          channels: JSON.stringify(effectiveChannels),
+          status: hasExternalChannels ? 'QUEUED' : 'SENT',
+          isRead: false,
+          eventId: event.eventId,
+          idempotencyKey: effectiveKey,
+          metadata: JSON.stringify(initialOutboxMeta),
+        },
+        select: { id: true },
+      });
+      await tx.$executeRawUnsafe('RELEASE SAVEPOINT notif_enqueue_sp');
+      return {
+        notificationId: created.id,
+        deduplicated: false,
+        allowedChannels: effectiveChannels,
+      };
+    } catch (err: any) {
+      try {
+        await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT notif_enqueue_sp');
+      } catch (_) {}
+      if (err?.code === 'P2002') {
+        const dup = await tx.notification.findFirst({
+          where: {
+            userId: event.recipientId,
+            idempotencyKey: effectiveKey,
+          },
+          select: { id: true },
+        });
+        return {
+          notificationId: dup?.id,
+          deduplicated: true,
+          allowedChannels: [],
+        };
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Parses outbox tracking state safely from Notification.metadata JSON.
    */
   public static parseOutboxMetadata(rawMetadata?: string | null): {
@@ -268,6 +476,7 @@ export class NotificationDispatcher {
     leaseUpdatedAt?: string;
     attemptCount: number;
     maxAttempts?: number;
+    deliveredChannels?: string[];
     lastError?: string | null;
     lastFailedAt?: string | null;
     nextRetryAt?: string | null;
@@ -460,18 +669,31 @@ export class NotificationDispatcher {
         .catch(() => {});
     }, heartbeatIntervalMs);
 
+    let deliveredSet = new Set<string>(
+      Array.isArray(claimedOutbox.deliveredChannels)
+        ? claimedOutbox.deliveredChannels.map((c) => String(c))
+        : []
+    );
+
     try {
       const allowedChannels: NotificationChannel[] = notif.channels
         ? JSON.parse(notif.channels)
         : [NotificationChannel.IN_APP, NotificationChannel.PUSH];
 
+      const remainingChannels = options?.deliverFn
+        ? allowedChannels
+        : allowedChannels.filter((ch) => !deliveredSet.has(ch));
+
       const deliveries = options?.deliverFn
         ? await options.deliverFn(notif, allowedChannels)
-        : await notificationDeliveryService.deliverChannels({
+        : remainingChannels.length > 0
+        ? await notificationDeliveryService.deliverChannels({
             notificationId: notif.id,
             recipientId: notif.userId,
             recipientType: notif.recipientType || 'CUSTOMER',
-            channels: allowedChannels,
+            idempotencyKey: notif.idempotencyKey || `outbox_${notif.id}`,
+            correlationId: notif.eventId || notif.id,
+            channels: remainingChannels,
             content: {
               titleAr: notif.titleAr,
               titleEn: notif.titleEn,
@@ -484,17 +706,35 @@ export class NotificationDispatcher {
             priority: notif.priority || 'HIGH',
             entityType: notif.entityType || undefined,
             entityId: notif.entityId || undefined,
-            data: notif.data ? JSON.parse(notif.data) : undefined,
-          });
+            data: {
+              ...(notif.data ? JSON.parse(notif.data) : {}),
+              idempotencyKey: notif.idempotencyKey || `outbox_${notif.id}`,
+            },
+          })
+        : [];
 
       if (leaseLost) {
         console.warn(`[NotificationDispatcher] [stale_worker_fenced] notificationId=${notif.id} claimToken=${claimToken} reason="Lease lost during delivery"`);
         return { outcome: 'FENCED_OUT', claimToken, attemptCount };
       }
 
-      const hasSuccess = deliveries.some((d) => d.success);
-      if (hasSuccess) {
+      for (const d of deliveries) {
+        if (d.success) {
+          deliveredSet.add(d.channel);
+        }
+      }
+
+      const retryableFailures = deliveries.filter(
+        (d) => !d.success && !d.suppressed && !d.permanentError
+      );
+      const hasAnySuccess =
+        deliveredSet.size > 0 || deliveries.some((d) => d.success);
+      const allCompletedOrNonRetryable =
+        retryableFailures.length === 0 && hasAnySuccess;
+
+      if (allCompletedOrNonRetryable) {
         const completedAtIso = new Date().toISOString();
+        const deliveredArr = Array.from(deliveredSet);
         const finalized = await prisma.$queryRaw<Array<{ id: string }>>`
           UPDATE "Notification"
           SET
@@ -512,7 +752,8 @@ export class NotificationDispatcher {
                 '{}'::jsonb
               ) || jsonb_build_object(
                 'completedAt', ${completedAtIso}::text,
-                'lastError', NULL
+                'lastError', NULL,
+                'deliveredChannels', ${JSON.stringify(deliveredArr)}::jsonb
               ),
               true
             )::text
@@ -532,11 +773,19 @@ export class NotificationDispatcher {
         return { outcome: 'CLAIMED_SENT', claimToken, attemptCount };
       }
 
+      const allPermanentOrSuppressed =
+        deliveries.length > 0 &&
+        retryableFailures.length === 0 &&
+        !hasAnySuccess;
       const channelErrors = deliveries
         .filter((d) => !d.success)
         .map((d) => `${d.channel}: ${d.error || 'Delivery failed'}`)
         .join('; ');
-      throw new Error(channelErrors || 'All notification delivery channels failed');
+      const wrappedErr: any = new Error(channelErrors || 'All notification delivery channels failed');
+      if (allPermanentOrSuppressed) {
+        wrappedErr.permanentError = true;
+      }
+      throw wrappedErr;
     } catch (err: any) {
       const errorMsg = String(err?.message || err || 'Unknown delivery failure')
         .replace(/(token|key|secret|password|bearer|authorization)[=:\s]+[^\s,;]+/gi, '$1=[REDACTED]')
@@ -544,7 +793,7 @@ export class NotificationDispatcher {
 
       const failedAt = new Date();
       const failedAtIso = failedAt.toISOString();
-      const isPermanentFailure = attemptCount >= maxAttempts;
+      const isPermanentFailure = Boolean(err?.permanentError) || attemptCount >= maxAttempts;
       const nextStatus = isPermanentFailure ? 'PERMANENT_FAILED' : 'FAILED';
       const backoffMs = Math.min(maxBackoffMs, baseBackoffMs * Math.pow(2, Math.max(0, attemptCount - 1)));
       const nextRetryAt = isPermanentFailure ? null : new Date(failedAt.getTime() + backoffMs);
@@ -574,7 +823,8 @@ export class NotificationDispatcher {
               'lastError', ${errorMsg}::text,
               'lastFailedAt', ${failedAtIso}::text,
               'nextRetryAt', ${nextRetryAtIso}::text,
-              'permanentlyFailedAt', ${permanentlyFailedAtIso}::text
+              'permanentlyFailedAt', ${permanentlyFailedAtIso}::text,
+              'deliveredChannels', ${JSON.stringify(Array.from(deliveredSet))}::jsonb
             ),
             true
           )::text
@@ -606,10 +856,66 @@ export class NotificationDispatcher {
    * and lease-expired PROCESSING notifications. Permanently failed notifications (PERMANENT_FAILED)
    * are excluded from automatic retry and remain observable via getPermanentlyFailedNotifications().
    */
+  private static priorityRank(type?: string | null, category?: string | null, metadata?: string | null): number {
+    const t = String(type || '').toUpperCase();
+    const c = String(category || '').toUpperCase();
+    let priorityField = '';
+    if (metadata && metadata.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(metadata);
+        priorityField = String(parsed?.priority || '').toUpperCase();
+      } catch (_) {}
+    }
+
+    if (
+      priorityField === 'P0' ||
+      priorityField === 'URGENT' ||
+      t === 'SECURITY' ||
+      c === 'SECURITY' ||
+      c === 'OTP' ||
+      c === 'ACCOUNT' ||
+      c === 'PASSWORD_RESET'
+    ) {
+      return 1;
+    }
+
+    if (
+      priorityField === 'P1' ||
+      priorityField === 'HIGH' ||
+      t === 'ORDER' ||
+      t === 'PAYMENT' ||
+      c === 'ORDER' ||
+      c === 'PAYMENT' ||
+      c === 'REFUND' ||
+      c === 'WALLET' ||
+      c === 'PAYOUT' ||
+      c === 'COMMISSION'
+    ) {
+      return 2;
+    }
+
+    if (
+      priorityField === 'P3' ||
+      priorityField === 'LOW' ||
+      t === 'PROMOTION' ||
+      c === 'PROMOTION' ||
+      c === 'CAMPAIGN' ||
+      c === 'MEGA_CAMPAIGN' ||
+      c === 'FLASH_SALE' ||
+      c === 'CART_ABANDONMENT'
+    ) {
+      return 20;
+    }
+
+    return 5;
+  }
+
   async processAllQueued(limit = 25, options?: OutboxProcessingOptions): Promise<number> {
     const now = new Date();
     const leaseDurationMs = options?.leaseDurationMs ?? NotificationDispatcher.DEFAULT_LEASE_DURATION_MS;
     const staleProcessingCutoff = new Date(now.getTime() - leaseDurationMs);
+    const emailCfg = resolveEmailConfig();
+    const concurrency = Math.max(1, options?.concurrency ?? emailCfg.queue.concurrency ?? 5);
 
     const queuedNotifs = await prisma.notification.findMany({
       where: {
@@ -631,20 +937,121 @@ export class NotificationDispatcher {
           },
         ],
       },
-      take: limit,
+      take: limit * 2,
       orderBy: { createdAt: 'asc' },
-      select: { id: true },
+      select: {
+        id: true,
+        type: true,
+        category: true,
+        metadata: true,
+        createdAt: true,
+      },
     });
 
-    for (const item of queuedNotifs) {
-      try {
-        await this.processQueuedNotificationWithResult(item.id, options);
-      } catch (e) {
-        console.error(`[NotificationDispatcher] Batch queued notification recovery failed for ${item.id}:`, e);
+    // Prioritize critical transactional notifications ahead of marketing campaigns.
+    // When nonessential marketing processing is paused by an admin, defer rank >= 20 items cleanly
+    // while keeping critical OTP, security, order, payment, refund, and admin emails flowing.
+    const nonessentialPaused = emailCfg.queue.nonessentialPaused;
+    const prioritized = queuedNotifs
+      .map((row) => ({
+        id: row.id,
+        rank: NotificationDispatcher.priorityRank(row.type, row.category, row.metadata),
+        createdAtMs: row.createdAt.getTime(),
+      }))
+      .filter((item) => !(nonessentialPaused && item.rank >= 20))
+      .sort((a, b) => a.rank - b.rank || a.createdAtMs - b.createdAtMs)
+      .slice(0, limit);
+
+    let cursor = 0;
+    const workerCount = Math.min(concurrency, prioritized.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < prioritized.length) {
+        const item = prioritized[cursor++];
+        try {
+          await this.processQueuedNotificationWithResult(item.id, options);
+        } catch (e) {
+          console.error(`[NotificationDispatcher] Batch queued notification recovery failed for ${item.id}:`, e);
+        }
       }
+    });
+    await Promise.all(workers);
+
+    return prioritized.length;
+  }
+
+  /**
+   * Re-queues eligible FAILED or PERMANENT_FAILED notifications for controlled recovery.
+   * Never blindly retries AMBIGUOUS_TIMEOUT messages to prevent duplicate customer emails.
+   */
+  async recoverFailedNotifications(params?: {
+    limit?: number;
+    includePermanentFailed?: boolean;
+    notificationIds?: string[];
+  }): Promise<{ requeued: number; processed: number; skippedAmbiguous: number }> {
+    const limit = Math.min(200, Math.max(1, params?.limit ?? 50));
+    const statuses = params?.includePermanentFailed ? ['FAILED', 'PERMANENT_FAILED'] : ['FAILED'];
+
+    const where: any = {
+      status: { in: statuses },
+    };
+    if (params?.notificationIds && params.notificationIds.length > 0) {
+      where.id = { in: params.notificationIds };
     }
 
-    return queuedNotifs.length;
+    const candidates = await prisma.notification.findMany({
+      where,
+      orderBy: { createdAt: 'asc' },
+      take: limit,
+      select: {
+        id: true,
+        idempotencyKey: true,
+        metadata: true,
+      },
+    });
+
+    if (candidates.length === 0) {
+      return { requeued: 0, processed: 0, skippedAmbiguous: 0 };
+    }
+
+    const { emailTrackingService } = await import('./email-tracking.service');
+    const eligibleIds: string[] = [];
+    let skippedAmbiguous = 0;
+
+    for (const c of candidates) {
+      const outbox = NotificationDispatcher.parseOutboxMetadata(c.metadata);
+      const lastErrUpper = String(outbox.lastError || '').toUpperCase();
+      if (lastErrUpper.includes('AMBIGUOUS_TIMEOUT')) {
+        skippedAmbiguous++;
+        continue;
+      }
+      if (c.idempotencyKey) {
+        const rec = await emailTrackingService.getIdempotencyRecord(c.idempotencyKey);
+        if (rec?.state === 'AMBIGUOUS') {
+          skippedAmbiguous++;
+          continue;
+        }
+      }
+      eligibleIds.push(c.id);
+    }
+
+    if (eligibleIds.length === 0) {
+      return { requeued: 0, processed: 0, skippedAmbiguous };
+    }
+
+    const updateRes = await prisma.notification.updateMany({
+      where: { id: { in: eligibleIds } },
+      data: {
+        status: 'QUEUED',
+        scheduledAt: null,
+      },
+    });
+
+    const processed = await this.processAllQueued(limit);
+    return {
+      requeued: updateRes.count,
+      processed,
+      skippedAmbiguous,
+    };
   }
 
   /**

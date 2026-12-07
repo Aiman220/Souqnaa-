@@ -49,6 +49,22 @@ export class AuthController {
     };
   }
 
+  private static async getAdminRbacFields(user: { id: string; role: UserRoleType }): Promise<Record<string, any>> {
+    if (user.role !== UserRoleType.ADMIN) return {};
+    try {
+      const { AdminRbacService } = await import('../admin/admin-rbac.service');
+      // Resolve permissions first so auto-reconciliation ensures ADMIN users have their role linked
+      const permissionsSet = await AdminRbacService.getUserPermissions(user.id);
+      const adminRoles = await AdminRbacService.getUserRoleNames(user.id);
+      return {
+        ...(adminRoles.length > 0 ? { adminRoles } : {}),
+        ...(permissionsSet.size > 0 ? { adminPermissions: Array.from(permissionsSet) } : {}),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
   static async register(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const { email, password, firstName, lastName, phone, role, storeName, crNumber } = req.body;
@@ -266,18 +282,15 @@ export class AuthController {
       // 4. Successful Login: Clear Lockout & Failed Counter
       await AdminSessionService.recordSuccessfulLogin(cleanEmail);
 
-      let adminRoles: string[] = [];
+      const adminRbac = await AuthController.getAdminRbacFields(user);
       if (user.role === 'ADMIN') {
-        const { AdminRbacService } = await import('../admin/admin-rbac.service');
-        adminRoles = await AdminRbacService.getUserRoleNames(user.id);
-
         await AdminSessionService.logAudit({
           actorId: user.id,
           action: 'ADMIN_LOGIN_SUCCESS',
           resource: 'auth',
           ipAddress: req.ip || req.socket.remoteAddress,
           userAgent: req.headers['user-agent'],
-          details: { email: cleanEmail, roles: adminRoles },
+          details: { email: cleanEmail, roles: adminRbac.adminRoles ?? [] },
         });
       }
 
@@ -299,7 +312,7 @@ export class AuthController {
 
       const sanitizedUser = AuthController.sanitizeUser(user, {
         isPhoneVerified,
-        adminRoles: adminRoles.length > 0 ? adminRoles : undefined,
+        ...adminRbac,
       });
 
       ResponseUtil.success(res, {
@@ -357,8 +370,10 @@ export class AuthController {
         isPhoneVerified = phoneVerifiedInRedis === '1';
       }
 
+      const adminRbac = await AuthController.getAdminRbacFields(user);
       const sanitizedUser = AuthController.sanitizeUser(user, {
         isPhoneVerified,
+        ...adminRbac,
       });
 
       ResponseUtil.success(res, {
@@ -515,9 +530,11 @@ export class AuthController {
         isPhoneVerified = phoneVerifiedInRedis === '1';
       }
 
+      const adminRbac = await AuthController.getAdminRbacFields(user);
       const sanitizedUser = AuthController.sanitizeUser(user, {
         isPhoneVerified,
         membership: membershipSummary,
+        ...adminRbac,
       });
 
       ResponseUtil.success(res, sanitizedUser);
@@ -613,8 +630,10 @@ export class AuthController {
         isPhoneVerified = phoneVerifiedInRedis === '1';
       }
 
+      const adminRbac = await AuthController.getAdminRbacFields(updatedUser);
       const sanitizedUser = AuthController.sanitizeUser(updatedUser, {
         isPhoneVerified,
+        ...adminRbac,
       });
 
       ResponseUtil.success(res, sanitizedUser, 'تم تحديث الملف الشخصي بنجاح');

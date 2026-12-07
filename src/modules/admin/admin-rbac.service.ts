@@ -78,6 +78,18 @@ export const SYSTEM_PERMISSIONS: PermissionDefinition[] = [
 
   // Communications
   { action: 'notifications:broadcast', description: 'إرسال وبث الإشعارات الجماعية والمجدولة' },
+  { action: 'email.dashboard.view', description: 'عرض لوحة مراقبة وإحصائيات محرك البريد الإلكتروني' },
+  { action: 'email.logs.view', description: 'استعراض سجلات نشاط البريد الإلكتروني وحالات التسليم' },
+  { action: 'email.providers.view', description: 'عرض حالة وإعدادات مزودي البريد (Resend و Amazon SES)' },
+  { action: 'email.providers.manage', description: 'تغيير مزود البريد الأساسي وإدارة إعدادات المزودين' },
+  { action: 'email.failover.manage', description: 'التحكم في المزود الاحتياطي وسياسات التحويل التلقائي (Failover)' },
+  { action: 'email.queue.view', description: 'مراقبة طوابير البريد الإلكتروني والمهام المعلقة والفاشلة' },
+  { action: 'email.queue.retry', description: 'إعادة محاولة إرسال رسائل البريد المؤهلة بأمان' },
+  { action: 'email.queue.manage', description: 'إيقاف واستئناف معالجة البريد غير الحرج وإدارة الطابور' },
+  { action: 'email.templates.view', description: 'استعراض ومعاينة قوالب البريد الإلكتروني والتحقق من متغيراتها' },
+  { action: 'email.templates.manage', description: 'إرسال رسائل اختبار لقوالب البريد الإلكتروني وإدارة خصائصها' },
+  { action: 'email.analytics.view', description: 'عرض الرسوم البيانية وتحليلات الأداء لمحرك البريد الإلكتروني' },
+  { action: 'email.settings.manage', description: 'ضبط حدود الإرسال والعتبات التنبيهية وإعدادات محرك البريد' },
 
   // System & Platform Configuration
   { action: 'settings:manage', description: 'تعديل الإعدادات العامة وضبط النظام' },
@@ -158,6 +170,8 @@ export const SYSTEM_ROLE_PERMISSIONS: Record<SystemRole, string[]> = {
     'products:view',
     'reviews:moderate',
     'notifications:broadcast',
+    'email.templates.view',
+    'email.analytics.view',
     'reports:view',
   ],
 };

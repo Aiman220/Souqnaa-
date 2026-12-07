@@ -9,6 +9,7 @@ import { notificationDispatcher, OutboxProcessingOptions } from './notification-
 import { randomUUID } from 'crypto';
 
 import { notificationDigestService } from './notification-digest.service';
+import { resolveEmailConfig } from '../../../config';
 
 export class NotificationScheduler {
   private static instance: NotificationScheduler;
@@ -133,7 +134,13 @@ export class NotificationScheduler {
     });
 
     let sentCount = 0;
-    const BATCH_SIZE = 50;
+    const emailCfg = resolveEmailConfig();
+    if (emailCfg.queue.nonessentialPaused) {
+      console.log(`[NotificationScheduler] Nonessential email/campaign processing is PAUSED; deferring campaign ${campaign.id}.`);
+      return 0;
+    }
+    const BATCH_SIZE = Math.max(10, Math.min(200, emailCfg.queue.campaignBatchSize || 50));
+    const BATCH_DELAY_MS = Math.max(0, emailCfg.queue.campaignDelayMs || 0);
 
     const customerDeepLink = 'souqnaa://home';
     const sellerDeepLink = 'souqnaa://seller/marketing';
@@ -149,7 +156,7 @@ export class NotificationScheduler {
             idempotencyKey: `broadcast_${campaign.id}_${u.id}`,
             eventType: 'BROADCAST_CAMPAIGN',
             category: NotificationCategory.PROMOTION,
-            priority: NotificationPriority.NORMAL,
+            priority: NotificationPriority.P3_INFO,
             recipientId: u.id,
             recipientType: isSellerUser ? AppType.SELLER : AppType.CUSTOMER,
             entityType: 'BROADCAST_CAMPAIGN',
@@ -170,6 +177,9 @@ export class NotificationScheduler {
         })
       );
       sentCount += batch.length;
+      if (BATCH_DELAY_MS > 0 && i + BATCH_SIZE < users.length) {
+        await new Promise((r) => setTimeout(r, BATCH_DELAY_MS));
+      }
     }
 
     try {

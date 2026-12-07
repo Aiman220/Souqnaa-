@@ -41,6 +41,7 @@ import { notificationDispatcher } from '../notifications/services/notification-d
 import { NotificationEventFactory } from '../notifications/events/domain-events';
 import { AdminNotificationRouterService } from '../notifications/services/admin-notification-router.service';
 import { NotificationCategory, NotificationPriority } from '../notifications/notification.types';
+import { sellerVerificationService } from './seller-verification.service';
 import { interGovernorateTrackingService } from '../../services/delivery/inter-governorate-tracking.service';
 import { WishlistAlertsJob } from '../../services/jobs/wishlist-alerts.job';
 import { StorefrontInvalidatorService } from '../../services/storefront-invalidator.service';
@@ -51,6 +52,14 @@ import { TaxMath } from '../tax/tax.math';
 
 const router = Router();
 router.use(authenticate, requireSeller);
+
+function resolveSellerRequestBaseUrl(req: Request): string | undefined {
+  if (process.env.RENDER_EXTERNAL_URL || process.env.BACKEND_PUBLIC_URL) {
+    return undefined;
+  }
+  const host = req.get('host');
+  return host ? `${req.protocol}://${host}` : undefined;
+}
 
 // Helper to get or assert seller (auto-provisions if user is authenticated SELLER)
 async function getSeller(userId: string) {
@@ -249,9 +258,24 @@ router.get('/me/notifications', async (req: Request, res: Response, next: NextFu
       },
     });
 
+    const parsedItems = items.map((item) => {
+      let parsedData = item.data;
+      if (typeof item.data === 'string') {
+        try {
+          parsedData = JSON.parse(item.data);
+        } catch (_) {}
+      }
+      return {
+        ...item,
+        title: item.titleAr || item.titleEn || '',
+        body: item.bodyAr || item.bodyEn || '',
+        data: parsedData,
+      };
+    });
+
     ResponseUtil.success(res, {
-      items,
-      notifications: items,
+      items: parsedItems,
+      notifications: parsedItems,
       total,
       unreadCount,
       page,
@@ -461,31 +485,41 @@ router.patch('/me', async (req: Request, res: Response, next: NextFunction) => {
           : null;
     }
 
-    const sellerUpdateData: Record<string, any> = {
-      ...(businessType !== undefined ? { businessType } : {}),
-      ...(crNumber !== undefined ? { crNumber } : {}),
-      ...(taxNumber !== undefined ? { taxNumber } : {}),
-      ...(idNumber !== undefined ? { idNumber } : {}),
-      ...(idFrontUrl !== undefined ? { idFrontUrl } : {}),
-      ...(idBackUrl !== undefined ? { idBackUrl } : {}),
-      ...(idSelfieUrl !== undefined ? { idSelfieUrl } : {}),
-      ...(businessDocUrl !== undefined ? { businessDocUrl } : {}),
-    };
+    if (Object.keys(userUpdateData).length > 0) {
+      await prisma.user.update({
+        where: { id: seller.userId },
+        data: userUpdateData,
+      });
+    }
 
-    await prisma.$transaction(async (tx) => {
-      if (Object.keys(userUpdateData).length > 0) {
-        await tx.user.update({
-          where: { id: seller.userId },
-          data: userUpdateData,
-        });
-      }
-      if (Object.keys(sellerUpdateData).length > 0) {
-        await (tx.seller as any).update({
-          where: { id: seller.id },
-          data: sellerUpdateData,
-        });
-      }
-    });
+    const hasSellerKycOrBusinessUpdates = [
+      businessType,
+      crNumber,
+      taxNumber,
+      idNumber,
+      idFrontUrl,
+      idBackUrl,
+      idSelfieUrl,
+      businessDocUrl,
+    ].some((v) => v !== undefined);
+
+    if (hasSellerKycOrBusinessUpdates) {
+      await sellerVerificationService.updateVerificationBatch({
+        sellerId: seller.id,
+        actorUserId: req.user!.userId,
+        payload: {
+          businessType,
+          crNumber,
+          taxNumber,
+          idNumber,
+          idFrontUrl,
+          idBackUrl,
+          idSelfieUrl,
+          businessDocUrl,
+        },
+        source: 'PROFILE',
+      });
+    }
 
     const canonicalSeller = await getSeller(req.user!.userId);
     ResponseUtil.success(res, canonicalSeller, 'تم تحديث بيانات البائع بنجاح');
@@ -497,44 +531,12 @@ router.patch('/me', async (req: Request, res: Response, next: NextFunction) => {
 router.get('/verification', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const seller = await getSeller(req.user!.userId);
-    const store = seller.stores.length > 0 ? seller.stores[0] : null;
-    let addressStr = '';
-    if (store) {
-      const addr = await prisma.address.findFirst({
-        where: { storeId: store.id },
-        include: { city: true, district: true },
-      });
-      if (addr) {
-        addressStr = [
-          (addr.city as any)?.nameAr || (addr.city as any)?.name,
-          (addr.district as any)?.nameAr || (addr.district as any)?.name,
-          addr.street,
-        ].filter(Boolean).join(' - ');
-      }
-    }
-
-    const sellerFullName = `${seller.user?.firstName || ''} ${seller.user?.lastName || ''}`.trim();
-
-    ResponseUtil.success(res, {
-      status: seller.status,
-      sellerName: sellerFullName,
-      storeName: store?.name || '',
-      phone: seller.user?.phone || '',
-      email: seller.user?.email || '',
-      address: addressStr,
-      crNumber: seller.crNumber,
-      taxNumber: seller.taxNumber,
-      businessType: seller.businessType || 'FREELANCE',
-      idNumber: (seller as any).idNumber,
-      idFrontUrl: (seller as any).idFrontUrl,
-      idBackUrl: (seller as any).idBackUrl,
-      idSelfieUrl: (seller as any).idSelfieUrl,
-      businessDocUrl: (seller as any).businessDocUrl,
-      isOnboarded: (seller as any).isOnboarded ?? false,
-      verificationNotes: (seller as any).verificationNotes,
-      rejectionReason: (seller as any).rejectionReason,
-      verifiedAt: seller.verifiedAt,
-    });
+    const view = await sellerVerificationService.getSellerVerificationView(
+      seller.id,
+      req.user!.userId,
+      resolveSellerRequestBaseUrl(req)
+    );
+    ResponseUtil.success(res, view);
   } catch (error) {
     next(error);
   }
@@ -556,95 +558,112 @@ router.patch('/verification', async (req: Request, res: Response, next: NextFunc
       idBackUrl,
       idSelfieUrl,
       businessDocUrl,
+      operationId,
     } = req.body;
 
-    // 1. Update User info if provided
-    if (seller.user && (sellerName !== undefined || phone !== undefined || email !== undefined)) {
-      const userUpdate: any = {};
-      if (sellerName !== undefined && typeof sellerName === 'string') {
-        const parts = sellerName.trim().split(/\s+/);
-        userUpdate.firstName = parts[0] || seller.user.firstName;
-        userUpdate.lastName = parts.slice(1).join(' ') || seller.user.lastName;
-      }
-      if (phone !== undefined) userUpdate.phone = phone.trim();
-      if (email !== undefined) userUpdate.email = email.trim();
-
-      if (Object.keys(userUpdate).length > 0) {
-        await prisma.user.update({
-          where: { id: seller.user.id },
-          data: userUpdate,
-        });
-      }
-    }
-
-    // 2. Update Store name if provided
-    if (storeName !== undefined && seller.stores.length > 0) {
-      await prisma.store.update({
-        where: { id: seller.stores[0].id },
-        data: { name: storeName.trim() },
-      });
-    }
-
-    // 3. Update Seller verification data
-    const updated = await (prisma.seller as any).update({
-      where: { id: seller.id },
-      data: {
-        ...(businessType !== undefined ? { businessType } : {}),
-        ...(crNumber !== undefined ? { crNumber } : {}),
-        ...(taxNumber !== undefined ? { taxNumber } : {}),
-        ...(idNumber !== undefined ? { idNumber } : {}),
-        ...(idFrontUrl !== undefined ? { idFrontUrl } : {}),
-        ...(idBackUrl !== undefined ? { idBackUrl } : {}),
-        ...(idSelfieUrl !== undefined ? { idSelfieUrl } : {}),
-        ...(businessDocUrl !== undefined ? { businessDocUrl } : {}),
-        status: SellerStatus.PENDING_VERIFICATION,
-        rejectionReason: null,
+    await sellerVerificationService.updateVerificationBatch({
+      sellerId: seller.id,
+      actorUserId: req.user!.userId,
+      payload: {
+        sellerName,
+        storeName,
+        phone,
+        email,
+        businessType,
+        crNumber,
+        taxNumber,
+        idNumber,
+        idFrontUrl,
+        idBackUrl,
+        idSelfieUrl,
+        businessDocUrl,
       },
-      include: { stores: true, user: true },
+      source: 'VERIFICATION',
+      operationId,
     });
 
-    SocketService.get()?.emitGlobal('admin:seller_registered', { sellerId: seller.id });
-    SocketService.get()?.emitGlobal('seller:verification_submitted', { sellerId: seller.id });
-    SocketService.get()?.emitGlobal('seller:verification_updated', { sellerId: seller.id, status: SellerStatus.PENDING_VERIFICATION });
-    SocketService.get()?.emitGlobal('admin:seller_updated', { sellerId: seller.id, status: SellerStatus.PENDING_VERIFICATION });
+    const view = await sellerVerificationService.getSellerVerificationView(
+      seller.id,
+      req.user!.userId,
+      resolveSellerRequestBaseUrl(req)
+    );
 
-    // 1. Dispatch confirmation push notification to the seller
-    try {
-      const storeName = updated.stores?.[0]?.name || 'متجرك';
-      const sellerEvent = NotificationEventFactory.storeVerificationEvent({
-        eventType: 'STORE_VERIFICATION_SUBMITTED',
-        recipientId: seller.userId,
-        sellerId: seller.id,
-        storeId: updated.stores?.[0]?.id,
+    ResponseUtil.success(res, view, 'تم إرسال مستندات التوثيق بنجاح للمراجعة والتدقيق');
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /api/v1/sellers/verification/documents/:documentType/resubmit
+router.post('/verification/documents/:documentType/resubmit', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const seller = await getSeller(req.user!.userId);
+    const documentType = String(req.params.documentType);
+    const {
+      fileUrl,
+      mimeType,
+      fileSize,
+      storeName,
+      businessType,
+      crNumber,
+      taxNumber,
+      idNumber,
+      sellerName,
+      phone,
+      email,
+      walletProvider,
+      walletNumber,
+      holderName,
+      operationId,
+    } = req.body || {};
+
+    await sellerVerificationService.resubmitDocument({
+      sellerId: seller.id,
+      actorUserId: req.user!.userId,
+      documentType,
+      fileUrl,
+      mimeType,
+      fileSize,
+      metadataUpdates: {
         storeName,
-        deepLink: 'souqnaa://seller/verification',
-      });
-      await notificationDispatcher.dispatch(sellerEvent);
-    } catch (notifErr) {
-      console.error('[SellerRoutes] Failed to dispatch seller verification submission push notification:', notifErr);
-    }
+        businessType,
+        crNumber,
+        taxNumber,
+        idNumber,
+        sellerName,
+        phone,
+        email,
+        walletProvider,
+        walletNumber,
+        holderName,
+      },
+      operationId,
+    });
 
-    // 2. Alert Admins with sellers:approve permission
-    try {
-      const storeName = updated.stores?.[0]?.name || 'متجر جديد';
-      const sellerFullName = updated.user ? `${updated.user.firstName || ''} ${updated.user.lastName || ''}`.trim() : 'التاجر';
-      await AdminNotificationRouterService.get().routeAndDispatch({
-        eventType: 'ADMIN_SELLER_VERIFICATION_SUBMITTED',
-        category: NotificationCategory.SELLER,
-        priority: NotificationPriority.HIGH,
-        titleAr: 'طلب توثيق متجر جديد 📋',
-        titleEn: 'New Store Verification Submitted 📋',
-        messageAr: `قدم التاجر ${sellerFullName} وثائق توثيق المتجر "${storeName}" للمراجعة والاعتماد.`,
-        messageEn: `Seller ${sellerFullName} submitted verification documents for "${storeName}".`,
-        referenceId: seller.id,
-        requiredPermission: 'sellers:approve',
-        data: { sellerId: seller.id, storeName, sellerName: sellerFullName, route: '/admin/sellers' },
-      });
-    } catch (adminAlertErr) {
-      console.error('[SellerRoutes] Failed to route admin alert for store verification submission:', adminAlertErr);
-    }
+    const view = await sellerVerificationService.getSellerVerificationView(
+      seller.id,
+      req.user!.userId,
+      resolveSellerRequestBaseUrl(req)
+    );
 
-    ResponseUtil.success(res, updated, 'تم إرسال مستندات التوثيق بنجاح للمراجعة والتدقيق');
+    ResponseUtil.success(res, view, 'تم إعادة إرسال المستند للمراجعة والتدقيق بنجاح');
+  } catch (error) {
+    next(error);
+  }
+});
+
+// GET /api/v1/sellers/verification/documents/:documentType/signed-url
+router.get('/verification/documents/:documentType/signed-url', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const seller = await getSeller(req.user!.userId);
+    const signed = await sellerVerificationService.getSignedDocumentUrl({
+      sellerId: seller.id,
+      documentType: String(req.params.documentType),
+      actorUserId: req.user!.userId,
+      actorRole: req.user!.role,
+      baseUrl: resolveSellerRequestBaseUrl(req),
+    });
+    ResponseUtil.success(res, signed);
   } catch (error) {
     next(error);
   }
@@ -663,6 +682,12 @@ router.get('/me/onboarding-status', async (req: Request, res: Response, next: Ne
       });
     }
 
+    const view = await sellerVerificationService.getSellerVerificationView(
+      seller.id,
+      req.user!.userId,
+      resolveSellerRequestBaseUrl(req)
+    );
+
     ResponseUtil.success(res, {
       isOnboarded: (seller as any).isOnboarded ?? false,
       status: seller.status,
@@ -675,11 +700,20 @@ router.get('/me/onboarding-status', async (req: Request, res: Response, next: Ne
         businessType: seller.businessType,
         idNumber: (seller as any).idNumber,
         idFrontUrl: (seller as any).idFrontUrl,
+        idFrontSignedUrl: view.idFrontSignedUrl,
         idBackUrl: (seller as any).idBackUrl,
+        idBackSignedUrl: view.idBackSignedUrl,
         idSelfieUrl: (seller as any).idSelfieUrl,
+        idSelfieSignedUrl: view.idSelfieSignedUrl,
         businessDocUrl: (seller as any).businessDocUrl,
+        businessDocSignedUrl: view.businessDocSignedUrl,
         rejectionReason: (seller as any).rejectionReason,
+        rejectionReasonCode: (seller as any).rejectionReasonCode,
+        correctiveInstructions: (seller as any).correctiveInstructions,
         verificationNotes: (seller as any).verificationNotes,
+        verificationVersion: (seller as any).verificationVersion,
+        documents: view.documents,
+        verificationSummary: view.verificationSummary,
       },
     });
   } catch (error) {
@@ -786,66 +820,36 @@ router.post('/me/onboarding', async (req: Request, res: Response, next: NextFunc
       }
     }
 
-    // 3. Update Seller business details, documents, and mark onboarded
-    const updatedSeller = await (prisma.seller as any).update({
-      where: { id: seller.id },
-      data: {
-        ...(businessType !== undefined ? { businessType } : {}),
-        ...(crNumber !== undefined ? { crNumber } : {}),
-        ...(taxNumber !== undefined ? { taxNumber } : {}),
-        ...(idNumber !== undefined ? { idNumber } : {}),
-        ...(idFrontUrl !== undefined ? { idFrontUrl } : {}),
-        ...(idBackUrl !== undefined ? { idBackUrl } : {}),
-        ...(idSelfieUrl !== undefined ? { idSelfieUrl } : {}),
-        ...(businessDocUrl !== undefined ? { businessDocUrl } : {}),
+    // 3. Update Seller business details, documents, and mark onboarded atomically
+    const updatedSeller = await sellerVerificationService.updateVerificationBatch({
+      sellerId: seller.id,
+      actorUserId: req.user!.userId,
+      payload: {
+        businessType,
+        crNumber,
+        taxNumber,
+        idNumber,
+        idFrontUrl,
+        idBackUrl,
+        idSelfieUrl,
+        businessDocUrl,
         isOnboarded: true,
-        status: SellerStatus.PENDING_VERIFICATION,
-        rejectionReason: null,
       },
+      source: 'ONBOARDING',
+      operationId: req.body?.operationId,
     });
 
-    SocketService.get()?.emitGlobal('admin:seller_registered', { sellerId: seller.id, storeName: store?.name });
-    SocketService.get()?.emitGlobal('seller:verification_submitted', { sellerId: seller.id });
-    SocketService.get()?.emitGlobal('seller:verification_updated', { sellerId: seller.id, status: SellerStatus.PENDING_VERIFICATION });
-    SocketService.get()?.emitGlobal('admin:store_created', { storeId: store?.id, sellerId: seller.id });
-    SocketService.get()?.emitGlobal('admin:seller_updated', { sellerId: seller.id, status: SellerStatus.PENDING_VERIFICATION });
-
-    // 1. Dispatch confirmation push notification to the seller
-    try {
-      const storeName = store?.name || 'متجرك';
-      const sellerEvent = NotificationEventFactory.storeVerificationEvent({
-        eventType: 'STORE_VERIFICATION_SUBMITTED',
-        recipientId: seller.userId,
-        sellerId: seller.id,
-        storeId: store?.id,
-        storeName,
-        deepLink: 'souqnaa://seller/verification',
-      });
-      await notificationDispatcher.dispatch(sellerEvent);
-    } catch (notifErr) {
-      console.error('[SellerRoutes] Failed to dispatch onboarding verification push notification:', notifErr);
-    }
-
-    // 2. Alert Admins with sellers:approve permission
-    try {
-      const storeName = store?.name || 'متجر جديد';
-      const sellerUser = await prisma.user.findUnique({ where: { id: seller.userId } });
-      const sellerFullName = sellerUser ? `${sellerUser.firstName || ''} ${sellerUser.lastName || ''}`.trim() : 'التاجر';
-      await AdminNotificationRouterService.get().routeAndDispatch({
-        eventType: 'ADMIN_SELLER_VERIFICATION_SUBMITTED',
-        category: NotificationCategory.SELLER,
-        priority: NotificationPriority.HIGH,
-        titleAr: 'طلب توثيق متجر جديد 📋',
-        titleEn: 'New Store Verification Submitted 📋',
-        messageAr: `أكمل المتجر "${storeName}" (${sellerFullName}) إعداد الحساب وقدم وثائق التوثيق للمراجعة.`,
-        messageEn: `Store "${storeName}" (${sellerFullName}) completed onboarding and submitted verification documents.`,
-        referenceId: seller.id,
-        requiredPermission: 'sellers:approve',
-        data: { sellerId: seller.id, storeName, sellerName: sellerFullName, route: '/admin/sellers' },
-      });
-    } catch (adminAlertErr) {
-      console.error('[SellerRoutes] Failed to route admin alert for onboarding submission:', adminAlertErr);
-    }
+    SocketService.get()?.emitToUser(seller.userId, 'seller:verification_submitted', {
+      sellerId: seller.id,
+    });
+    void SocketService.get()?.emitToAdminsWithPermission('sellers:view', 'admin:seller_registered', {
+      sellerId: seller.id,
+      storeName: store?.name,
+    });
+    void SocketService.get()?.emitToAdminsWithPermission('sellers:view', 'admin:store_created', {
+      storeId: store?.id,
+      sellerId: seller.id,
+    });
 
     ResponseUtil.success(res, {
       seller: updatedSeller,

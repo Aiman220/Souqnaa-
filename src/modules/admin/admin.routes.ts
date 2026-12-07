@@ -43,6 +43,8 @@ import { setMaintenanceConfig } from '../../middleware/maintenance.middleware';
 import { SellerFinancialRiskService } from '../commission/seller-financial-risk.service';
 import { AdminRbacService, SYSTEM_PERMISSIONS } from './admin-rbac.service';
 import { resolveRefundAmount } from './refund-amount.policy';
+import { sellerVerificationService } from '../sellers/seller-verification.service';
+import { PREDEFINED_REJECTION_REASONS } from '../sellers/seller-verification.constants';
 import { resolveCustomerDepositApprovalAmount } from './deposit-approval.policy';
 import { SellerWithdrawalService } from '../withdrawals/seller-withdrawal.service';
 import { recommendationService } from '../recommendations/services/recommendation.service';
@@ -705,10 +707,22 @@ router.patch('/customers/:id/status', async (req: Request, res: Response, next: 
   }
 });
 
+function resolveAdminRequestBaseUrl(req: Request): string | undefined {
+  if (process.env.RENDER_EXTERNAL_URL || process.env.BACKEND_PUBLIC_URL) {
+    return undefined;
+  }
+  const host = req.get('host');
+  return host ? `${req.protocol}://${host}` : undefined;
+}
+
 // ==============================================================================
 // 3. SELLER MANAGEMENT & VERIFICATION
 // ==============================================================================
-router.get('/sellers', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/sellers/verification/rejection-reasons', requirePermission('sellers:view'), (_req: Request, res: Response) => {
+  ResponseUtil.success(res, PREDEFINED_REJECTION_REASONS);
+});
+
+router.get('/sellers', requirePermission('sellers:view'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const page = parseInt(req.query.page as string) || 1;
     const limit = parseInt(req.query.limit as string) || 20;
@@ -755,74 +769,167 @@ router.get('/sellers', async (req: Request, res: Response, next: NextFunction) =
   }
 });
 
-router.get('/sellers/:id', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/sellers/:id', requirePermission('sellers:view'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
-    const seller = await prisma.seller.findUnique({
-      where: { id },
-      include: {
-        user: true,
-        stores: {
-          include: {
-            addresses: { include: { city: true, district: true } },
-            _count: { select: { products: true } },
-          },
-        },
-        balance: { include: { transactions: { take: 10, orderBy: { createdAt: 'desc' } } } },
-        withdrawals: { take: 5, orderBy: { createdAt: 'desc' } },
-      },
-    });
-    if (!seller) throw new AppError('التاجر غير موجود', 404);
-    ResponseUtil.success(res, seller);
+    const detail = await sellerVerificationService.getAdminSellerDetail(
+      id,
+      req.user!.userId,
+      resolveAdminRequestBaseUrl(req)
+    );
+    ResponseUtil.success(res, detail);
   } catch (error) {
     next(error);
   }
 });
 
-router.post('/sellers/:id/approve', async (req: Request, res: Response, next: NextFunction) => {
+router.get(
+  '/sellers/:id/verification/documents/:documentType/signed-url',
+  requirePermission('sellers:view'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const signed = await sellerVerificationService.getSignedDocumentUrl({
+        sellerId: String(req.params.id),
+        documentType: String(req.params.documentType),
+        actorUserId: req.user!.userId,
+        actorRole: req.user!.role,
+        baseUrl: resolveAdminRequestBaseUrl(req),
+      });
+      ResponseUtil.success(res, signed);
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+router.post(
+  '/sellers/:id/verification/documents/:documentType/approve',
+  requirePermission('sellers:approve'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await sellerVerificationService.reviewDocument({
+        sellerId: String(req.params.id),
+        documentType: String(req.params.documentType),
+        decision: 'APPROVE',
+        adminUserId: req.user!.userId,
+        notes: req.body?.notes,
+        expectedVersion:
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined,
+        expectedDocumentVersion:
+          req.body?.expectedDocumentVersion !== undefined
+            ? Number(req.body.expectedDocumentVersion)
+            : undefined,
+        operationId: req.body?.operationId,
+        ipAddress: req.ip || req.socket?.remoteAddress || null,
+        userAgent: req.headers['user-agent'] || null,
+      });
+      ResponseUtil.success(res, result, 'تم اعتماد المستند بنجاح');
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+router.post(
+  '/sellers/:id/verification/documents/:documentType/reject',
+  requirePermission('sellers:approve'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await sellerVerificationService.reviewDocument({
+        sellerId: String(req.params.id),
+        documentType: String(req.params.documentType),
+        decision: 'REJECT',
+        adminUserId: req.user!.userId,
+        reasonCode: req.body?.reasonCode,
+        reason: req.body?.reason,
+        correctiveInstructions: req.body?.correctiveInstructions,
+        notes: req.body?.notes,
+        resubmissionEligible: req.body?.resubmissionEligible,
+        expectedVersion:
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined,
+        expectedDocumentVersion:
+          req.body?.expectedDocumentVersion !== undefined
+            ? Number(req.body.expectedDocumentVersion)
+            : undefined,
+        operationId: req.body?.operationId,
+        ipAddress: req.ip || req.socket?.remoteAddress || null,
+        userAgent: req.headers['user-agent'] || null,
+      });
+      ResponseUtil.success(res, result, 'تم رفض المستند وإبلاغ التاجر بالتعليمات');
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+router.post(
+  '/sellers/:id/verification/documents/:documentType/request-reverification',
+  requirePermission('sellers:approve'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await sellerVerificationService.reviewDocument({
+        sellerId: String(req.params.id),
+        documentType: String(req.params.documentType),
+        decision: 'REQUEST_REVERIFICATION',
+        adminUserId: req.user!.userId,
+        reasonCode: req.body?.reasonCode,
+        reason: req.body?.reason,
+        correctiveInstructions: req.body?.correctiveInstructions,
+        notes: req.body?.notes,
+        resubmissionEligible: true,
+        expectedVersion:
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined,
+        expectedDocumentVersion:
+          req.body?.expectedDocumentVersion !== undefined
+            ? Number(req.body.expectedDocumentVersion)
+            : undefined,
+        operationId: req.body?.operationId,
+        ipAddress: req.ip || req.socket?.remoteAddress || null,
+        userAgent: req.headers['user-agent'] || null,
+      });
+      ResponseUtil.success(res, result, 'تم إرسال طلب إعادة التحقق للمستند بنجاح');
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+router.post(
+  '/sellers/:id/verification/complete-review',
+  requirePermission('sellers:approve'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await sellerVerificationService.completeReview({
+        sellerId: String(req.params.id),
+        adminUserId: req.user!.userId,
+        notes: req.body?.notes,
+        expectedVersion:
+          req.body?.expectedVersion !== undefined ? Number(req.body.expectedVersion) : undefined,
+        operationId: req.body?.operationId,
+        ipAddress: req.ip || req.socket?.remoteAddress || null,
+        userAgent: req.headers['user-agent'] || null,
+      });
+      ResponseUtil.success(res, result, 'تم تسجيل إتمام المراجعة وإشعار التاجر بنجاح');
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+router.post('/sellers/:id/approve', requirePermission('sellers:approve'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
-    const { notes } = req.body;
+    const { notes, expectedVersion, operationId } = req.body || {};
 
-    const seller = await prisma.$transaction(async (tx) => {
-      const updatedSeller = await (tx.seller as any).update({
-        where: { id },
-        data: {
-          status: SellerStatus.ACTIVE,
-          verifiedAt: new Date(),
-          verificationNotes: notes || null,
-        },
-        include: { user: true, stores: true },
-      });
-      await tx.store.updateMany({
-        where: { sellerId: id },
-        data: { isVerified: true, isActive: true },
-      });
-      return updatedSeller;
+    const seller = await sellerVerificationService.approveApplication({
+      sellerId: id,
+      adminUserId: req.user!.userId,
+      notes,
+      expectedVersion: expectedVersion !== undefined ? Number(expectedVersion) : undefined,
+      operationId,
+      ipAddress: req.ip || req.socket?.remoteAddress || null,
+      userAgent: req.headers['user-agent'] || null,
     });
-
-    await logAdminAction(req.user?.userId, 'SELLER_APPROVED', 'sellers', { id, notes }, req);
-    SocketService.get()?.emitGlobal('admin:seller_updated', { id, status: SellerStatus.ACTIVE, notes });
-    SocketService.get()?.emitGlobal('seller:verification_updated', { sellerId: id, status: SellerStatus.ACTIVE, notes });
-    SocketService.get()?.emitGlobal('admin:store_updated', { sellerId: id });
-
-    // Send push notification to seller
-    try {
-      const storeName = seller.stores?.[0]?.name || 'متجرك';
-      const event = NotificationEventFactory.storeVerificationEvent({
-        eventType: 'STORE_VERIFICATION_APPROVED',
-        recipientId: seller.userId,
-        sellerId: seller.id,
-        storeId: seller.stores?.[0]?.id,
-        storeName,
-        sellerName: seller.user ? `${seller.user.firstName || ''} ${seller.user.lastName || ''}`.trim() : undefined,
-        notes: notes || undefined,
-        deepLink: 'souqnaa://seller/verification',
-      });
-      await notificationDispatcher.dispatch(event);
-    } catch (notifErr) {
-      console.error('[AdminRoutes] Failed to dispatch store verification approval push notification:', notifErr);
-    }
 
     ResponseUtil.success(res, seller, 'تم اعتماد وتفعيل حساب التاجر بنجاح');
   } catch (error) {
@@ -830,44 +937,36 @@ router.post('/sellers/:id/approve', async (req: Request, res: Response, next: Ne
   }
 });
 
-router.post('/sellers/:id/reject', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/sellers/:id/reject', requirePermission('sellers:approve'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
-    const { reason } = req.body;
-    if (!reason) throw new AppError('سبب الرفض مطلوب', 400);
+    const {
+      reason,
+      reasonCode,
+      correctiveInstructions,
+      notes,
+      resubmissionEligible,
+      rejectedDocumentTypes,
+      expectedVersion,
+      operationId,
+    } = req.body || {};
 
-    const seller = await (prisma.seller as any).update({
-      where: { id },
-      data: {
-        status: SellerStatus.REJECTED,
-        rejectionReason: reason,
-      },
-      include: { user: true, stores: true },
+    const seller = await sellerVerificationService.rejectApplication({
+      sellerId: id,
+      adminUserId: req.user!.userId,
+      reason,
+      reasonCode,
+      correctiveInstructions,
+      notes,
+      resubmissionEligible,
+      rejectedDocumentTypes,
+      expectedVersion: expectedVersion !== undefined ? Number(expectedVersion) : undefined,
+      operationId,
+      ipAddress: req.ip || req.socket?.remoteAddress || null,
+      userAgent: req.headers['user-agent'] || null,
     });
 
-    await logAdminAction(req.user?.userId, 'SELLER_REJECTED', 'sellers', { id, reason }, req);
-    SocketService.get()?.emitGlobal('admin:seller_updated', { id, status: SellerStatus.REJECTED, reason });
-    SocketService.get()?.emitGlobal('seller:verification_updated', { sellerId: id, status: SellerStatus.REJECTED, reason });
-
-    // Send push notification to seller
-    try {
-      const storeName = seller.stores?.[0]?.name || 'متجرك';
-      const event = NotificationEventFactory.storeVerificationEvent({
-        eventType: 'STORE_VERIFICATION_REJECTED',
-        recipientId: seller.userId,
-        sellerId: seller.id,
-        storeId: seller.stores?.[0]?.id,
-        storeName,
-        sellerName: seller.user ? `${seller.user.firstName || ''} ${seller.user.lastName || ''}`.trim() : undefined,
-        reason,
-        deepLink: 'souqnaa://seller/verification',
-      });
-      await notificationDispatcher.dispatch(event);
-    } catch (notifErr) {
-      console.error('[AdminRoutes] Failed to dispatch store verification rejection push notification:', notifErr);
-    }
-
-    ResponseUtil.success(res, seller, 'تم رفض طلب التاجر');
+    ResponseUtil.success(res, seller, 'تم رفض طلب التاجر مع إبلاغه بالأسباب والتعليمات');
   } catch (error) {
     next(error);
   }
