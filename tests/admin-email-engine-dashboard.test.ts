@@ -208,6 +208,8 @@ async function runAdminEmailEngineDashboardTests() {
     const now = new Date();
     const sentAt = new Date(now.getTime() - 2500);
 
+    const futureRetryAt = new Date(Date.now() + 60 * 60 * 1000);
+
     await prisma.notification.create({
       data: {
         id: notifDeliveredId,
@@ -220,7 +222,7 @@ async function runAdminEmailEngineDashboardTests() {
         titleEn: 'Order Confirmed',
         bodyAr: 'تفاصيل طلبك',
         bodyEn: 'Your order details',
-        channels: 'EMAIL',
+        channels: JSON.stringify(['EMAIL']),
         entityType: 'ORDER',
         entityId: createdOrderId,
         status: 'DELIVERED',
@@ -272,7 +274,7 @@ async function runAdminEmailEngineDashboardTests() {
         titleEn: 'Your OTP verification code is 849201',
         bodyAr: 'رمز التحقق',
         bodyEn: 'OTP code',
-        channels: 'EMAIL',
+        channels: JSON.stringify(['EMAIL']),
         status: 'SENT',
         idempotencyKey: `idem-otp-${ts}`,
       },
@@ -302,8 +304,9 @@ async function runAdminEmailEngineDashboardTests() {
         titleEn: 'Seller Payout Settled',
         bodyAr: 'تمت معالجة الدفعة',
         bodyEn: 'Payout processed',
-        channels: 'EMAIL',
+        channels: JSON.stringify(['EMAIL']),
         status: 'FAILED',
+        scheduledAt: futureRetryAt,
         idempotencyKey: `idem-ambig-${ts}`,
         metadata: JSON.stringify({
           outbox: {
@@ -339,8 +342,9 @@ async function runAdminEmailEngineDashboardTests() {
         titleEn: 'New Seller Order',
         bodyAr: 'لديك طلب جديد',
         bodyEn: 'New order arrived',
-        channels: 'EMAIL',
+        channels: JSON.stringify(['EMAIL']),
         status: 'FAILED',
+        scheduledAt: futureRetryAt,
         idempotencyKey: `idem-fail-${ts}`,
         metadata: JSON.stringify({
           outbox: {
@@ -444,9 +448,10 @@ async function runAdminEmailEngineDashboardTests() {
       provRes.status === 200 &&
         provRes.body?.data?.resend?.maskedApiKey !== undefined &&
         provRes.body?.data?.ses?.maskedAccessKey !== undefined &&
+        provRes.body?.data?.smtp?.sendingStats !== undefined &&
         (!process.env.RESEND_API_KEY || !provRaw.includes(rawResendKey)) &&
         (!process.env.AWS_SES_SECRET_ACCESS_KEY || !provRaw.includes(rawSesSecret)),
-      'Providers panel separates Resend & SES cleanly without exposing full API keys or AWS secrets'
+      'Providers panel separates Resend, SES & SMTP cleanly without exposing full API keys or AWS secrets'
     );
 
     const noConfirmRes = await api(
@@ -455,7 +460,12 @@ async function runAdminEmailEngineDashboardTests() {
       superTok.accessToken,
       { primaryProvider: 'SES', fallbackProvider: 'RESEND', failoverEnabled: true }
     );
-    check(noConfirmRes.status === 400, 'PUT /config requires confirmChange=true', `got ${noConfirmRes.status}`);
+    check(
+      noConfirmRes.status === 400 &&
+        /[\u0600-\u06FF]/.test(String(noConfirmRes.body?.error?.localizedMessage?.ar || '')),
+      'PUT /config requires confirmChange=true and returns localized Arabic error',
+      `got ${noConfirmRes.status}`
+    );
 
     const sameProvRes = await api(
       'PUT',
@@ -463,7 +473,11 @@ async function runAdminEmailEngineDashboardTests() {
       superTok.accessToken,
       { primaryProvider: 'SES', fallbackProvider: 'SES', failoverEnabled: true, confirmChange: true }
     );
-    check(sameProvRes.status === 400, 'PUT /config rejects identical primary and fallback providers');
+    check(
+      sameProvRes.status === 400 &&
+        /[\u0600-\u06FF]/.test(String(sameProvRes.body?.error?.localizedMessage?.ar || '')),
+      'PUT /config rejects identical primary and fallback providers with Arabic localizedMessage'
+    );
 
     const cfgUpdateRes = await api(
       'PUT',
@@ -599,7 +613,7 @@ async function runAdminEmailEngineDashboardTests() {
         titleEn: 'Store Promo Campaign',
         bodyAr: 'خصومات موسمية',
         bodyEn: 'Seasonal discounts',
-        channels: 'EMAIL',
+        channels: JSON.stringify(['EMAIL']),
         status: 'QUEUED',
         idempotencyKey: `idem-promo-paused-${ts}`,
         metadata: JSON.stringify({ priority: 'P3' }),
@@ -682,6 +696,24 @@ async function runAdminEmailEngineDashboardTests() {
         String(enSellerPreview.body?.data?.rendered?.html || '').includes('dir="ltr"') &&
         badTpl.status >= 400,
       'Templates support AR RTL & EN LTR previews, missing-variable validation, and reject arbitrary templates'
+    );
+
+    const customTestPreview = await api(
+      'POST',
+      '/api/v1/notifications/admin/email/templates/WELCOME/preview',
+      superTok.accessToken,
+      {
+        locale: 'en',
+        audience: 'CUSTOMER',
+        useSampleDefaults: false,
+        data: { name: 'RealAdminInputName' },
+      }
+    );
+    check(
+      customTestPreview.status === 200 &&
+        customTestPreview.body?.data?.valid === true &&
+        String(customTestPreview.body?.data?.rendered?.html || '').includes('RealAdminInputName'),
+      'Template preview respects custom non-mock variable data when provided'
     );
 
     console.log('\n--- [7/7] Alerts Evaluation, Thresholds & Audit Trail ---');

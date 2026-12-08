@@ -128,6 +128,16 @@ async function runStoreVerificationNotificationTests() {
   assert(fcmPayload.message.data.storeName === 'متجر التميز اليمني', 'Store name present in FCM data dictionary');
   assert(fcmPayload.message.data.deepLink === 'souqnaa://seller/verification', 'Deep link present in FCM data dictionary');
   assert(fcmPayload.message.android.priority === 'HIGH', 'Android message priority is set to HIGH');
+  assert(fcmPayload.message.android.notification.channel_id === 'souqna_security_channel', 'Seller verification push uses souqna_security_channel');
+  assert(fcmPayload.message.android.notification.sound === 'default', 'Approved store verification enables default push sound');
+  assert(approvedEvent.data?.soundEnabled === true, 'Admin approval decision sets soundEnabled=true');
+  const submittedEvent = NotificationEventFactory.storeVerificationEvent({
+    eventType: 'STORE_VERIFICATION_SUBMITTED',
+    recipientId: 'user_seller_123',
+    sellerId: 'seller_456',
+    storeName: 'متجر الأمل',
+  });
+  assert(submittedEvent.data?.soundEnabled === false, 'Self-submission receipt sets soundEnabled=false');
   assert(fcmPayload.message.apns.headers['apns-priority'] === '10', 'APNs priority is set to 10 for timely delivery');
 
   // 6. Safe Dispatch Pipeline

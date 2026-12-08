@@ -977,6 +977,10 @@ export class NotificationEventFactory {
       params.eventType === 'STORE_VERIFICATION_REVERIFICATION_REQUIRED' ||
       params.eventType === 'STORE_SUSPENDED';
 
+    const enableDecisionSound =
+      params.eventType !== 'STORE_VERIFICATION_SUBMITTED' &&
+      params.eventType !== 'STORE_VERIFICATION_RESUBMITTED';
+
     const docTypeNormalized = params.documentType
       ? params.documentType.trim().toUpperCase()
       : undefined;
@@ -1075,6 +1079,7 @@ export class NotificationEventFactory {
         pendingCount: params.pendingCount,
         verificationVersion: params.verificationVersion,
         operationId: params.operationId,
+        soundEnabled: enableDecisionSound,
         deepLink: params.deepLink || defaultDeepLink,
       },
       bypassQuietHours: true,

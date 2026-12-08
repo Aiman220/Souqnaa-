@@ -425,13 +425,19 @@ export class AdminEmailManagementService {
     } else if (preset === 'custom' && filter?.from) {
       const parsedFrom = new Date(filter.from);
       if (Number.isNaN(parsedFrom.getTime())) {
-        throw new AppError('Invalid "from" date query parameter', 400, 'INVALID_DATE_RANGE');
+        throw new AppError('Invalid "from" date query parameter', 400, 'INVALID_DATE_RANGE', undefined, {
+          ar: 'تاريخ البداية (from) غير صالح.',
+          en: 'Invalid "from" date query parameter',
+        });
       }
       startDate = parsedFrom;
       if (filter.to) {
         const parsedTo = new Date(filter.to);
         if (Number.isNaN(parsedTo.getTime())) {
-          throw new AppError('Invalid "to" date query parameter', 400, 'INVALID_DATE_RANGE');
+          throw new AppError('Invalid "to" date query parameter', 400, 'INVALID_DATE_RANGE', undefined, {
+            ar: 'تاريخ النهاية (to) غير صالح.',
+            en: 'Invalid "to" date query parameter',
+          });
         }
         // If YYYY-MM-DD date string provided without time, include the full end day
         if (filter.to.length <= 10) {
@@ -440,7 +446,10 @@ export class AdminEmailManagementService {
         endDate = parsedTo;
       }
       if (startDate > endDate) {
-        throw new AppError('"from" date must be earlier than "to" date', 400, 'INVALID_DATE_RANGE');
+        throw new AppError('"from" date must be earlier than "to" date', 400, 'INVALID_DATE_RANGE', undefined, {
+          ar: 'يجب أن يكون تاريخ البداية أقدم من تاريخ النهاية.',
+          en: '"from" date must be earlier than "to" date',
+        });
       }
     } else {
       startDate = new Date(now.getTime() - 7 * 24 * 3600 * 1000);
@@ -772,8 +781,10 @@ export class AdminEmailManagementService {
 
     const resendMetrics = snapshot.providers.RESEND;
     const sesMetrics = snapshot.providers.SES;
+    const smtpMetrics = snapshot.providers.SMTP;
     const resendDb = aggregateDbForProvider('RESEND');
     const sesDb = aggregateDbForProvider('SES');
+    const smtpDb = aggregateDbForProvider('SMTP');
 
     const sesQuota = sesLive?.quota || {};
     const max24h = sesQuota.max24HourSend ?? null;
@@ -945,6 +956,32 @@ export class AdminEmailManagementService {
         },
         recentEvents: parseWebhookEvents(sesWebhookRecent),
       },
+      smtp: {
+        provider: 'SMTP',
+        configured: emailProvider.getAdapter('SMTP').isConfigured(),
+        activeRole:
+          cfg.primaryProvider === 'SMTP'
+            ? 'PRIMARY'
+            : cfg.failoverEnabled && cfg.fallbackProvider === 'SMTP'
+              ? 'FALLBACK'
+              : 'STANDBY',
+        connectionStatus: emailProvider.getAdapter('SMTP').isConfigured() ? 'CONFIGURED' : 'NOT_CONFIGURED',
+        host: cfg.smtp.host || 'UNSET',
+        port: cfg.smtp.port,
+        secure: cfg.smtp.secure,
+        fromEmail: cfg.fromAddress,
+        circuitState: smtpMetrics.circuitState,
+        lastError: smtpMetrics.lastError,
+        sendingStats: {
+          dbSent: smtpDb.sent,
+          dbDelivered: smtpDb.delivered,
+          dbFailed: smtpDb.failed,
+          runtimeSent: smtpMetrics.sentCount,
+          runtimeDelivered: smtpMetrics.deliveredCount,
+          runtimeFailed: smtpMetrics.failedCount,
+          avgLatencyMs: smtpMetrics.avgLatencyMs,
+        },
+      },
     };
   }
 
@@ -971,7 +1008,12 @@ export class AdminEmailManagementService {
       throw new AppError(
         'Explicit confirmation (confirmChange=true) is required before altering email provider or failover settings.',
         400,
-        'CONFIRMATION_REQUIRED'
+        'CONFIRMATION_REQUIRED',
+        undefined,
+        {
+          ar: 'يجب تأكيد التغيير صراحةً قبل تعديل إعدادات مزودي البريد الإلكتروني.',
+          en: 'Explicit confirmation is required before altering email provider settings.',
+        }
       );
     }
 
@@ -989,7 +1031,10 @@ export class AdminEmailManagementService {
     const nextPrimaryRaw = params.body.primaryProvider?.toUpperCase().trim() as EmailProviderId | undefined;
     const validProviders: EmailProviderId[] = ['RESEND', 'SES', 'SMTP'];
     if (nextPrimaryRaw && !validProviders.includes(nextPrimaryRaw)) {
-      throw new AppError('Invalid primaryProvider. Must be RESEND, SES, or SMTP.', 400, 'INVALID_PROVIDER');
+      throw new AppError('Invalid primaryProvider. Must be RESEND, SES, or SMTP.', 400, 'INVALID_PROVIDER', undefined, {
+        ar: 'المزود الأساسي المختار غير صالح. القيم المسموحة: RESEND أو SES أو SMTP.',
+        en: 'Invalid primaryProvider. Must be RESEND, SES, or SMTP.',
+      });
     }
 
     const nextFallbackRaw = params.body.fallbackProvider === null || params.body.fallbackProvider === 'NONE'
@@ -998,7 +1043,10 @@ export class AdminEmailManagementService {
         ? (String(params.body.fallbackProvider).toUpperCase().trim() as EmailProviderId)
         : undefined;
     if (nextFallbackRaw !== undefined && nextFallbackRaw !== null && !validProviders.includes(nextFallbackRaw)) {
-      throw new AppError('Invalid fallbackProvider. Must be RESEND, SES, SMTP, or NONE.', 400, 'INVALID_FALLBACK');
+      throw new AppError('Invalid fallbackProvider. Must be RESEND, SES, SMTP, or NONE.', 400, 'INVALID_FALLBACK', undefined, {
+        ar: 'المزود الاحتياطي غير صالح. القيم المسموحة: RESEND أو SES أو SMTP أو NONE.',
+        en: 'Invalid fallbackProvider. Must be RESEND, SES, SMTP, or NONE.',
+      });
     }
 
     const primaryChanged = Boolean(nextPrimaryRaw && nextPrimaryRaw !== prevCfg.primaryProvider);
@@ -1010,13 +1058,22 @@ export class AdminEmailManagementService {
       (typeof params.body.sesMaxSendRate === 'number' && params.body.sesMaxSendRate !== prevCfg.ses.maxSendRate);
 
     if (primaryChanged && !params.permissions.has('email.providers.manage')) {
-      throw new AppError('Missing permission: email.providers.manage', 403, 'FORBIDDEN_PERMISSION');
+      throw new AppError('Missing permission: email.providers.manage', 403, 'FORBIDDEN_PERMISSION', undefined, {
+        ar: 'ليست لديك صلاحية تغيير مزود البريد الأساسي (email.providers.manage).',
+        en: 'Missing permission: email.providers.manage',
+      });
     }
     if (failoverChanged && !params.permissions.has('email.failover.manage')) {
-      throw new AppError('Missing permission: email.failover.manage', 403, 'FORBIDDEN_PERMISSION');
+      throw new AppError('Missing permission: email.failover.manage', 403, 'FORBIDDEN_PERMISSION', undefined, {
+        ar: 'ليست لديك صلاحية تعديل سياسة التحويل الاحتياطي (email.failover.manage).',
+        en: 'Missing permission: email.failover.manage',
+      });
     }
     if (rateLimitsChanged && !params.permissions.has('email.settings.manage')) {
-      throw new AppError('Missing permission: email.settings.manage', 403, 'FORBIDDEN_PERMISSION');
+      throw new AppError('Missing permission: email.settings.manage', 403, 'FORBIDDEN_PERMISSION', undefined, {
+        ar: 'ليست لديك صلاحية تعديل حدود الإرسال (email.settings.manage).',
+        en: 'Missing permission: email.settings.manage',
+      });
     }
 
     const finalPrimary = nextPrimaryRaw || prevCfg.primaryProvider;
@@ -1029,16 +1086,32 @@ export class AdminEmailManagementService {
       throw new AppError(
         'Fallback provider must be configured and different from primary provider when failover is enabled.',
         400,
-        'INVALID_FAILOVER_CONFIG'
+        'INVALID_FAILOVER_CONFIG',
+        undefined,
+        {
+          ar: 'عند تفعيل التحويل الآمن يجب اختيار مزود احتياطي مختلف عن المزود الأساسي.',
+          en: 'Fallback provider must be configured and different from primary provider when failover is enabled.',
+        }
       );
     }
 
     // Do not allow silent activation of an unconfigured provider unless sandbox mode is active
     if (primaryChanged && !prevCfg.sandboxEnabled && !emailProvider.getAdapter(finalPrimary).isConfigured()) {
+      const missingAr =
+        finalPrimary === 'RESEND'
+          ? 'لا يمكن اعتماد Resend كمزود أساسي: مفتاح RESEND_API_KEY غير مهيأ في متغيرات الخادم.'
+          : finalPrimary === 'SES'
+            ? 'لا يمكن اعتماد Amazon SES كمزود أساسي: منطقة AWS_SES_REGION أو بيانات الاعتماد غير مهيأة في الخادم.'
+            : 'لا يمكن اعتماد SMTP كمزود أساسي: بيانات SMTP_HOST وSMTP_USER وSMTP_PASS غير مكتملة.';
       throw new AppError(
         `Cannot switch primary provider to ${finalPrimary}: credentials/configuration for ${finalPrimary} are incomplete.`,
         400,
-        'PROVIDER_NOT_CONFIGURED'
+        'PROVIDER_NOT_CONFIGURED',
+        undefined,
+        {
+          ar: missingAr,
+          en: `Cannot switch primary provider to ${finalPrimary}: credentials/configuration for ${finalPrimary} are incomplete.`,
+        }
       );
     }
 
@@ -1140,6 +1213,7 @@ export class AdminEmailManagementService {
     from?: string;
     to?: string;
   }) {
+    await this.ensureInitialized();
     const page = Math.max(1, Number(params.page || 1));
     const limit = Math.min(100, Math.max(1, Number(params.limit || 25)));
     const offset = (page - 1) * limit;
@@ -1526,7 +1600,12 @@ export class AdminEmailManagementService {
       throw new AppError(
         'Explicit confirmation (confirmAction=true) is required for bulk retry operations.',
         400,
-        'CONFIRMATION_REQUIRED'
+        'CONFIRMATION_REQUIRED',
+        undefined,
+        {
+          ar: 'يجب تأكيد الإجراء قبل تنفيذ إعادة المحاولة الجماعية.',
+          en: 'Explicit confirmation is required for bulk retry operations.',
+        }
       );
     }
 
@@ -1567,7 +1646,12 @@ export class AdminEmailManagementService {
       throw new AppError(
         'Explicit confirmation (confirmAction=true) is required to pause or resume nonessential email processing.',
         400,
-        'CONFIRMATION_REQUIRED'
+        'CONFIRMATION_REQUIRED',
+        undefined,
+        {
+          ar: 'يجب تأكيد الإجراء لإيقاف أو استئناف البريد التسويقي غير الأساسي.',
+          en: 'Explicit confirmation is required to pause or resume nonessential email processing.',
+        }
       );
     }
 
@@ -1618,6 +1702,7 @@ export class AdminEmailManagementService {
     from?: string;
     to?: string;
   }) {
+    await this.ensureInitialized();
     const granularity = params?.granularity === 'monthly' ? 'monthly' : 'daily';
     const truncUnit = granularity === 'monthly' ? 'month' : 'day';
     const { preset, startDate, endDate } = this.resolveDateRange({
@@ -1855,6 +1940,7 @@ export class AdminEmailManagementService {
    * 7. Centralized Email Templates Catalog, Safe Preview & Variable Validation
    */
   public async getTemplatesCatalog() {
+    await this.ensureInitialized();
     const dbTemplates = await prisma.notificationTemplate.findMany({
       include: {
         versions: {
@@ -1905,7 +1991,10 @@ export class AdminEmailManagementService {
   }) {
     const keyUpper = String(params.key || '').toUpperCase() as EmailTemplateKey;
     if (!Object.prototype.hasOwnProperty.call(EmailTemplates, keyUpper)) {
-      throw new AppError(`Unknown email template key: ${params.key}`, 400, 'INVALID_TEMPLATE_KEY');
+      throw new AppError(`Unknown email template key: ${params.key}`, 400, 'INVALID_TEMPLATE_KEY', undefined, {
+        ar: `مفتاح القالب غير معروف: ${params.key}`,
+        en: `Unknown email template key: ${params.key}`,
+      });
     }
 
     const meta = TEMPLATE_CATALOG.find((m) => m.key === keyUpper);
@@ -1956,35 +2045,48 @@ export class AdminEmailManagementService {
     audience?: 'CUSTOMER' | 'SELLER' | 'ADMIN';
     recipientEmail: string;
     data?: Record<string, any>;
+    useSampleDefaults?: boolean;
   }) {
+    await this.ensureInitialized();
     const targetEmail = String(params.recipientEmail || '').trim().toLowerCase();
     if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
-      throw new AppError('Valid test recipient email address is required.', 400, 'INVALID_EMAIL');
+      throw new AppError('Valid test recipient email address is required.', 400, 'INVALID_EMAIL', undefined, {
+        ar: 'يرجى إدخال عنوان بريد إلكتروني صحيح للإرسال التجريبي.',
+        en: 'Valid test recipient email address is required.',
+      });
     }
 
+    const useSampleDefaults = params.useSampleDefaults !== false;
     const preview = this.previewTemplate({
       key: params.key,
       locale: params.locale,
       audience: params.audience,
       data: params.data,
-      useSampleDefaults: true,
+      useSampleDefaults,
     });
 
     if (!preview.valid) {
       throw new AppError(
         `Missing required template variables: ${preview.missingVariables.join(', ')}`,
         400,
-        'MISSING_TEMPLATE_VARIABLES'
+        'MISSING_TEMPLATE_VARIABLES',
+        undefined,
+        {
+          ar: `يرجى تعبئة المتغيرات الإلزامية الناقصة: ${preview.missingVariables.join('، ')}`,
+          en: `Missing required template variables: ${preview.missingVariables.join(', ')}`,
+        }
       );
     }
 
+    const templateMeta = TEMPLATE_CATALOG.find((m) => m.key === preview.key);
+    const defaultData = useSampleDefaults ? (templateMeta?.sampleData[preview.audience] || {}) : {};
     const sendResult = await emailProvider.sendTemplate(
       targetEmail,
       preview.key,
       preview.locale,
       {
+        ...defaultData,
         ...(params.data || {}),
-        ...(TEMPLATE_CATALOG.find((m) => m.key === preview.key)?.sampleData[preview.audience] || {}),
         userId: params.adminId,
         recipientType: preview.audience,
         isAdminTest: true,
@@ -2074,7 +2176,10 @@ export class AdminEmailManagementService {
   }) {
     await this.ensureInitialized();
     if (params.confirmChange !== true) {
-      throw new AppError('Confirmation (confirmChange=true) is required to update alert thresholds.', 400, 'CONFIRMATION_REQUIRED');
+      throw new AppError('Confirmation (confirmChange=true) is required to update alert thresholds.', 400, 'CONFIRMATION_REQUIRED', undefined, {
+        ar: 'يجب تأكيد التغيير قبل حفظ عتبات التنبيه.',
+        en: 'Confirmation is required to update alert thresholds.',
+      });
     }
 
     const prev = { ...this.cachedThresholds };

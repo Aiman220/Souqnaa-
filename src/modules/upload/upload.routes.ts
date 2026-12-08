@@ -9,6 +9,7 @@ import { uploadFileLimiter, uploadByUrlLimiter } from '../../middleware/rate-lim
 import { ImageProcessorService } from '../../services/storage/image-processor.service';
 import { fetchPublicMedia } from '../../utils/remote-media-fetch.util';
 import { assertUploadFolderRole, validatePresignFileSize } from '../../utils/upload-policy.util';
+import { buildShortLivedBackendStorageUrl } from '../../utils/storage-signer.util';
 
 const router = Router();
 router.use(authenticate);
@@ -250,6 +251,43 @@ const upload = multer({
 
 export { isPrivateOrReservedHost } from '../../utils/url-security.util';
 
+function resolveUploadRequestBaseUrl(req: Request): string | undefined {
+  if (process.env.RENDER_EXTERNAL_URL || process.env.BACKEND_PUBLIC_URL) {
+    return undefined;
+  }
+  const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
+  const proto = forwardedProto || req.protocol;
+  const host = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('host');
+  return host ? `${proto}://${host}` : undefined;
+}
+
+export function enrichPrivateUploadResult<T extends { key?: string }>(req: Request, result: T): T & {
+  signedUrl?: string;
+  signedUrlExpiresAt?: string;
+  signedUrlExpiresIn?: number;
+} {
+  const key = typeof result?.key === 'string' ? result.key.replace(/^\/+/, '') : '';
+  const userId = (req as any).user?.userId ? String((req as any).user.userId) : '';
+  if (
+    userId &&
+    (key.startsWith('seller-verification/') || key.startsWith('documents/'))
+  ) {
+    const signed = buildShortLivedBackendStorageUrl({
+      key,
+      uid: userId,
+      expiresInSeconds: 900,
+      baseUrl: resolveUploadRequestBaseUrl(req),
+    });
+    return {
+      ...result,
+      signedUrl: signed.signedUrl,
+      signedUrlExpiresAt: signed.expiresAt,
+      signedUrlExpiresIn: signed.expiresIn,
+    };
+  }
+  return result;
+}
+
 // POST /api/v1/upload (single)
 router.post('/', uploadFileLimiter, upload.single('file'), async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -274,7 +312,7 @@ router.post('/', uploadFileLimiter, upload.single('file'), async (req: Request, 
         : undefined;
     const result = await storageService.uploadFile(req.file, folder, { ownerPrefix });
 
-    ResponseUtil.created(res, result, 'File uploaded successfully');
+    ResponseUtil.created(res, enrichPrivateUploadResult(req, result), 'File uploaded successfully');
   } catch (error) {
     next(error);
   }
@@ -308,7 +346,11 @@ router.post('/multiple', uploadFileLimiter, upload.array('files', 10), async (re
       files.map((f) => storageService.uploadFile(f, folder, { ownerPrefix }))
     );
 
-    ResponseUtil.created(res, results, 'Files uploaded successfully');
+    ResponseUtil.created(
+      res,
+      results.map((r) => enrichPrivateUploadResult(req, r)),
+      'Files uploaded successfully'
+    );
   } catch (error) {
     next(error);
   }
@@ -431,9 +473,30 @@ router.post('/verify', uploadFileLimiter, async (req: Request, res: Response, ne
     }
 
     const expectedFolder = req.body.folder ? sanitizeFolder(req.body.folder) : undefined;
+    const cleanKey = key.replace(/^\/+/, '');
+    const userId = (req as any).user?.userId ? String((req as any).user.userId) : '';
+    const userRole = String((req as any).user?.role || '');
+    if (
+      (cleanKey.startsWith('seller-verification/') || cleanKey.startsWith('documents/')) &&
+      userRole !== 'ADMIN' &&
+      userRole !== 'SUPER_ADMIN'
+    ) {
+      if (
+        !userId ||
+        (!cleanKey.startsWith(`seller-verification/${userId}/`) &&
+          !cleanKey.startsWith(`documents/${userId}/`))
+      ) {
+        throw new AppError('غير مصرح لك بالتحقق من هذا المستند الخاص.', 403, 'FORBIDDEN');
+      }
+    }
+
     const result = await storageService.verifyUploadedObject(key, expectedFolder);
 
-    ResponseUtil.success(res, result, 'تم التحقق من الملف المرفوع بنجاح');
+    ResponseUtil.success(
+      res,
+      enrichPrivateUploadResult(req, result),
+      'تم التحقق من الملف المرفوع بنجاح'
+    );
   } catch (error: any) {
     if (error instanceof AppError) return next(error);
     console.warn('[Upload Verify] Verification failed for key:', req.body.key, error?.message);

@@ -70,7 +70,12 @@ router.put('/config', async (req: Request, res: Response, next: NextFunction) =>
       throw new AppError(
         'Missing required email configuration permission (email.providers.manage / email.failover.manage / email.settings.manage)',
         403,
-        'FORBIDDEN_PERMISSION'
+        'FORBIDDEN_PERMISSION',
+        undefined,
+        {
+          ar: 'ليست لديك صلاحية تعديل إعدادات مزودي البريد الإلكتروني.',
+          en: 'Missing required email configuration permission.',
+        }
       );
     }
 
@@ -332,6 +337,7 @@ router.post(
         audience: req.body?.audience || 'CUSTOMER',
         recipientEmail,
         data: req.body?.data,
+        useSampleDefaults: req.body?.useSampleDefaults !== false,
       });
       ResponseUtil.success(res, result, 'Controlled test email processed');
     } catch (error) {
