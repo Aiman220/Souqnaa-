@@ -4,6 +4,8 @@ import { remoteConfigService } from '../../modules/remote-config/remote-config.s
 export class LauncherCampaignScheduler {
   private static timer: NodeJS.Timeout | null = null;
   private static isRunning = false;
+  private static lastResolvedIcons = new Map<string, string>();
+  private static baselineInitialized = false;
 
   static async init() {
     try {
@@ -32,16 +34,45 @@ export class LauncherCampaignScheduler {
     if (this.isRunning) return;
     this.isRunning = true;
     try {
-      const result = await launcherCampaignService.reconcileAllCampaignSchedules();
+      const now = new Date();
+      const result = await launcherCampaignService.reconcileAllCampaignSchedules(now);
+      const transitionedApps = new Set<'CUSTOMER' | 'SELLER'>();
+
       if (result.reconciledCount > 0) {
         console.log(
           `[LauncherCampaignScheduler] Reconciled ${result.reconciledCount} expired campaign(s): ${result.changed.join(', ')}`
         );
+        for (const item of result.changed) {
+          if (item.startsWith('SELLER')) transitionedApps.add('SELLER');
+          if (item.startsWith('CUSTOMER')) transitionedApps.add('CUSTOMER');
+        }
+      }
+
+      // Detect active window transitions (scheduled campaign startDate reached or active icon changed)
+      const allConfigs = await launcherCampaignService.getAllConfigs();
+      for (const [key, cfg] of Object.entries(allConfigs)) {
+        const res = launcherCampaignService.resolveLauncherIcon(cfg, now);
+        const prev = this.lastResolvedIcons.get(key);
+        this.lastResolvedIcons.set(key, res.activeIconId);
+        if (this.baselineInitialized && prev !== undefined && prev !== res.activeIconId) {
+          transitionedApps.add(cfg.applicationType);
+          console.log(
+            `[LauncherCampaignScheduler] Schedule transition detected [${key}]: ${prev} -> ${res.activeIconId}`
+          );
+        }
+      }
+      this.baselineInitialized = true;
+
+      if (result.reconciledCount > 0 || transitionedApps.size > 0) {
         remoteConfigService.invalidateCache();
         remoteConfigService.broadcastConfigUpdate({
-          action: 'RECONCILE_EXPIRED_CAMPAIGNS',
+          action: result.reconciledCount > 0 ? 'RECONCILE_EXPIRED_CAMPAIGNS' : 'CAMPAIGN_SCHEDULE_TRANSITION',
           reconciled: result.changed,
+          apps: Array.from(transitionedApps),
         });
+        for (const appType of transitionedApps) {
+          void remoteConfigService.broadcastLauncherIconPush(appType).catch(() => {});
+        }
       }
     } catch (err: any) {
       console.warn('[LauncherCampaignScheduler] Reconciliation warning:', err.message);

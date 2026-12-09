@@ -1,11 +1,4 @@
-process.env.NODE_ENV = 'test';
-process.env.SOUQNA_ALLOW_INSECURE_DEFAULTS = 'true';
-process.env.JWT_SECRET = 'isolated-verification-test-jwt-secret-32chars';
-process.env.JWT_REFRESH_SECRET = 'isolated-verification-test-refresh-secret-32chars';
-process.env.REDIS_URL = '';
-process.env.S3_ACCESS_KEY_ID = '';
-process.env.S3_SECRET_ACCESS_KEY = '';
-process.env.S3_ENDPOINT = '';
+import './isolated-test-env';
 
 import { assertIsolatedPostgresTarget } from './test-postgres-target';
 import fs from 'fs';
@@ -778,7 +771,12 @@ async function runSuite() {
           {}
         );
         assert(res.status === 200, `Admin approved ${docType}`);
+        assert(!res.json?.data?.notificationId, `No seller push/in-app notification emitted when approving ${docType}`);
       }
+      const afterDocApproveCount = await prisma.notification.count({
+        where: { userId: fx.sellerAUserId, entityType: 'store_verification' },
+      });
+      assert(afterDocApproveCount === 0, 'Individual document approvals emit zero seller notifications');
 
       const rejFront = await httpJson(
         baseUrl,
@@ -902,6 +900,7 @@ async function runSuite() {
         { notes: 'الصورة المحدثة واضحة ومطابقة' }
       );
       assert(appFront2.status === 200 && appFront2.json.data.verificationSummary.canApproveApplication === true, 'All mandatory items now pass');
+      assert(!appFront2.json?.data?.notificationId, 'Approving individual resubmitted document emits no seller push notification');
 
       const completeReview = await httpJson(
         baseUrl,
@@ -920,6 +919,11 @@ async function runSuite() {
         { notes: 'مبارك اعتماد المتجر' }
       );
       assert(appApprove.status === 200 && appApprove.json.data.status === 'ACTIVE', 'Whole store approved and seller ACTIVE');
+      assert(Boolean(appApprove.json?.data?.notificationId), 'Whole store approval enqueues seller notification');
+      const approvedNotif = await prisma.notification.findUnique({
+        where: { id: appApprove.json.data.notificationId },
+      });
+      assert(approvedNotif !== null && approvedNotif.data?.includes('STORE_VERIFICATION_APPROVED') === true, 'Persisted store approval notification carries STORE_VERIFICATION_APPROVED');
       const storeRow = await prisma.store.findUnique({ where: { id: fx.storeAId } });
       assert(storeRow?.isVerified === true && storeRow?.isActive === true, 'Store verified and activated');
 

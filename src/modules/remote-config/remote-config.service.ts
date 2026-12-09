@@ -6,6 +6,7 @@ import { AppError } from '../../middleware/error.middleware';
 import { SocketService } from '../../services/websocket/socket.service';
 import { supportedAreasService } from '../locations/supported-areas.service';
 import { launcherCampaignService } from './launcher-campaign.service';
+import { fcmPushProvider } from '../notifications/providers/push.provider';
 import {
   AppBrandingConfig,
   APPROVED_CUSTOMER_APP_ICONS,
@@ -228,6 +229,81 @@ export class RemoteConfigService {
       }
     } catch (err) {
       console.error('[RemoteConfigService] Failed to broadcast config update:', err);
+    }
+  }
+
+  /**
+   * Dispatches a silent high-priority FCM data push to closed/backgrounded Customer or Seller devices
+   * so they immediately switch launcher icons without requiring the user to open the app.
+   */
+  public async broadcastLauncherIconPush(
+    appType: 'CUSTOMER' | 'SELLER',
+    versionOverride?: number
+  ): Promise<void> {
+    try {
+      const normalizedApp: 'CUSTOMER' | 'SELLER' = appType === 'SELLER' ? 'SELLER' : 'CUSTOMER';
+      const [androidCfg, iosCfg, activeDevices] = await Promise.all([
+        launcherCampaignService.getConfig(normalizedApp, 'ANDROID'),
+        launcherCampaignService.getConfig(normalizedApp, 'IOS'),
+        prisma.notificationDevice
+          .findMany({
+            where: {
+              appType: normalizedApp,
+              isActive: true,
+              platform: { in: ['ANDROID', 'IOS'] },
+            },
+            select: { deviceToken: true },
+          })
+          .catch(() => []),
+      ]);
+
+      const now = new Date();
+      const androidRes = launcherCampaignService.resolveLauncherIcon(androidCfg, now);
+      const iosRes = launcherCampaignService.resolveLauncherIcon(iosCfg, now);
+
+      const topic =
+        normalizedApp === 'SELLER' ? 'souqnaa_config_seller' : 'souqnaa_config_customer';
+
+      const data: Record<string, string> = {
+        type: 'REMOTE_CONFIG_UPDATED',
+        action: 'UPDATE_LAUNCHER_ICON',
+        applicationType: normalizedApp,
+        activeIconId: androidRes.activeIconId,
+        androidIconId: androidRes.activeIconId,
+        iosIconId: iosRes.activeIconId,
+        defaultIconId: androidCfg.defaultIconId || (normalizedApp === 'CUSTOMER' ? 'default' : 'seller_default'),
+        seasonalIconId: androidCfg.seasonalIconId || (normalizedApp === 'CUSTOMER' ? 'sale_1_1' : 'seller_sale_1_1'),
+        seasonalEnabled: String(Boolean(androidCfg.seasonalEnabled)),
+        campaignStartAt: androidCfg.campaignStartAt ? new Date(androidCfg.campaignStartAt).toISOString() : '',
+        campaignEndAt: androidCfg.campaignEndAt ? new Date(androidCfg.campaignEndAt).toISOString() : '',
+        publishedVersion: String(versionOverride || androidCfg.publishedVersion || Date.now()),
+        timestamp: now.toISOString(),
+      };
+
+      const tokens = activeDevices
+        .map((d) => d.deviceToken)
+        .filter((t): t is string => Boolean(t && !t.startsWith('local_')));
+
+      const result = await fcmPushProvider.sendSilentDataBroadcast({
+        topic,
+        tokens,
+        data,
+      });
+
+      if (result.invalidTokens.length > 0) {
+        await prisma.notificationDevice
+          .updateMany({
+            where: { deviceToken: { in: result.invalidTokens } },
+            data: { isActive: false },
+          })
+          .catch(() => {});
+      }
+
+      console.log(
+        `[RemoteConfigService] Silent launcher push dispatched [${normalizedApp}] -> icon=${androidRes.activeIconId}, topicMsg=${result.topicMessageId || 'none'}, totalSent=${result.sentCount}`
+      );
+    } catch (err: any) {
+      console.warn('[RemoteConfigService] Silent launcher push warning:', err?.message || err);
     }
   }
 
@@ -1256,6 +1332,7 @@ export class RemoteConfigService {
 
     this.invalidateCache();
     this.broadcastConfigUpdate({ action: 'RESET_FACTORY_DEFAULT' });
+    void this.broadcastLauncherIconPush('CUSTOMER').catch(() => {});
   }
 
   /**
@@ -1506,7 +1583,9 @@ export class RemoteConfigService {
       key: `branding_${appType.toLowerCase()}`,
       action: 'UPDATE_BRANDING',
       version: newVersion,
+      applicationType: appType,
     });
+    void this.broadcastLauncherIconPush(appType, newVersion).catch(() => {});
     return await this.getBrandingConfig(appType);
   }
 

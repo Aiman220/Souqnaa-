@@ -165,6 +165,25 @@ async function runPushTests() {
     'PUSH error explicitly reports lack of device tokens'
   );
 
+  // 8. Silent Background Launcher Icon Topic Payload Compliance
+  console.log('\n8. Silent Background Config Push Payload Compliance:');
+  const silentTopicMsg = fcmPushProvider.buildSilentDataMessage(
+    { topic: 'souqnaa_config_customer' },
+    {
+      type: 'REMOTE_CONFIG_UPDATED',
+      action: 'UPDATE_LAUNCHER_ICON',
+      applicationType: 'CUSTOMER',
+      activeIconId: 'ramadan',
+    }
+  );
+  assert(silentTopicMsg.message.topic === 'souqnaa_config_customer', 'Silent push targets topic');
+  assert(!('notification' in silentTopicMsg.message), 'Silent push omits notification block to avoid alert popup');
+  assert(silentTopicMsg.message.android.priority === 'HIGH', 'Silent push uses Android HIGH priority for closed apps');
+  assert(silentTopicMsg.message.apns.headers['apns-push-type'] === 'background', 'Silent push sets APNs background push-type');
+  assert(silentTopicMsg.message.apns.headers['apns-priority'] === '5', 'Silent push uses APNs priority 5');
+  assert(silentTopicMsg.message.apns.payload.aps['content-available'] === 1, 'Silent push includes content-available: 1');
+  assert(silentTopicMsg.message.data.activeIconId === 'ramadan', 'Silent push embeds target activeIconId');
+
   console.log('\n==================================================');
   console.log(`🏁 TEST RESULTS: ${passed} PASSED, ${failed} FAILED`);
   console.log('==================================================');

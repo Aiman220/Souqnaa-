@@ -618,6 +618,141 @@ export class FcmPushProvider implements NotificationProvider {
       invalidTokens,
     };
   }
+
+  /**
+   * Builds a silent data-only FCM HTTP v1 payload for background config/icon synchronization.
+   */
+  public buildSilentDataMessage(
+    target: { topic?: string; token?: string },
+    data: Record<string, string>
+  ): {
+    message: {
+      topic?: string;
+      token?: string;
+      data: Record<string, string>;
+      android: { priority: string; ttl: string };
+      apns: {
+        headers: { 'apns-push-type': string; 'apns-priority': string; 'apns-expiration': string };
+        payload: { aps: { 'content-available': number } };
+      };
+    };
+  } {
+    const apnsExpiration = String(Math.floor(Date.now() / 1000) + 86400);
+    return {
+      message: {
+        ...(target.topic ? { topic: target.topic } : { token: target.token }),
+        data,
+        android: {
+          priority: 'HIGH',
+          ttl: '86400s',
+        },
+        apns: {
+          headers: {
+            'apns-push-type': 'background',
+            'apns-priority': '5',
+            'apns-expiration': apnsExpiration,
+          },
+          payload: {
+            aps: {
+              'content-available': 1,
+            },
+          },
+        },
+      },
+    };
+  }
+
+  /**
+   * Dispatches a silent data-only push message to an FCM topic and/or explicit device tokens
+   * so closed/backgrounded apps can synchronize launcher icons and remote configuration.
+   */
+  public async sendSilentDataBroadcast(params: {
+    topic?: string;
+    tokens?: string[];
+    data: Record<string, string>;
+  }): Promise<{ topicMessageId?: string; sentCount: number; invalidTokens: string[] }> {
+    const creds = this.getGoogleCredentials();
+    if (!creds) {
+      return { sentCount: 0, invalidTokens: [] };
+    }
+
+    const sanitizedData: Record<string, string> = {};
+    for (const [k, v] of Object.entries(params.data)) {
+      if (v !== undefined && v !== null) {
+        sanitizedData[k] = typeof v === 'string' ? v : JSON.stringify(v);
+      }
+    }
+
+    const accessToken = await this.getAccessToken(creds);
+    const url = `https://fcm.googleapis.com/v1/projects/${creds.projectId}/messages:send`;
+
+    let topicMessageId: string | undefined;
+    let sentCount = 0;
+    const invalidTokens: string[] = [];
+
+    if (params.topic && /^[a-zA-Z0-9-_.~%]+$/.test(params.topic)) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(this.buildSilentDataMessage({ topic: params.topic }, sanitizedData)),
+        });
+        if (res.ok) {
+          const json = (await res.json()) as any;
+          topicMessageId = json.name;
+          sentCount++;
+        } else {
+          const errText = await res.text();
+          console.warn(`[FCM Push] Silent topic broadcast warning (${params.topic}, HTTP ${res.status}): ${errText}`);
+        }
+      } catch (err: any) {
+        console.warn(`[FCM Push] Silent topic broadcast error (${params.topic}): ${err?.message || err}`);
+      }
+    }
+
+    const uniqueTokens = Array.from(
+      new Set((params.tokens || []).filter((t): t is string => Boolean(t && !t.startsWith('local_'))))
+    );
+
+    // Dispatch in bounded concurrent batches for legacy/logged-in devices
+    const batchSize = 20;
+    for (let i = 0; i < uniqueTokens.length; i += batchSize) {
+      const batch = uniqueTokens.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map(async (token) => {
+          try {
+            const res = await fetch(url, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(this.buildSilentDataMessage({ token }, sanitizedData)),
+            });
+            if (res.ok) {
+              sentCount++;
+            } else {
+              const errBody = await res.text();
+              if (
+                res.status === 404 ||
+                errBody.includes('UNREGISTERED') ||
+                errBody.includes('NOT_FOUND') ||
+                errBody.includes('registration-token-not-registered') ||
+                errBody.includes('INVALID_ARGUMENT')
+              ) {
+                invalidTokens.push(token);
+              }
+            }
+          } catch (_) {}
+        })
+      );
+    }
+
+    return { topicMessageId, sentCount, invalidTokens };
+  }
 }
 
 export const fcmPushProvider = new FcmPushProvider();

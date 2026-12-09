@@ -1129,30 +1129,13 @@ export class SellerVerificationService {
           },
         });
 
-        const notifEvent = NotificationEventFactory.storeVerificationEvent({
-          eventType: 'STORE_VERIFICATION_DOCUMENT_APPROVED',
-          recipientId: seller.userId,
-          sellerId: seller.id,
-          storeId: store?.id,
-          storeName,
-          sellerName: sellerFullName,
-          documentType: def.documentType,
-          documentNameAr: def.titleAr,
-          documentNameEn: def.titleEn,
-          notes: params.notes?.trim() || undefined,
-          verificationVersion: updatedSeller.verificationVersion,
-          operationId: params.operationId,
-        });
-
-        const enqueued = await notificationDispatcher.enqueueInTransaction(tx, notifEvent);
-
         return {
           seller: updatedSeller,
           document: updatedDoc,
-          notificationId: enqueued.notificationId,
-          deduplicatedNotification: enqueued.deduplicated,
+          notificationId: undefined,
+          deduplicatedNotification: false,
           postCommit: {
-            notificationId: enqueued.notificationId,
+            notificationId: undefined,
             socketSellerUserId: seller.userId,
             socketEvents: [
               {
