@@ -5,8 +5,10 @@ import { selectAdminIdsWithPermission } from './admin-rbac-policy';
 
 export enum SystemRole {
   SUPER_ADMIN = 'SUPER_ADMIN',
+  TECHNICAL_ADMIN = 'TECHNICAL_ADMIN',
   FINANCE_ADMIN = 'FINANCE_ADMIN',
   SELLER_ORDER_ADMIN = 'SELLER_ORDER_ADMIN',
+  SUPPORT_ADMIN = 'SUPPORT_ADMIN',
   CUSTOMER_SUPPORT = 'CUSTOMER_SUPPORT',
   CONTENT_MARKETING_ADMIN = 'CONTENT_MARKETING_ADMIN',
 }
@@ -90,6 +92,23 @@ export const SYSTEM_PERMISSIONS: PermissionDefinition[] = [
   { action: 'email.templates.manage', description: 'إرسال رسائل اختبار لقوالب البريد الإلكتروني وإدارة خصائصها' },
   { action: 'email.analytics.view', description: 'عرض الرسوم البيانية وتحليلات الأداء لمحرك البريد الإلكتروني' },
   { action: 'email.settings.manage', description: 'ضبط حدود الإرسال والعتبات التنبيهية وإعدادات محرك البريد' },
+  { action: 'sms.dashboard.view', description: 'عرض لوحة مراقبة وإحصائيات مزودي الرسائل النصية ورموز التحقق' },
+  { action: 'sms.logs.view', description: 'استعراض سجلات إرسال رسائل التحقق (OTP) وحالات التسليم المقنعة' },
+  { action: 'sms.providers.view', description: 'عرض حالة وإعدادات مزودي SMS (الأوائل و Twilio)' },
+  { action: 'sms.providers.manage', description: 'إدارة واختبار اتصال وتفعيل مزودي SMS ومطابقة حالات التسليم' },
+  { action: 'sms.failover.manage', description: 'إدارة التحويل التلقائي (Failover) والمزود الأساسي وقاطع الدائرة' },
+  { action: 'sms.otp_config.manage', description: 'تعديل إعدادات OTP وحدود الإرسال اليومية وللرقم والـ IP' },
+  { action: 'sms.cost.view', description: 'عرض تقارير استهلاك وتكاليف SMS وعتبات الميزانية' },
+  { action: 'sms.cost.manage', description: 'ضبط تسعير المزودين والعملة وحدود الإنفاق اليومية والشهرية' },
+  { action: 'sms.cost.export', description: 'تصدير تقارير استهلاك وتكاليف SMS بصيغ CSV و JSON' },
+  { action: 'sms.analytics.view', description: 'عرض تحليلات أداء شبكات الاتصالات اليمنية وحجم الإرسال' },
+  { action: 'sms.templates.view', description: 'عرض ومعاينة قوالب الرسائل النصية ورموز التحقق' },
+  { action: 'sms.templates.manage', description: 'تعديل وحفظ ونشر قوالب الرسائل النصية' },
+  { action: 'sms.alerts.view', description: 'عرض تنبيهات وحوادث محرك الرسائل النصية' },
+  { action: 'sms.alerts.manage', description: 'إقرار وحل التنبيهات وتعديل عتبات الإنذار لمحرك SMS' },
+  { action: 'sms.audit.view', description: 'استعراض سجل تدقيق إعدادات وعمليات محرك الرسائل النصية' },
+  { action: 'sms.config.publish', description: 'نشر واعتماد مسودة إعدادات محرك الرسائل النصية' },
+  { action: 'sms.config.rollback', description: 'الرجوع إلى إصدار سابق من إعدادات محرك الرسائل النصية' },
 
   // System & Platform Configuration
   { action: 'settings:manage', description: 'تعديل الإعدادات العامة وضبط النظام' },
@@ -108,6 +127,25 @@ export const SYSTEM_PERMISSIONS: PermissionDefinition[] = [
 export const SYSTEM_ROLE_PERMISSIONS: Record<SystemRole, string[]> = {
   [SystemRole.SUPER_ADMIN]: SYSTEM_PERMISSIONS.map((p) => p.action),
 
+  [SystemRole.TECHNICAL_ADMIN]: [
+    'dashboard:view',
+    'sms.dashboard.view',
+    'sms.providers.view',
+    'sms.providers.manage',
+    'sms.failover.manage',
+    'sms.otp_config.manage',
+    'sms.logs.view',
+    'sms.analytics.view',
+    'sms.templates.view',
+    'sms.templates.manage',
+    'sms.alerts.view',
+    'sms.alerts.manage',
+    'sms.audit.view',
+    'sms.config.publish',
+    'sms.config.rollback',
+    'audit:view',
+  ],
+
   [SystemRole.FINANCE_ADMIN]: [
     'dashboard:view',
     'finance:view',
@@ -124,6 +162,10 @@ export const SYSTEM_ROLE_PERMISSIONS: Record<SystemRole, string[]> = {
     'seller_financial_risk:manage',
     'seller_reserve:adjust',
     'seller_debt:reconcile',
+    'sms.dashboard.view',
+    'sms.cost.view',
+    'sms.cost.manage',
+    'sms.cost.export',
     'audit:view',
   ],
 
@@ -145,6 +187,14 @@ export const SYSTEM_ROLE_PERMISSIONS: Record<SystemRole, string[]> = {
     'delivery_schedule:manage',
     'reviews:moderate',
     'reports:view',
+  ],
+
+  [SystemRole.SUPPORT_ADMIN]: [
+    'dashboard:view',
+    'support:view',
+    'customers:view',
+    'orders:view',
+    'sms.logs.view',
   ],
 
   [SystemRole.CUSTOMER_SUPPORT]: [
@@ -178,8 +228,10 @@ export const SYSTEM_ROLE_PERMISSIONS: Record<SystemRole, string[]> = {
 
 export const SYSTEM_ROLE_DESCRIPTIONS: Record<SystemRole, string> = {
   [SystemRole.SUPER_ADMIN]: 'مدير عام النظام — كامل الصلاحيات الإدارية والسيادية للمنصة',
+  [SystemRole.TECHNICAL_ADMIN]: 'المدير التقني — تشخيص مزودي SMS، التحويل التلقائي (Failover)، وضوابط تشغيل OTP',
   [SystemRole.FINANCE_ADMIN]: 'المدير المالي — إدارة التسويات، السحوبات، نسب العمولات، الضرائب والتقارير المالية',
   [SystemRole.SELLER_ORDER_ADMIN]: 'مدير المتاجر والطلبات — متابعة العمليات اللوجستية، اعتماد المتاجر وإدارة شجرة الكتالوج',
+  [SystemRole.SUPPORT_ADMIN]: 'مدير/موظف الدعم الفني للعمليات — استعراض سجلات التسليم المقنعة وحالة وصول OTP',
   [SystemRole.CUSTOMER_SUPPORT]: 'خدمة العملاء والدعم الفني — متابعة التذاكر، معالجة النزاعات، واستعراض الطلبات',
   [SystemRole.CONTENT_MARKETING_ADMIN]: 'مدير المحتوى والتسويق — تنظيم الحملات، إدارة القسائم، الكوبونات والبانرات الإعلانية',
 };
@@ -212,7 +264,7 @@ export class AdminRbacService {
       }
     }
 
-    // 2. Ensure all 5 system roles exist with their assigned permissions
+    // 2. Ensure all system roles exist with their assigned permissions
     for (const roleKey of Object.values(SystemRole)) {
       const roleName = roleKey;
       const description = SYSTEM_ROLE_DESCRIPTIONS[roleKey];

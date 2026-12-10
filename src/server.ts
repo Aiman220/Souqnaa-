@@ -15,6 +15,7 @@ import { LauncherCampaignScheduler } from './services/jobs/launcher-campaign.job
 import { prisma } from './database/prisma';
 import { redis } from './database/redis';
 import { remoteConfigService } from './modules/remote-config/remote-config.service';
+import { adminSmsManagementService } from './modules/notifications/services/admin-sms-management.service';
 import { interGovernorateRouteService } from './services/delivery/inter-governorate-route.service';
 
 const startServer = async () => {
@@ -32,6 +33,11 @@ const startServer = async () => {
     // Initialize Remote Configuration & System Feature Flags (§40)
     remoteConfigService.ensureInitialized().catch((err) => {
       console.warn('[RemoteConfig] Deferred init warning:', err?.message);
+    });
+
+    // Initialize Admin SMS Engine Published Runtime Configuration
+    adminSmsManagementService.ensureInitialized().catch((err) => {
+      console.warn('[SmsEngineConfig] Deferred init warning:', err?.message);
     });
 
     // Initialize & Seed Active Inter-Governorate Routes and Delivery Methods

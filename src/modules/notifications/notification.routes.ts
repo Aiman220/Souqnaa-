@@ -14,8 +14,10 @@ import { adminNotificationRouter } from './services/admin-notification-router.se
 import { smtpEmailProvider } from './providers/email.provider';
 import { emailTrackingService } from './services/email-tracking.service';
 import { smsNotificationProvider } from './providers/sms.provider';
+import { smsTrackingService } from './services/sms-tracking.service';
 import { EmailTemplateKey } from './templates/email-templates';
 import { adminEmailRoutes } from './admin-email.routes';
+import { adminSmsRoutes } from './admin-sms.routes';
 
 const router = Router();
 
@@ -76,6 +78,62 @@ router.post(
     }
   }
 );
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SMS PROVIDER WEBHOOKS (Unauthenticated — protected by X-Twilio-Signature / HMAC)
+// Mounted BEFORE router.use(authenticate)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// POST /api/v1/notifications/webhooks/sms/twilio — Official Twilio StatusCallback DLR webhook
+router.post(
+  '/webhooks/sms/twilio',
+  express.urlencoded({ extended: false }),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const fullUrl = host ? `${proto}://${host}${req.originalUrl}` : undefined;
+      const rawBody = (req as any).rawBody || '';
+
+      const result = await smsTrackingService.processTwilioWebhook({
+        url: fullUrl,
+        rawBody,
+        headers: req.headers,
+        bodyParams: req.body && typeof req.body === 'object' ? req.body : undefined,
+      });
+
+      if (!result.accepted) {
+        const statusCode = result.eventType === 'SIGNATURE_INVALID' ? 403 : 400;
+        return res.status(statusCode).json({ success: false, ...result });
+      }
+
+      return res.status(200).json({ success: true, ...result });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+// POST /api/v1/notifications/webhooks/sms/alawael — Alawael DLR webhook (HMAC validated when configured)
+router.post('/webhooks/sms/alawael', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rawBody = (req as any).rawBody || JSON.stringify(req.body || {});
+    const result = await smsTrackingService.processAlawaelWebhook({
+      rawBody,
+      headers: req.headers,
+      payload: req.body,
+    });
+
+    if (!result.accepted) {
+      const statusCode = result.eventType === 'SIGNATURE_INVALID' ? 401 : 400;
+      return res.status(statusCode).json({ success: false, ...result });
+    }
+
+    return res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    next(error);
+  }
+});
 
 router.use(authenticate);
 
@@ -606,9 +664,10 @@ router.post('/admin/test-send', async (req: Request, res: Response, next: NextFu
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// ADMIN: CENTRALIZED EMAIL ENGINE MANAGEMENT & MONITORING
+// ADMIN: CENTRALIZED EMAIL & SMS OTP ENGINE MANAGEMENT & MONITORING
 // ═══════════════════════════════════════════════════════════════════════════════
 router.use('/admin/email', adminEmailRoutes);
+router.use('/admin/sms', adminSmsRoutes);
 
 // POST /api/v1/notifications/test-email — Test sending any of the 14 email templates
 router.post('/test-email', async (req: Request, res: Response, next: NextFunction) => {

@@ -1,6 +1,6 @@
 import rateLimit from 'express-rate-limit';
 import { ResponseUtil } from '../utils/response.util';
-import { config } from '../config';
+import { config, resolveSmsConfig } from '../config';
 
 export const globalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
@@ -36,6 +36,25 @@ export const authLimiter = rateLimit({
     ResponseUtil.error(
       res,
       'Too many authentication attempts. Please try again after 10 minutes.',
+      429
+    );
+  },
+});
+
+export const otpLimiter = rateLimit({
+  windowMs: resolveSmsConfig().otp.rateLimits.perIpWindowSeconds * 1000,
+  max: () => (config.env === 'development' ? 10000 : resolveSmsConfig().otp.rateLimits.perIpMaxRequests),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => {
+    if (config.env === 'development') return true;
+    const ip = req.ip || req.socket.remoteAddress || '';
+    return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+  },
+  handler: (_req, res) => {
+    ResponseUtil.error(
+      res,
+      'Too many OTP requests from this IP address. Please wait before trying again.',
       429
     );
   },

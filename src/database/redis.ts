@@ -286,9 +286,12 @@ class RedisService {
         return await this.client.incr(key);
       } catch (_) {}
     }
-    const current = this.memoryCounters.get(key) ?? 0;
+    const existing = this.memoryCache.get(key);
+    const active = existing && (existing.expiry === 0 || existing.expiry > Date.now());
+    const current = active ? (parseInt(existing.value, 10) || 0) : 0;
     const next = current + 1;
     this.memoryCounters.set(key, next);
+    this.memoryCache.set(key, { value: String(next), expiry: active ? existing!.expiry : 0 });
     return next;
   }
 
@@ -299,9 +302,12 @@ class RedisService {
         return await this.client.decr(key);
       } catch (_) {}
     }
-    const current = this.memoryCounters.get(key) ?? 0;
+    const existing = this.memoryCache.get(key);
+    const active = existing && (existing.expiry === 0 || existing.expiry > Date.now());
+    const current = active ? (parseInt(existing.value, 10) || 0) : 0;
     const next = Math.max(0, current - 1);
     this.memoryCounters.set(key, next);
+    this.memoryCache.set(key, { value: String(next), expiry: active ? existing!.expiry : 0 });
     return next;
   }
 
@@ -312,9 +318,12 @@ class RedisService {
         return await this.client.incrby(key, n);
       } catch (_) {}
     }
-    const current = this.memoryCounters.get(key) ?? 0;
+    const existing = this.memoryCache.get(key);
+    const active = existing && (existing.expiry === 0 || existing.expiry > Date.now());
+    const current = active ? (parseInt(existing.value, 10) || 0) : 0;
     const next = current + n;
     this.memoryCounters.set(key, next);
+    this.memoryCache.set(key, { value: String(next), expiry: active ? existing!.expiry : 0 });
     return next;
   }
 
@@ -327,6 +336,7 @@ class RedisService {
       } catch (_) {}
     }
     this.memoryCounters.set(key, value);
+    this.memoryCache.set(key, { value: String(value), expiry: 0 });
   }
 
   /** Get a counter value (returns 0 if not set). */
@@ -336,6 +346,15 @@ class RedisService {
         const val = await this.client.get(key);
         return val ? parseInt(val, 10) : 0;
       } catch (_) {}
+    }
+    const existing = this.memoryCache.get(key);
+    if (existing) {
+      if (existing.expiry === 0 || existing.expiry > Date.now()) {
+        return parseInt(existing.value, 10) || 0;
+      }
+      this.memoryCache.delete(key);
+      this.memoryCounters.delete(key);
+      return 0;
     }
     return this.memoryCounters.get(key) ?? 0;
   }

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { AuthController } from './auth.controller';
 import { validate } from '../../middleware/validate.middleware';
 import { authenticate } from '../../middleware/auth.middleware';
-import { authLimiter } from '../../middleware/rate-limiter.middleware';
+import { authLimiter, otpLimiter } from '../../middleware/rate-limiter.middleware';
 import { auditLog } from '../../middleware/audit.middleware';
 import {
   registerSchema,
@@ -39,8 +39,8 @@ router.post('/social/session/:sessionKey/cancel', AuthController.cancelSocialSes
 router.post('/refresh', validate(refreshTokenSchema), AuthController.refreshToken);
 router.post('/logout', authenticate, AuthController.logout);
 
-router.post('/otp/send', authLimiter, validate(sendOtpSchema), AuthController.sendOtp);
-router.post('/otp/verify', authLimiter, validate(verifyOtpSchema), AuthController.verifyOtp);
+router.post('/otp/send', otpLimiter, validate(sendOtpSchema), AuthController.sendOtp);
+router.post('/otp/verify', otpLimiter, validate(verifyOtpSchema), AuthController.verifyOtp);
 
 router.post('/password/forgot', authLimiter, validate(forgotPasswordSchema), AuthController.forgotPassword);
 router.post('/password/reset', authLimiter, validate(resetPasswordSchema), auditLog('PASSWORD_RESET', 'users'), AuthController.resetPassword);

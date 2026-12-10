@@ -1,12 +1,32 @@
+import './isolated-test-env';
 import assert from 'assert';
-import dotenv from 'dotenv';
-dotenv.config();
-
+import { prisma } from '../src/database/prisma';
 import { otpService } from '../src/modules/auth/otp.service';
-import { smsNotificationProvider, SmsGatewayError } from '../src/modules/notifications/providers/sms.provider';
+import { smsNotificationProvider } from '../src/modules/notifications/providers/sms.provider';
 import { redis } from '../src/database/redis';
 
 async function runOtpComprehensiveSuite() {
+  // Guarantee zero production DB calls in isolated regression test
+  (prisma as any).otpChallenge = {
+    create: async () => ({ id: 'mock' }),
+    updateMany: async () => ({ count: 1 }),
+    findFirst: async () => null,
+  };
+  (prisma as any).smsDeliveryLog = {
+    upsert: async () => ({ id: 'mock' }),
+    findUnique: async () => null,
+    findFirst: async () => null,
+    findMany: async () => [],
+  };
+  (prisma as any).user = {
+    updateMany: async () => ({ count: 1 }),
+    findUnique: async () => null,
+  };
+
+  process.env.SMS_PROVIDER = 'SANDBOX';
+  process.env.OTP_TEST_STATIC_CODE = '654321';
+  process.env.OTP_EXPIRY_SECONDS = '300';
+
   console.log('🚀 Running Comprehensive SOUQNA Mobile OTP Delivery Suite...\n');
   let passed = 0;
 
@@ -79,12 +99,12 @@ async function runOtpComprehensiveSuite() {
   assert.strictEqual(sendResult.sent, true, 'sent must be true');
   assert.strictEqual(sendResult.cooldownSeconds, 60, 'cooldown must be 60 seconds');
 
-  const storedOtp = await redis.get(`otp:verification:${testPhone}`);
-  assert(storedOtp != null, 'OTP must be stored in Redis');
-  assert.strictEqual(storedOtp.length, 6, 'Stored OTP must be 6 digits');
+  const storedOtp = await redis.getJson<any>(`otp:verification:${testPhone}`);
+  assert(storedOtp != null && storedOtp.otpHash && storedOtp.otpSalt, 'Hashed OTP challenge must be stored in Redis');
+  assert(!JSON.stringify(storedOtp).includes('654321'), 'Plaintext OTP must NEVER be stored in Redis');
   const cooldownActive = await redis.get(`otp_cooldown:verification:${testPhone}`);
   assert.strictEqual(cooldownActive, '1', 'Cooldown must be active in Redis');
-  console.log(`  ✓ OTP successfully stored in Redis (TTL active), delivery acknowledged.`);
+  console.log(`  ✓ Hashed OTP successfully stored in Redis (5-min TTL active), delivery acknowledged.`);
   passed++;
 
   // ============================================================================
@@ -125,7 +145,7 @@ async function runOtpComprehensiveSuite() {
   // 6. Valid OTP Verification & Redis Cleanup
   // ============================================================================
   console.log('\n--- 6. Testing Valid OTP Verification ---');
-  const verifyOk = await otpService.verifyOtp(testPhone, storedOtp!, 'verification', 'ar');
+  const verifyOk = await otpService.verifyOtp(testPhone, '654321', 'verification', 'ar');
   assert.strictEqual(verifyOk, true, 'Verification should return true');
 
   const postVerifyOtp = await redis.get(`otp:verification:${testPhone}`);

@@ -24,7 +24,8 @@
     "test": "npm run security:gate",
     "test:images": "ts-node tests/image-delivery-optimization.test.ts",
     "test:upload": "ts-node tests/upload-pipeline.test.ts",
-    "test:resilience": "ts-node tests/network-resilience.test.ts"
+    "test:resilience": "ts-node tests/network-resilience.test.ts",
+    "test:sms": "ts-node tests/sms-alawael-twilio-failover.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.750.0",

@@ -344,7 +344,15 @@ export const createApp = (): Application => {
       }
     },
   }));
-  app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+  app.use(express.urlencoded({
+    extended: true,
+    limit: '10mb',
+    verify: (req: any, _res, buf) => {
+      if (req.originalUrl && req.originalUrl.includes('/notifications/webhooks/')) {
+        req.rawBody = buf;
+      }
+    },
+  }));
   app.use(cookieParser());
   app.use(morgan(config.env === 'development' ? 'dev' : 'combined'));
 

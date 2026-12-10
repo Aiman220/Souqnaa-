@@ -406,7 +406,16 @@ export class AuthController {
       const { target, type } = req.body;
       const locale = (req.headers['accept-language']?.includes('en') ? 'en' : 'ar') as 'ar' | 'en';
       const correlationId = (req.headers['x-correlation-id'] || req.headers['x-request-id'] || (req as any).requestId) as string | undefined;
-      const result = await otpService.generateAndSendOtp({ target, type, locale, correlationId });
+      const idempotencyKey = (req.headers['x-idempotency-key'] || req.headers['idempotency-key']) as string | undefined;
+      const requestIp = req.ip || req.socket?.remoteAddress;
+      const result = await otpService.generateAndSendOtp({
+        target,
+        type,
+        locale,
+        correlationId,
+        requestIp,
+        idempotencyKey,
+      });
       ResponseUtil.success(res, result, locale === 'ar' ? 'تم إرسال رمز التحقق بنجاح' : 'OTP sent successfully');
     } catch (error) {
       next(error);
@@ -448,9 +457,11 @@ export class AuthController {
         throw new AppError('تم تجاوز الحد الأقصى لمحاولات إعادة ضبط كلمة المرور. يرجى طلب رمز جديد.', 429, 'RESET_ATTEMPTS_EXCEEDED');
       }
 
-      const stored = await redis.get(`pwd_reset:${cleanEmail}`);
+      const storedRaw = await redis.get(`pwd_reset:${cleanEmail}`);
+      const isHashedMatch = await otpService.verifyPasswordResetOtp(cleanEmail, code);
+      const isLegacyPlainMatch = Boolean(storedRaw && !storedRaw.startsWith('{') && storedRaw === code);
 
-      if (!stored || stored !== code) {
+      if (!storedRaw || (!isHashedMatch && !isLegacyPlainMatch)) {
         const currentAttempts = await redis.incr(attemptsKey);
         if (currentAttempts === 1) {
           await redis.expire(attemptsKey, 900);

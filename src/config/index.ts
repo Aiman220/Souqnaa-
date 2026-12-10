@@ -247,7 +247,519 @@ export const config = {
       return resolveEmailConfig();
     },
   },
+
+  sms: {
+    get resolved() {
+      return resolveSmsConfig();
+    },
+  },
 };
+
+export type SmsProviderId = 'ALAWAEL' | 'TWILIO';
+export type SmsProviderSelectionMode =
+  | 'ALAWAEL_ONLY'
+  | 'ALAWAEL_PRIMARY_TWILIO_FALLBACK'
+  | 'TWILIO_ONLY'
+  | 'TWILIO_PRIMARY_ALAWAEL_FALLBACK'
+  | 'SANDBOX'
+  | 'LOG';
+
+export type AlawaelRequestFormat = 'json' | 'form' | 'query' | '';
+export type AlawaelAuthMode = 'body_fields' | 'basic' | 'bearer' | 'api_key_header' | 'query_params' | '';
+
+export interface SmsPricingConfig {
+  alawaelUnitCostPerSegment: number;
+  alawaelCurrency: string;
+  twilioUnitCostPerSegment: number;
+  twilioCurrency: string;
+  dailySpendingThreshold: number;
+  monthlySpendingThreshold: number;
+  thresholdCurrency: string;
+}
+
+export interface SmsAlertThresholdsConfig {
+  failureRateWarnPct: number;
+  failureRateCriticalPct: number;
+  slowDeliveryMs: number;
+  abnormalHourlyVolume: number;
+  webhookFailureBurstCount: number;
+  cooldownMinutes: number;
+}
+
+export interface SmsEngineConfig {
+  otpOnly: boolean;
+  mode: SmsProviderSelectionMode;
+  primaryProvider: SmsProviderId;
+  fallbackProvider: SmsProviderId | null;
+  alawaelEnabled: boolean;
+  twilioEnabled: boolean;
+  failoverEnabled: boolean;
+  sandboxEnabled: boolean;
+  configVersion?: number;
+  effectiveAt?: string | null;
+  alawael: {
+    enabled: boolean;
+    apiUrl: string;
+    statusUrl: string;
+    httpMethod: 'POST' | 'GET';
+    requestFormat: AlawaelRequestFormat;
+    authMode: AlawaelAuthMode;
+    orgName: string;
+    username: string;
+    password: string;
+    apiKey: string;
+    apiKeyHeader: string;
+    senderId: string;
+    webhookSecret: string;
+    webhookSignatureHeader: string;
+    fieldMap: {
+      orgName: string;
+      username: string;
+      password: string;
+      sender: string;
+      to: string;
+      message: string;
+      correlationId: string;
+      dlrUrl: string;
+    };
+    responseMap: {
+      messageIdPath: string;
+      statusPath: string;
+      errorCodePath: string;
+      errorMessagePath: string;
+      successValues: string[];
+    };
+    dlrCallbackUrl: string;
+    timeoutMs: number;
+    maxRetries: number;
+    maxSendRate: number;
+    costPerSmsUsd: number;
+  };
+  twilio: {
+    enabled: boolean;
+    accountSid: string;
+    authToken: string;
+    fromNumber: string;
+    messagingServiceSid: string;
+    apiBaseUrl: string;
+    statusCallbackUrl: string;
+    webhookAuthToken: string;
+    validityPeriodSeconds: number;
+    timeoutMs: number;
+    maxRetries: number;
+    maxSendRate: number;
+    estimatedCostPerSegmentUsd: number;
+  };
+  otp: {
+    expirySeconds: number;
+    cooldownSeconds: number;
+    maxAttempts: number;
+    codeLength: number;
+    dailySendingLimit: number;
+    hashSecret: string;
+    rateLimits: {
+      perPhoneWindowSeconds: number;
+      perPhoneMaxRequests: number;
+      perIpWindowSeconds: number;
+      perIpMaxRequests: number;
+    };
+  };
+  failover: {
+    unknownStateGraceMs: number;
+    minPendingWaitSeconds: number;
+    circuitFailureThreshold: number;
+    circuitCooldownMs: number;
+    failOnRejected: boolean;
+    failOnApiOutage: boolean;
+    failOnDefinitiveDeliveryFailure: boolean;
+    holdOnUnknownOrPending: boolean;
+    preserveOtpChallenge: boolean;
+    preventDuplicateOtpSend: boolean;
+  };
+  pricing: SmsPricingConfig;
+  alerts: SmsAlertThresholdsConfig;
+}
+
+export interface SmsRuntimeOverrides {
+  configVersion?: number;
+  effectiveAt?: string;
+  primaryProvider?: SmsProviderId;
+  fallbackProvider?: SmsProviderId | null;
+  alawaelEnabled?: boolean;
+  twilioEnabled?: boolean;
+  failoverEnabled?: boolean;
+  otp?: {
+    codeLength?: number;
+    expirySeconds?: number;
+    cooldownSeconds?: number;
+    maxAttempts?: number;
+    dailySendingLimit?: number;
+    perPhoneWindowSeconds?: number;
+    perPhoneMaxRequests?: number;
+    perIpWindowSeconds?: number;
+    perIpMaxRequests?: number;
+  };
+  failover?: {
+    unknownStateGraceMs?: number;
+    minPendingWaitSeconds?: number;
+    circuitFailureThreshold?: number;
+    circuitCooldownMs?: number;
+    failOnRejected?: boolean;
+    failOnApiOutage?: boolean;
+    failOnDefinitiveDeliveryFailure?: boolean;
+    holdOnUnknownOrPending?: boolean;
+    preserveOtpChallenge?: boolean;
+    preventDuplicateOtpSend?: boolean;
+  };
+  pricing?: Partial<SmsPricingConfig>;
+  alerts?: Partial<SmsAlertThresholdsConfig>;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+let activeSmsRuntimeOverrides: SmsRuntimeOverrides | null = null;
+
+export function setSmsRuntimeOverrides(overrides: SmsRuntimeOverrides | null): void {
+  activeSmsRuntimeOverrides = overrides ? JSON.parse(JSON.stringify(overrides)) : null;
+}
+
+export function getSmsRuntimeOverrides(): SmsRuntimeOverrides | null {
+  return activeSmsRuntimeOverrides ? JSON.parse(JSON.stringify(activeSmsRuntimeOverrides)) : null;
+}
+
+function parseBoundedFloat(raw: string | undefined, fallback: number, min: number): number {
+  if (raw === undefined || raw === null || raw.trim() === '') return fallback;
+  const parsed = parseFloat(raw.trim());
+  if (!Number.isFinite(parsed) || parsed < min) return fallback;
+  return parsed;
+}
+
+/**
+ * Resolves authoritative backend-only SMS & OTP gateway configuration.
+ * - Alawael is strictly the default primary provider.
+ * - Twilio is never used unless SMS_TWILIO_ENABLED=true is explicitly set.
+ * - No Alawael API endpoints, credentials, sender IDs, or request field mappings are invented.
+ */
+export function resolveSmsConfig(): SmsEngineConfig {
+  const rawProvider = (process.env.SMS_PROVIDER || '').toUpperCase().trim();
+  const rawMode = (process.env.SMS_PROVIDER_MODE || '').toUpperCase().trim();
+  const otpOnly = process.env.SMS_OTP_ONLY !== 'false';
+  const twilioEnabled = process.env.SMS_TWILIO_ENABLED === 'true';
+  const failoverRequested = process.env.SMS_FAILOVER_ENABLED === 'true';
+  const sandboxFlag = process.env.SMS_SANDBOX === 'true';
+
+  let mode: SmsProviderSelectionMode;
+  if (sandboxFlag || rawMode === 'SANDBOX' || rawProvider === 'SANDBOX') {
+    mode = 'SANDBOX';
+  } else if (rawMode === 'LOG' || rawProvider === 'LOG') {
+    mode = 'LOG';
+  } else if (
+    twilioEnabled &&
+    (failoverRequested || rawMode === 'ALAWAEL_PRIMARY_TWILIO_FALLBACK')
+  ) {
+    mode = 'ALAWAEL_PRIMARY_TWILIO_FALLBACK';
+  } else {
+    mode = 'ALAWAEL_ONLY';
+  }
+
+  const failoverEnabled = mode === 'ALAWAEL_PRIMARY_TWILIO_FALLBACK' && twilioEnabled;
+  const fallbackProvider: SmsProviderId | null = failoverEnabled ? 'TWILIO' : null;
+  const sandboxEnabled = mode === 'SANDBOX' || (mode === 'LOG' && process.env.NODE_ENV !== 'production');
+
+  const alawaelApiUrl = isPlaceholderConfigValue(process.env.ALAWAEL_API_URL)
+    ? ''
+    : (process.env.ALAWAEL_API_URL || '').trim();
+  const alawaelStatusUrl = isPlaceholderConfigValue(process.env.ALAWAEL_STATUS_URL)
+    ? ''
+    : (process.env.ALAWAEL_STATUS_URL || '').trim();
+  const alawaelHttpMethod =
+    (process.env.ALAWAEL_HTTP_METHOD || 'POST').toUpperCase().trim() === 'GET' ? 'GET' : 'POST';
+
+  const rawRequestFormat = (process.env.ALAWAEL_REQUEST_FORMAT || '').toLowerCase().trim();
+  const alawaelRequestFormat: AlawaelRequestFormat =
+    rawRequestFormat === 'json' || rawRequestFormat === 'form' || rawRequestFormat === 'query'
+      ? rawRequestFormat
+      : '';
+
+  const rawAuthMode = (process.env.ALAWAEL_AUTH_MODE || '').toLowerCase().trim();
+  const alawaelAuthMode: AlawaelAuthMode =
+    rawAuthMode === 'body_fields' ||
+    rawAuthMode === 'basic' ||
+    rawAuthMode === 'bearer' ||
+    rawAuthMode === 'api_key_header' ||
+    rawAuthMode === 'query_params'
+      ? rawAuthMode
+      : '';
+
+  const alawaelSenderRaw = process.env.ALAWAEL_SENDER_ID || process.env.SMS_SENDER_ID || '';
+  const alawaelSenderId = isPlaceholderConfigValue(alawaelSenderRaw) ? '' : alawaelSenderRaw.trim();
+
+  const backendBase = (
+    process.env.BACKEND_PUBLIC_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    ''
+  ).replace(/\/+$/, '');
+  const apiPrefix = process.env.API_PREFIX || '/api/v1';
+
+  const twilioStatusCallbackUrl = (
+    process.env.TWILIO_STATUS_CALLBACK_URL ||
+    (process.env.TWILIO_STATUS_CALLBACK_ENABLED === 'true' && backendBase
+      ? `${backendBase}${apiPrefix}/notifications/webhooks/sms/twilio`
+      : '')
+  ).trim();
+
+  const alawaelDlrUrl = (
+    process.env.ALAWAEL_DLR_CALLBACK_URL ||
+    (process.env.ALAWAEL_DLR_CALLBACK_ENABLED === 'true' && backendBase
+      ? `${backendBase}${apiPrefix}/notifications/webhooks/sms/alawael`
+      : '')
+  ).trim();
+
+  const successValuesRaw = (process.env.ALAWAEL_RESPONSE_SUCCESS_VALUES || '').trim();
+  const successValues = successValuesRaw
+    ? successValuesRaw.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+
+  const ov = activeSmsRuntimeOverrides;
+  const alawaelEnabled =
+    typeof ov?.alawaelEnabled === 'boolean'
+      ? ov.alawaelEnabled
+      : process.env.SMS_ALAWAEL_ENABLED !== 'false';
+  const effectiveTwilioEnabled =
+    typeof ov?.twilioEnabled === 'boolean' ? ov.twilioEnabled : twilioEnabled;
+  const effectivePrimary: SmsProviderId =
+    ov?.primaryProvider === 'TWILIO' && effectiveTwilioEnabled
+      ? 'TWILIO'
+      : ov?.primaryProvider === 'ALAWAEL'
+        ? 'ALAWAEL'
+        : 'ALAWAEL';
+
+  let effectiveFailoverEnabled =
+    typeof ov?.failoverEnabled === 'boolean' ? ov.failoverEnabled : failoverEnabled;
+  let effectiveFallback: SmsProviderId | null =
+    ov?.fallbackProvider !== undefined ? ov.fallbackProvider : fallbackProvider;
+
+  if (effectiveFailoverEnabled) {
+    if (!effectiveFallback || effectiveFallback === effectivePrimary) {
+      effectiveFallback = effectivePrimary === 'ALAWAEL' ? 'TWILIO' : 'ALAWAEL';
+    }
+    if (effectiveFallback === 'TWILIO' && !effectiveTwilioEnabled) {
+      effectiveFailoverEnabled = false;
+      effectiveFallback = null;
+    }
+    if (effectiveFallback === 'ALAWAEL' && !alawaelEnabled) {
+      effectiveFailoverEnabled = false;
+      effectiveFallback = null;
+    }
+  } else {
+    effectiveFallback = null;
+  }
+
+  let finalMode: SmsProviderSelectionMode = mode;
+  if (!sandboxEnabled && mode !== 'LOG') {
+    if (effectivePrimary === 'ALAWAEL' && effectiveFailoverEnabled && effectiveFallback === 'TWILIO') {
+      finalMode = 'ALAWAEL_PRIMARY_TWILIO_FALLBACK';
+    } else if (effectivePrimary === 'TWILIO' && effectiveFailoverEnabled && effectiveFallback === 'ALAWAEL') {
+      finalMode = 'TWILIO_PRIMARY_ALAWAEL_FALLBACK';
+    } else if (effectivePrimary === 'TWILIO') {
+      finalMode = 'TWILIO_ONLY';
+    } else {
+      finalMode = 'ALAWAEL_ONLY';
+    }
+  }
+
+  const alawaelDefaultCost = parseBoundedFloat(process.env.ALAWAEL_COST_PER_SMS_USD, 0, 0);
+  const twilioDefaultCost = parseBoundedFloat(process.env.TWILIO_YEMEN_COST_PER_SEGMENT_USD, 0.2929, 0);
+  const alawaelCurrency = (ov?.pricing?.alawaelCurrency || process.env.ALAWAEL_COST_CURRENCY || 'USD').toUpperCase().trim();
+  const twilioCurrency = (ov?.pricing?.twilioCurrency || process.env.TWILIO_COST_CURRENCY || 'USD').toUpperCase().trim();
+  const thresholdCurrency = (ov?.pricing?.thresholdCurrency || process.env.SMS_THRESHOLD_CURRENCY || 'USD').toUpperCase().trim();
+
+  return {
+    otpOnly,
+    mode: finalMode,
+    primaryProvider: effectivePrimary,
+    fallbackProvider: effectiveFallback,
+    alawaelEnabled,
+    twilioEnabled: effectiveTwilioEnabled,
+    failoverEnabled: effectiveFailoverEnabled,
+    sandboxEnabled,
+    configVersion: ov?.configVersion,
+    effectiveAt: ov?.effectiveAt || null,
+    alawael: {
+      enabled: alawaelEnabled,
+      apiUrl: alawaelApiUrl,
+      statusUrl: alawaelStatusUrl,
+      httpMethod: alawaelHttpMethod,
+      requestFormat: alawaelRequestFormat,
+      authMode: alawaelAuthMode,
+      orgName: isPlaceholderConfigValue(process.env.ALAWAEL_ORG_NAME) ? '' : (process.env.ALAWAEL_ORG_NAME || '').trim(),
+      username: isPlaceholderConfigValue(process.env.ALAWAEL_USERNAME) ? '' : (process.env.ALAWAEL_USERNAME || '').trim(),
+      password: isPlaceholderConfigValue(process.env.ALAWAEL_PASSWORD) ? '' : (process.env.ALAWAEL_PASSWORD || '').trim(),
+      apiKey: isPlaceholderConfigValue(process.env.ALAWAEL_API_KEY) ? '' : (process.env.ALAWAEL_API_KEY || '').trim(),
+      apiKeyHeader: (process.env.ALAWAEL_API_KEY_HEADER || 'Authorization').trim(),
+      senderId: alawaelSenderId,
+      webhookSecret: (process.env.ALAWAEL_WEBHOOK_SECRET || '').trim(),
+      webhookSignatureHeader: (process.env.ALAWAEL_WEBHOOK_SIGNATURE_HEADER || 'x-alawael-signature').toLowerCase().trim(),
+      fieldMap: {
+        orgName: (process.env.ALAWAEL_FIELD_ORG || '').trim(),
+        username: (process.env.ALAWAEL_FIELD_USER || '').trim(),
+        password: (process.env.ALAWAEL_FIELD_PASS || '').trim(),
+        sender: (process.env.ALAWAEL_FIELD_SENDER || '').trim(),
+        to: (process.env.ALAWAEL_FIELD_TO || '').trim(),
+        message: (process.env.ALAWAEL_FIELD_MESSAGE || '').trim(),
+        correlationId: (process.env.ALAWAEL_FIELD_CORRELATION || '').trim(),
+        dlrUrl: (process.env.ALAWAEL_FIELD_DLR_URL || '').trim(),
+      },
+      responseMap: {
+        messageIdPath: (process.env.ALAWAEL_RESPONSE_MESSAGE_ID_PATH || '').trim(),
+        statusPath: (process.env.ALAWAEL_RESPONSE_STATUS_PATH || '').trim(),
+        errorCodePath: (process.env.ALAWAEL_RESPONSE_ERROR_CODE_PATH || '').trim(),
+        errorMessagePath: (process.env.ALAWAEL_RESPONSE_ERROR_MESSAGE_PATH || '').trim(),
+        successValues,
+      },
+      dlrCallbackUrl: alawaelDlrUrl,
+      timeoutMs: parseBoundedInt(process.env.ALAWAEL_TIMEOUT_MS, 8000, 500, 30000),
+      maxRetries: parseBoundedInt(process.env.ALAWAEL_MAX_RETRIES, 1, 0, 2),
+      maxSendRate: parseBoundedInt(process.env.ALAWAEL_MAX_SEND_RATE, 10, 1, 200),
+      costPerSmsUsd:
+        typeof ov?.pricing?.alawaelUnitCostPerSegment === 'number'
+          ? Math.max(0, ov.pricing.alawaelUnitCostPerSegment)
+          : alawaelDefaultCost,
+    },
+    twilio: {
+      enabled: effectiveTwilioEnabled,
+      accountSid: isPlaceholderConfigValue(process.env.TWILIO_ACCOUNT_SID) ? '' : (process.env.TWILIO_ACCOUNT_SID || '').trim(),
+      authToken: isPlaceholderConfigValue(process.env.TWILIO_AUTH_TOKEN) ? '' : (process.env.TWILIO_AUTH_TOKEN || '').trim(),
+      fromNumber: isPlaceholderConfigValue(process.env.TWILIO_FROM_NUMBER) ? '' : (process.env.TWILIO_FROM_NUMBER || '').trim(),
+      messagingServiceSid: isPlaceholderConfigValue(process.env.TWILIO_MESSAGING_SERVICE_SID) ? '' : (process.env.TWILIO_MESSAGING_SERVICE_SID || '').trim(),
+      apiBaseUrl: (process.env.TWILIO_API_BASE_URL || 'https://api.twilio.com/2010-04-01').replace(/\/+$/, ''),
+      statusCallbackUrl: twilioStatusCallbackUrl,
+      webhookAuthToken: isPlaceholderConfigValue(process.env.TWILIO_WEBHOOK_AUTH_TOKEN || process.env.TWILIO_AUTH_TOKEN)
+        ? ''
+        : (process.env.TWILIO_WEBHOOK_AUTH_TOKEN || process.env.TWILIO_AUTH_TOKEN || '').trim(),
+      validityPeriodSeconds: parseBoundedInt(process.env.TWILIO_VALIDITY_PERIOD_SECONDS, 300, 1, 14400),
+      timeoutMs: parseBoundedInt(process.env.TWILIO_TIMEOUT_MS, 8000, 500, 30000),
+      maxRetries: parseBoundedInt(process.env.TWILIO_MAX_RETRIES, 1, 0, 2),
+      maxSendRate: parseBoundedInt(process.env.TWILIO_MAX_SEND_RATE, 10, 1, 200),
+      estimatedCostPerSegmentUsd:
+        typeof ov?.pricing?.twilioUnitCostPerSegment === 'number'
+          ? Math.max(0, ov.pricing.twilioUnitCostPerSegment)
+          : twilioDefaultCost,
+    },
+    otp: {
+      expirySeconds:
+        typeof ov?.otp?.expirySeconds === 'number'
+          ? Math.min(1800, Math.max(60, Math.floor(ov.otp.expirySeconds)))
+          : parseBoundedInt(process.env.OTP_EXPIRY_SECONDS, 300, 60, 1800),
+      cooldownSeconds:
+        typeof ov?.otp?.cooldownSeconds === 'number'
+          ? Math.min(600, Math.max(15, Math.floor(ov.otp.cooldownSeconds)))
+          : parseBoundedInt(process.env.OTP_COOLDOWN_SECONDS, 60, 15, 600),
+      maxAttempts:
+        typeof ov?.otp?.maxAttempts === 'number'
+          ? Math.min(10, Math.max(1, Math.floor(ov.otp.maxAttempts)))
+          : parseBoundedInt(process.env.OTP_MAX_ATTEMPTS, 5, 1, 10),
+      codeLength:
+        typeof ov?.otp?.codeLength === 'number'
+          ? Math.min(8, Math.max(4, Math.floor(ov.otp.codeLength)))
+          : parseBoundedInt(process.env.OTP_CODE_LENGTH, 6, 4, 8),
+      dailySendingLimit:
+        typeof ov?.otp?.dailySendingLimit === 'number'
+          ? Math.min(1000000, Math.max(0, Math.floor(ov.otp.dailySendingLimit)))
+          : parseBoundedInt(process.env.OTP_DAILY_SENDING_LIMIT, 0, 0, 1000000),
+      hashSecret: (process.env.OTP_HASH_SECRET || process.env.JWT_SECRET || '').trim(),
+      rateLimits: {
+        perPhoneWindowSeconds:
+          typeof ov?.otp?.perPhoneWindowSeconds === 'number'
+            ? Math.min(86400, Math.max(60, Math.floor(ov.otp.perPhoneWindowSeconds)))
+            : parseBoundedInt(process.env.OTP_RATE_LIMIT_PHONE_WINDOW_SECONDS, 3600, 60, 86400),
+        perPhoneMaxRequests:
+          typeof ov?.otp?.perPhoneMaxRequests === 'number'
+            ? Math.min(100, Math.max(1, Math.floor(ov.otp.perPhoneMaxRequests)))
+            : parseBoundedInt(process.env.OTP_RATE_LIMIT_PHONE_MAX, 5, 1, 100),
+        perIpWindowSeconds:
+          typeof ov?.otp?.perIpWindowSeconds === 'number'
+            ? Math.min(86400, Math.max(60, Math.floor(ov.otp.perIpWindowSeconds)))
+            : parseBoundedInt(process.env.OTP_RATE_LIMIT_IP_WINDOW_SECONDS, 900, 60, 86400),
+        perIpMaxRequests:
+          typeof ov?.otp?.perIpMaxRequests === 'number'
+            ? Math.min(500, Math.max(1, Math.floor(ov.otp.perIpMaxRequests)))
+            : parseBoundedInt(process.env.OTP_RATE_LIMIT_IP_MAX, 15, 1, 500),
+      },
+    },
+    failover: {
+      unknownStateGraceMs:
+        typeof ov?.failover?.unknownStateGraceMs === 'number'
+          ? Math.min(120000, Math.max(0, Math.floor(ov.failover.unknownStateGraceMs)))
+          : parseBoundedInt(process.env.SMS_UNKNOWN_STATE_GRACE_MS, 15000, 0, 120000),
+      minPendingWaitSeconds:
+        typeof ov?.failover?.minPendingWaitSeconds === 'number'
+          ? Math.min(600, Math.max(5, Math.floor(ov.failover.minPendingWaitSeconds)))
+          : parseBoundedInt(process.env.SMS_MIN_PENDING_WAIT_SECONDS, 30, 5, 600),
+      circuitFailureThreshold:
+        typeof ov?.failover?.circuitFailureThreshold === 'number'
+          ? Math.min(20, Math.max(2, Math.floor(ov.failover.circuitFailureThreshold)))
+          : parseBoundedInt(process.env.SMS_CIRCUIT_FAILURE_THRESHOLD, 5, 2, 20),
+      circuitCooldownMs:
+        typeof ov?.failover?.circuitCooldownMs === 'number'
+          ? Math.min(600000, Math.max(5000, Math.floor(ov.failover.circuitCooldownMs)))
+          : parseBoundedInt(process.env.SMS_CIRCUIT_COOLDOWN_MS, 60000, 5000, 600000),
+      failOnRejected: ov?.failover?.failOnRejected ?? true,
+      failOnApiOutage: ov?.failover?.failOnApiOutage ?? true,
+      failOnDefinitiveDeliveryFailure: ov?.failover?.failOnDefinitiveDeliveryFailure ?? true,
+      holdOnUnknownOrPending: ov?.failover?.holdOnUnknownOrPending ?? true,
+      preserveOtpChallenge: ov?.failover?.preserveOtpChallenge ?? true,
+      preventDuplicateOtpSend: ov?.failover?.preventDuplicateOtpSend ?? true,
+    },
+    pricing: {
+      alawaelUnitCostPerSegment:
+        typeof ov?.pricing?.alawaelUnitCostPerSegment === 'number'
+          ? Math.max(0, ov.pricing.alawaelUnitCostPerSegment)
+          : alawaelDefaultCost,
+      alawaelCurrency: alawaelCurrency || 'USD',
+      twilioUnitCostPerSegment:
+        typeof ov?.pricing?.twilioUnitCostPerSegment === 'number'
+          ? Math.max(0, ov.pricing.twilioUnitCostPerSegment)
+          : twilioDefaultCost,
+      twilioCurrency: twilioCurrency || 'USD',
+      dailySpendingThreshold:
+        typeof ov?.pricing?.dailySpendingThreshold === 'number'
+          ? Math.max(0, ov.pricing.dailySpendingThreshold)
+          : parseBoundedFloat(process.env.SMS_DAILY_SPENDING_THRESHOLD, 25, 0),
+      monthlySpendingThreshold:
+        typeof ov?.pricing?.monthlySpendingThreshold === 'number'
+          ? Math.max(0, ov.pricing.monthlySpendingThreshold)
+          : parseBoundedFloat(process.env.SMS_MONTHLY_SPENDING_THRESHOLD, 500, 0),
+      thresholdCurrency: thresholdCurrency || 'USD',
+    },
+    alerts: {
+      failureRateWarnPct:
+        typeof ov?.alerts?.failureRateWarnPct === 'number'
+          ? Math.min(100, Math.max(0.5, ov.alerts.failureRateWarnPct))
+          : parseBoundedFloat(process.env.SMS_ALERT_FAILURE_WARN_PCT, 10, 0.5),
+      failureRateCriticalPct:
+        typeof ov?.alerts?.failureRateCriticalPct === 'number'
+          ? Math.min(100, Math.max(1, ov.alerts.failureRateCriticalPct))
+          : parseBoundedFloat(process.env.SMS_ALERT_FAILURE_CRITICAL_PCT, 25, 1),
+      slowDeliveryMs:
+        typeof ov?.alerts?.slowDeliveryMs === 'number'
+          ? Math.min(60000, Math.max(500, Math.floor(ov.alerts.slowDeliveryMs)))
+          : parseBoundedInt(process.env.SMS_ALERT_SLOW_DELIVERY_MS, 5000, 500, 60000),
+      abnormalHourlyVolume:
+        typeof ov?.alerts?.abnormalHourlyVolume === 'number'
+          ? Math.min(1000000, Math.max(10, Math.floor(ov.alerts.abnormalHourlyVolume)))
+          : parseBoundedInt(process.env.SMS_ALERT_ABNORMAL_HOURLY_VOLUME, 500, 10, 1000000),
+      webhookFailureBurstCount:
+        typeof ov?.alerts?.webhookFailureBurstCount === 'number'
+          ? Math.min(1000, Math.max(2, Math.floor(ov.alerts.webhookFailureBurstCount)))
+          : parseBoundedInt(process.env.SMS_ALERT_WEBHOOK_FAILURE_BURST, 5, 2, 1000),
+      cooldownMinutes:
+        typeof ov?.alerts?.cooldownMinutes === 'number'
+          ? Math.min(1440, Math.max(1, Math.floor(ov.alerts.cooldownMinutes)))
+          : parseBoundedInt(process.env.SMS_ALERT_COOLDOWN_MINUTES, 15, 1, 1440),
+    },
+  };
+}
 
 export type EmailProviderId = 'RESEND' | 'SES' | 'SMTP';
 export type EmailProviderSelectionMode =

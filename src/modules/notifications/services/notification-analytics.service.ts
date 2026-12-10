@@ -1,6 +1,7 @@
 import { prisma } from '../../../database/prisma';
 import { notificationDispatcher } from './notification-dispatcher';
 import { emailTrackingService } from './email-tracking.service';
+import { smsTrackingService } from './sms-tracking.service';
 
 export class NotificationAnalyticsService {
   private static instance: NotificationAnalyticsService;
@@ -92,6 +93,7 @@ export class NotificationAnalyticsService {
         count: c._count.id,
       })),
       emailEngine: emailTrackingService.getMetricsSnapshot(),
+      smsEngine: smsTrackingService.getMetricsSnapshot(),
     };
   }
 

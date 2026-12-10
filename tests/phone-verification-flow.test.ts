@@ -1,3 +1,4 @@
+import './isolated-test-env';
 import { otpService } from '../src/modules/auth/otp.service';
 
 async function runTests() {

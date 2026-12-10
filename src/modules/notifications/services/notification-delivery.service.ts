@@ -140,7 +140,7 @@ export class NotificationDeliveryService {
         metadata: params.data,
       };
 
-      const maxAttempts = channel === NotificationChannel.EMAIL ? 1 : 2;
+      const maxAttempts = (channel === NotificationChannel.EMAIL || channel === NotificationChannel.SMS) ? 1 : 2;
       const sendResult = await this.executeWithRetry(provider, sendParams, maxAttempts);
 
       // 3. Handle invalid tokens cleanup

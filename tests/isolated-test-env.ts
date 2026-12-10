@@ -15,3 +15,7 @@ process.env.REDIS_TLS = 'false';
 process.env.S3_ACCESS_KEY_ID = '';
 process.env.S3_SECRET_ACCESS_KEY = '';
 process.env.S3_ENDPOINT = '';
+if (!process.env.SOUQNA_PG_TEST_URL) {
+  process.env.DATABASE_URL = 'postgresql://isolated_test:isolated_test@127.0.0.1:59999/souqnaa_unit_test_disabled?schema=public';
+}
+process.env.OTP_ALLOW_OFFLINE_DB_TESTS = 'true';
