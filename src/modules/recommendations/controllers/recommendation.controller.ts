@@ -11,7 +11,10 @@ export class RecommendationController {
    */
   async getHomeRecommendations(req: Request, res: Response): Promise<void> {
     try {
-      const userId = (req as any).user?.id || (req.query.userId as string);
+      const userId =
+        (req as any).user?.userId ||
+        (req as any).user?.id ||
+        (req.query.userId as string);
       const sessionId =
         (req.headers['x-session-id'] as string) ||
         (req.query.sessionId as string) ||
@@ -100,7 +103,7 @@ export class RecommendationController {
       }
 
       const isCityDiscoveryActive = await RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery', {
-        userId: (req as any).user?.userId,
+        userId: (req as any).user?.userId || (req as any).user?.id,
       });
       const destination = isCityDiscoveryActive ? await deliveryServiceabilityService.resolveCustomerDestination(req) : null;
       let serviceableStoreIds: string[] | undefined;
@@ -118,7 +121,15 @@ export class RecommendationController {
       }
 
       const cityId = destination?.canonicalCityId || destination?.cityId;
-      const recommendations = await recommendationService.getProductRecommendations(id, serviceableStoreIds, cityId);
+      const forceRefresh =
+        req.query.forceRefresh === 'true' ||
+        req.query.nocache === 'true';
+      const recommendations = await recommendationService.getProductRecommendations(
+        id,
+        serviceableStoreIds,
+        cityId,
+        forceRefresh
+      );
       res.json({
         success: true,
         data: recommendations,
@@ -138,7 +149,7 @@ export class RecommendationController {
    */
   async getUserRecommendations(req: Request, res: Response): Promise<void> {
     try {
-      const userId = (req as any).user?.id;
+      const userId = (req as any).user?.userId || (req as any).user?.id;
       if (!userId) {
         res.status(401).json({ success: false, message: 'Authentication required' });
         return;
@@ -205,7 +216,7 @@ export class RecommendationController {
         events = [body];
       }
 
-      const userId = (req as any).user?.id;
+      const userId = (req as any).user?.userId || (req as any).user?.id;
       if (userId) {
         events.forEach((e) => {
           if (!e.userId) e.userId = userId;

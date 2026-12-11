@@ -1,4 +1,5 @@
 import { prisma } from '../../../database/prisma';
+import { redisService } from '../../../database/redis';
 import { RecommendationEventType } from '@prisma/client';
 import { recommendationConfigManager } from '../config/recommendation.config';
 import { TaxMath } from '../../tax/tax.math';
@@ -55,9 +56,30 @@ export class FeatureStoreService {
 
   /**
    * Aggregate user events into a UserRecommendationProfile.
+   * Uses short-lived Redis cache and non-blocking DB upsert to keep GET requests fast.
    */
-  async buildUserProfile(userId?: string, sessionId?: string): Promise<any> {
+  async buildUserProfile(
+    userId?: string,
+    sessionId?: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<any> {
     if (!userId && !sessionId) return null;
+    const isGenericGuest =
+      !userId &&
+      (!sessionId ||
+        sessionId === 'guest' ||
+        sessionId === 'anonymous_session' ||
+        sessionId === 'customer_session');
+    if (isGenericGuest) return null;
+
+    const cacheKey = userId
+      ? `recommendations:user_profile:u:${userId}`
+      : `recommendations:user_profile:s:${sessionId}`;
+
+    if (!options?.forceRefresh) {
+      const cached = await redisService.getJson<any>(cacheKey);
+      if (cached) return cached;
+    }
 
     const whereClause: any = {};
     if (userId) {
@@ -66,16 +88,23 @@ export class FeatureStoreService {
       whereClause.sessionId = sessionId;
     }
 
-    // Retrieve last 100 events for this user/session
+    // Retrieve last 50 recent weighted events for fast aggregation
     const events = await prisma.recommendationEvent.findMany({
       where: whereClause,
       orderBy: { timestamp: 'desc' },
-      take: 100,
+      take: 50,
+      select: {
+        eventType: true,
+        categoryId: true,
+        sellerId: true,
+        productId: true,
+        searchQuery: true,
+        timestamp: true,
+      },
     });
 
     const categoryScores: Record<string, { score: number; count: number }> = {};
     const sellerScores: Record<string, { score: number; count: number }> = {};
-    const brandScores: Record<string, number> = {};
     const purchasedCategories: Record<string, number> = {};
     const recentSearches: string[] = [];
     const recentProductIds: string[] = [];
@@ -129,7 +158,6 @@ export class FeatureStoreService {
       .sort((a, b) => b.score - a.score)
       .slice(0, 10);
 
-    // Save or update profile in DB
     const profileData = {
       favoriteCategories: JSON.stringify(sortedCategories),
       favoriteSellers: JSON.stringify(sortedSellers),
@@ -140,21 +168,36 @@ export class FeatureStoreService {
       lastActiveAt: new Date(),
     };
 
-    if (userId) {
-      return await prisma.userRecommendationProfile.upsert({
-        where: { userId },
-        create: { userId, ...profileData },
-        update: profileData,
-      });
-    } else if (sessionId) {
-      return await prisma.userRecommendationProfile.upsert({
-        where: { sessionId },
-        create: { sessionId, ...profileData },
-        update: profileData,
-      });
+    const resultProfile = {
+      ...(userId ? { userId } : { sessionId }),
+      ...profileData,
+    };
+
+    // Cache fast in Redis for 2 minutes
+    await redisService.setJson(cacheKey, resultProfile, 120);
+
+    // Persist asynchronously to Postgres only when user has interactions so GET latency stays low
+    if (events.length > 0) {
+      if (userId) {
+        prisma.userRecommendationProfile
+          .upsert({
+            where: { userId },
+            create: { userId, ...profileData },
+            update: profileData,
+          })
+          .catch(() => {});
+      } else if (sessionId) {
+        prisma.userRecommendationProfile
+          .upsert({
+            where: { sessionId },
+            create: { sessionId, ...profileData },
+            update: profileData,
+          })
+          .catch(() => {});
+      }
     }
 
-    return null;
+    return resultProfile;
   }
 
   /**
@@ -168,6 +211,7 @@ export class FeatureStoreService {
         category: true,
         brand: true,
         inventory: true,
+        variants: true,
         attributes: true,
       },
     });
@@ -188,12 +232,14 @@ export class FeatureStoreService {
           productId,
           timestamp: { gte: sevenDaysAgo },
         },
+        select: { eventType: true, timestamp: true },
       }),
       prisma.recommendationEvent.findMany({
         where: {
           productId,
           timestamp: { gte: oneDayAgo },
         },
+        select: { eventType: true },
       }),
     ]);
 
@@ -216,10 +262,27 @@ export class FeatureStoreService {
     const baselineDaily = popularityScore / 7;
     const trendingScore = baselineDaily > 0 ? (trending24hScore / baselineDaily) : trending24hScore;
 
-    const stock = product.inventory
+    const invStock = product.inventory
       ? Math.max(0, (product.inventory.quantity || 0) - (product.inventory.reserved || 0))
       : 0;
+    const variantStock = Array.isArray(product.variants) && product.variants.length > 0
+      ? product.variants.reduce((sum: number, v: any) => sum + Math.max(0, v.stockQuantity || 0), 0)
+      : 0;
+    const stock = invStock > 0 ? invStock : variantStock;
+    const isStoreActive = product.store ? product.store.isActive !== false : true;
+    const isActive = product.isActive && !product.isSuspended && isStoreActive && stock > 0;
     const qualityScore = (bayesianRating / 5.0) * 0.7 + (Math.min(product.soldCount, 100) / 100) * 0.3;
+    const discount =
+      product.compareAtPrice && TaxMath.toDecimal(product.compareAtPrice).gt(product.price)
+        ? TaxMath.multiply(
+            TaxMath.divideExact(
+              TaxMath.subtractExact(product.compareAtPrice, product.price),
+              product.compareAtPrice,
+              6
+            ),
+            100
+          )
+        : 0;
 
     return await prisma.productFeature.upsert({
       where: { productId },
@@ -230,21 +293,12 @@ export class FeatureStoreService {
         sellerId: product.store?.sellerId || '',
         brandId: product.brandId || null,
         price: product.price,
-        discount: product.compareAtPrice && TaxMath.toDecimal(product.compareAtPrice).gt(product.price)
-          ? TaxMath.multiply(
-              TaxMath.divideExact(
-                TaxMath.subtractExact(product.compareAtPrice, product.price),
-                product.compareAtPrice,
-                6
-              ),
-              100
-            )
-          : 0,
+        discount,
         rating: product.rating,
         reviewCount: product.reviewCount,
         soldCount: product.soldCount,
         stock,
-        isActive: product.isActive && !product.isSuspended && stock > 0,
+        isActive,
         bayesianRating,
         popularityScore,
         trendingScore,
@@ -254,12 +308,17 @@ export class FeatureStoreService {
         attributes: JSON.stringify(product.attributes || []),
       },
       update: {
+        categoryId: product.categoryId,
+        subcategoryId: product.category?.parentId || null,
+        sellerId: product.store?.sellerId || '',
+        brandId: product.brandId || null,
         price: product.price,
+        discount,
         rating: product.rating,
         reviewCount: product.reviewCount,
         soldCount: product.soldCount,
         stock,
-        isActive: product.isActive && !product.isSuspended && stock > 0,
+        isActive,
         bayesianRating,
         popularityScore,
         trendingScore,

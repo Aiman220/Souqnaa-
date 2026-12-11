@@ -1,7 +1,8 @@
 import { prisma } from '../../../database/prisma';
 import { DateRange, OrderLifecycleAnalytics } from '../types/analytics.types';
-import { Prisma, SellerOrderStatus } from '@prisma/client';
+import { OrderStatus, Prisma, SellerOrderStatus } from '@prisma/client';
 import { TaxMath } from '../../tax/tax.math';
+import { RefundMetricsService } from './refund-metrics.service';
 
 export class OrderAnalyticsService {
   /**
@@ -49,6 +50,7 @@ export class OrderAnalyticsService {
     let refundedCount = 0;
 
     let totalGross = new Prisma.Decimal(0);
+    let cancelledGross = new Prisma.Decimal(0);
     let fulfillmentHoursSum = 0;
     let fulfillmentCount = 0;
     let deliveryHoursSum = 0;
@@ -80,6 +82,7 @@ export class OrderAnalyticsService {
         case SellerOrderStatus.REJECTED_BY_SELLER:
         case SellerOrderStatus.CANCELLED_BY_ADMIN:
           cancelledCount++;
+          cancelledGross = TaxMath.addExact(cancelledGross, o.subtotal);
           break;
         case SellerOrderStatus.RETURNED:
           returnedCount++;
@@ -121,6 +124,29 @@ export class OrderAnalyticsService {
     const averageFulfillmentHours = fulfillmentCount > 0 ? Number((fulfillmentHoursSum / fulfillmentCount).toFixed(1)) : 0;
     const averageDeliveryHours = deliveryCount > 0 ? Number((deliveryHoursSum / deliveryCount).toFixed(1)) : 0;
 
+    if (!sellerId) {
+      const cancelledOrderTotals = await prisma.order.aggregate({
+        where: {
+          status: {
+            in: [
+              OrderStatus.CANCELLED_BY_CUSTOMER,
+              OrderStatus.CANCELLED_BY_SELLER,
+              OrderStatus.REJECTED_BY_SELLER,
+              OrderStatus.CANCELLED_BY_ADMIN,
+            ],
+          },
+          createdAt: { gte: range.startDate, lte: range.endDate },
+        },
+        _sum: { total: true },
+      });
+      cancelledGross = TaxMath.toDecimal(cancelledOrderTotals._sum.total);
+    }
+
+    const refundedAmount = await RefundMetricsService.getCompletedRefundAmount({
+      ...range,
+      sellerId,
+    });
+
     return {
       totalOrders,
       pendingCount,
@@ -130,8 +156,12 @@ export class OrderAnalyticsService {
       shippedCount,
       deliveredCount,
       cancelledCount,
+      cancelledAmount: TaxMath.toNumber(cancelledGross),
+      cancelledAmountExact: cancelledGross.toFixed(2),
       returnedCount,
       refundedCount,
+      refundAmount: TaxMath.toNumber(refundedAmount),
+      refundAmountExact: refundedAmount.toFixed(2),
       completionRate,
       cancellationRate,
       refundRate,
@@ -142,4 +172,5 @@ export class OrderAnalyticsService {
       avgDeliveryHours: averageDeliveryHours,
     };
   }
+
 }

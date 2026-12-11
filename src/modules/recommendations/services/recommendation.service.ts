@@ -4,33 +4,42 @@ import {
   RecommendationType,
   RecommendationSectionDto,
   RecommendationContext,
-  ScoredCandidate,
 } from '../types/recommendation.types';
 import { candidateGeneratorService } from './candidate-generator.service';
 import { recommendationRankerV2 } from './ranking-engine.service';
 import { diversityRerankerService } from './diversity-reranker.service';
 import { contentSimilarityService } from './content-similarity.service';
 import { associationRulesService } from './association-rules.service';
-import { pythonBridgeService } from './python-bridge.service';
 import { featureStoreService } from './feature-store.service';
-import { recommendationConfigManager } from '../config/recommendation.config';
-import { formatProductsForClient, formatProductsWithCampaigns } from '../../../utils/product-formatter.util';
+import { formatProductsWithCampaigns } from '../../../utils/product-formatter.util';
+import {
+  buildActiveProductWhere,
+  isProductAvailable,
+  RECOMMENDATION_PRODUCT_INCLUDE,
+} from '../utils/product-availability.util';
 
 export class RecommendationService {
-  private inFlightProductRecs = new Map<string, Promise<{
-    similar: any[];
-    frequentlyBoughtTogether: any[];
-    alsoViewed: any[];
-  }>>();
+  private inFlightProductRecs = new Map<
+    string,
+    Promise<{
+      similar: any[];
+      frequentlyBoughtTogether: any[];
+      alsoViewed: any[];
+    }>
+  >();
+
   /**
-   * Home Recommendation Sections Generator (§4, §26, §27, §28, §39, §57, §58)
-   * Progressive section loading with global deduplication across sections.
+   * Home Recommendation Sections Generator
+   * Parallel retrieval, single batched DB hydration, single batched campaign formatting,
+   * and strict cross-section deduplication + placement accuracy.
    */
   async getHomeSections(context: RecommendationContext): Promise<RecommendationSectionDto[]> {
-    // Safe cache isolation:
-    // If authenticated user: isolate by user ID
-    // If unique guest session: isolate by session ID
-    // If generic anonymous guest: use public_guest cache without private browsing
+    // Immediate empty guard when destination has zero serviceable stores
+    if (context.serviceableStoreIds !== undefined && context.serviceableStoreIds.length === 0) {
+      return [];
+    }
+
+    const storeIdSet = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
     const isGenericGuest =
       !context.userId &&
       (!context.sessionId ||
@@ -41,58 +50,159 @@ export class RecommendationService {
     let cacheKey: string;
     const citySuffix = context.cityId ? `:city:${context.cityId}` : '';
     if (context.userId) {
-      cacheKey = `recommendations:home:user:${context.userId}${citySuffix}`;
+      cacheKey = `recommendations:home:user:${context.userId}:v2${citySuffix}`;
     } else if (!isGenericGuest) {
-      cacheKey = `recommendations:home:session:${context.sessionId}${citySuffix}`;
+      cacheKey = `recommendations:home:session:${context.sessionId}:v2${citySuffix}`;
     } else {
-      cacheKey = `recommendations:home:public_guest${citySuffix}`;
+      cacheKey = `recommendations:home:public_guest:v2${citySuffix}`;
     }
 
     const hasPrivateSignals = Boolean(
       (context.recentViewedIds && context.recentViewedIds.length > 0) ||
-      (context.cartProductIds && context.cartProductIds.length > 0)
+        (context.cartProductIds && context.cartProductIds.length > 0)
     );
 
-    // If generic guest with private signals or if forcing refresh, do not read from cache
-    if (!context.forceRefresh && (!isGenericGuest || !hasPrivateSignals)) {
+    if (!context.forceRefresh && !hasPrivateSignals) {
       const cached = await redisService.getJson<RecommendationSectionDto[]>(cacheKey);
       if (cached && Array.isArray(cached) && cached.length > 0) {
         return cached;
       }
     }
 
-    const sections: RecommendationSectionDto[] = [];
-
-    // Helper to ensure 100% unique products within each section
+    // Helper to ensure unique products within a section
     const uniqueById = (items: any[]) => {
       const seen = new Set<string>();
       return items.filter((item) => {
-        const id = item.id || item.productId;
+        const id = item?.id || item?.productId;
         if (!id || seen.has(id)) return false;
         seen.add(id);
         return true;
       });
     };
 
-    // ── 1. NEW ARRIVALS SECTION (وصل حديثاً — First Section) ───────────────
-    const newArrivals = await prisma.product.findMany({
-      where: {
-        isActive: true,
-        isSuspended: false,
-        inventory: { quantity: { gt: 0 } },
-      },
-      include: {
-        store: true,
-        category: true,
-        images: true,
-        inventory: true,
-        ratingSummary: true,
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 10,
-    });
+    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds);
 
+    // 1. Pre-fetch user profile ONCE per request
+    const userProfile = await featureStoreService.buildUserProfile(
+      context.userId,
+      context.sessionId,
+      { forceRefresh: context.forceRefresh }
+    );
+    const enrichedContext: RecommendationContext = {
+      ...context,
+      userProfile,
+    };
+
+    // Determine genuine recently viewed product reference (no synthetic cold-start invention)
+    let refProductId = context.recentViewedIds?.[0];
+    if (!refProductId && userProfile?.recentProductIds) {
+      try {
+        const ids = JSON.parse(userProfile.recentProductIds);
+        if (Array.isArray(ids) && ids.length > 0) {
+          refProductId = ids[0];
+        }
+      } catch (_) {}
+    }
+
+    // 2. Parallel fetch across all primary Home discovery signals
+    const cartProductIds = context.cartProductIds?.slice(0, 3) || [];
+    const [
+      newArrivalsRaw,
+      forYouCandidates,
+      trendingCands,
+      popularCands,
+      sourceViewedProduct,
+      viewedSimilarRaw,
+      cartFbtBatches,
+    ] = await Promise.all([
+      prisma.product.findMany({
+        where: activeWhere,
+        include: RECOMMENDATION_PRODUCT_INCLUDE,
+        orderBy: { createdAt: 'desc' },
+        take: 14,
+      }),
+      candidateGeneratorService.generateCandidates(enrichedContext, 120),
+      candidateGeneratorService.getTrendingCandidates(50, {
+        forceRefresh: context.forceRefresh,
+        serviceableStoreIds: context.serviceableStoreIds,
+        cityId: context.cityId,
+      }),
+      candidateGeneratorService.getPopularCandidates(50, {
+        forceRefresh: context.forceRefresh,
+        serviceableStoreIds: context.serviceableStoreIds,
+        cityId: context.cityId,
+      }),
+      refProductId
+        ? prisma.product.findUnique({
+            where: { id: refProductId },
+            select: {
+              id: true,
+              nameEn: true,
+              nameAr: true,
+              categoryId: true,
+              storeId: true,
+            },
+          })
+        : Promise.resolve(null),
+      refProductId
+        ? contentSimilarityService.getSimilarProducts(refProductId, 12).catch(() => [])
+        : Promise.resolve([]),
+      cartProductIds.length > 0
+        ? Promise.all(
+            cartProductIds.map((cpid) =>
+              associationRulesService.getFrequentlyBoughtTogether(cpid, 5).catch(() => [])
+            )
+          )
+        : Promise.resolve([]),
+    ]);
+
+    // 3. Single batched Prisma hydration across all candidate pools (replaces 3 separate heavy queries)
+    const allCandidateIds = Array.from(
+      new Set([
+        ...forYouCandidates.map((c) => c.productId),
+        ...trendingCands.map((c) => c.productId),
+        ...popularCands.map((c) => c.productId),
+      ])
+    );
+
+    const hydratedProducts =
+      allCandidateIds.length > 0
+        ? await prisma.product.findMany({
+            where: {
+              ...activeWhere,
+              id: { in: allCandidateIds },
+            },
+            include: {
+              ...RECOMMENDATION_PRODUCT_INCLUDE,
+              productFeature: true,
+            },
+          })
+        : [];
+
+    const prefetchedMap = new Map<string, any>();
+    for (const p of hydratedProducts) {
+      if (isProductAvailable(p, storeIdSet)) {
+        prefetchedMap.set(p.id, p);
+      }
+    }
+
+    // 4. Rank all candidate sets concurrently in CPU memory (zero extra DB calls)
+    const [rankedForYou, rankedTrending, rankedPopular] = await Promise.all([
+      recommendationRankerV2.rankCandidates(forYouCandidates, enrichedContext, prefetchedMap),
+      recommendationRankerV2.rankCandidates(trendingCands, enrichedContext, prefetchedMap),
+      recommendationRankerV2.rankCandidates(popularCands, enrichedContext, prefetchedMap),
+    ]);
+
+    const sections: RecommendationSectionDto[] = [];
+    const cartSet = new Set(context.cartProductIds || []);
+    const seenHomeIds = new Set<string>(cartSet);
+
+    // ── Section 1: NEW ARRIVALS (Always freshest active inventory first) ──────
+    const newArrivals = uniqueById(
+      newArrivalsRaw.filter((p) => !cartSet.has(p.id) && isProductAvailable(p, storeIdSet))
+    ).slice(0, 10);
     if (newArrivals.length > 0) {
+      newArrivals.forEach((p) => seenHomeIds.add(p.id));
       sections.push({
         id: 'rec_sec_new_arrivals',
         type: RecommendationType.NEW_ARRIVALS,
@@ -100,7 +210,7 @@ export class RecommendationService {
         titleAr: 'وصل حديثاً',
         subtitle: 'Fresh arrivals from certified sellers',
         subtitleAr: 'أحدث التشكيلات والمنتجات المضافة حديثاً',
-        products: uniqueById(newArrivals),
+        products: newArrivals,
         items: newArrivals.map((p) => ({
           product: p,
           score: 1.0,
@@ -116,22 +226,106 @@ export class RecommendationService {
       });
     }
 
-    // ── 2. FOR YOU / PERSONALIZED SECTION ──────────────────────────────────
-    const forYouCandidates = await candidateGeneratorService.generateCandidates(context, 100);
-    const rankedForYou = await recommendationRankerV2.rankCandidates(forYouCandidates, context);
-    const diversifiedForYou = diversityRerankerService.rerankAndDiversify(
-      rankedForYou,
-      context,
-      12
-    );
+    // ── Section 2: BECAUSE YOU VIEWED (Only when user genuinely viewed an item) ─
+    if (refProductId && sourceViewedProduct) {
+      let similarProducts = uniqueById(
+        viewedSimilarRaw.filter(
+          (p: any) =>
+            p.id !== refProductId &&
+            !cartSet.has(p.id) &&
+            isProductAvailable(p, storeIdSet) &&
+            p.categoryId === sourceViewedProduct.categoryId
+        )
+      );
 
-    // Check if real personalization was performed
-    const hasPersonalizedCandidates = diversifiedForYou.some((c) => c.personalizationScore > 0.05);
+      // Keep this rail free from products already shown earlier on the home page.
+      const dedupedSimilar = similarProducts.filter((p) => !seenHomeIds.has(p.id));
+      const finalSimilarForViewed = dedupedSimilar.slice(0, 10);
+
+      if (finalSimilarForViewed.length > 0) {
+        finalSimilarForViewed.forEach((p) => seenHomeIds.add(p.id));
+        const itemName = sourceViewedProduct.nameEn || 'Recent Product';
+        const itemNameAr = sourceViewedProduct.nameAr || 'منتج شاهدته';
+
+        sections.push({
+          id: 'rec_sec_because_viewed',
+          type: RecommendationType.BECAUSE_YOU_VIEWED,
+          title: `Because You Viewed "${itemName}"`,
+          titleAr: `لأنك شاهدت "${itemNameAr}"`,
+          subtitle: 'Similar styles and matching items in this category',
+          subtitleAr: 'خيارات بديلة ومطابقة في نفس الفئة',
+          products: finalSimilarForViewed,
+          items: finalSimilarForViewed.map((p) => ({
+            product: p,
+            score: p.similarityScore || 0.85,
+            explanation: {
+              reason: `Similar to ${itemName}`,
+              reasonAr: `منتج مشابه لـ "${itemNameAr}"`,
+              sourceType: 'CONTENT_SIMILARITY',
+            },
+            algorithm: 'content_cosine_similarity',
+          })),
+          hasMore: false,
+          algorithm: 'content_cosine_similarity',
+        });
+      }
+    }
+
+    // ── Section 3: BASED ON CART (Only when user has items in cart) ───────────
+    if (cartProductIds.length > 0 && cartFbtBatches.length > 0) {
+      const mergedCartRecs = uniqueById(
+        cartFbtBatches
+          .flat()
+          .filter((p: any) => !cartSet.has(p.id) && isProductAvailable(p, storeIdSet))
+      );
+      const dedupedCartRecs = mergedCartRecs.filter((p) => !seenHomeIds.has(p.id));
+      const finalCartRecs = dedupedCartRecs.slice(0, 10);
+
+      if (finalCartRecs.length > 0) {
+        finalCartRecs.forEach((p) => seenHomeIds.add(p.id));
+        sections.push({
+          id: 'rec_sec_based_on_cart',
+          type: RecommendationType.BASED_ON_CART,
+          title: 'Frequently Paired with Your Cart',
+          titleAr: 'مكملات مميزة لسلة تسوقك',
+          subtitle: 'Items customers often add with your selections',
+          subtitleAr: 'منتجات يُفضل المتسوقون إضافتها مع محتويات سلتك',
+          products: finalCartRecs,
+          items: finalCartRecs.map((p) => ({
+            product: p,
+            score: p.fbtScore || 0.85,
+            explanation: {
+              reason: 'Pairs well with your cart',
+              reasonAr: 'مكمل رائع لمحتويات سلتك',
+              sourceType: 'CART_COMPLEMENTARY',
+            },
+            algorithm: 'cart_complementary_fbt',
+          })),
+          hasMore: false,
+          algorithm: 'cart_complementary_fbt',
+        });
+      }
+    }
+
+    // ── Section 4: FOR YOU / PERSONALIZED OR TOP PICKS ────────────────────────
+    let diversifiedForYou = diversityRerankerService.rerankAndDiversify(
+      rankedForYou,
+      enrichedContext,
+      12,
+      seenHomeIds
+    );
+    const hasPersonalizedCandidates =
+      diversifiedForYou.some((c) => c.personalizationScore > 0.05) ||
+      Boolean(context.recentViewedIds && context.recentViewedIds.length > 0);
     const isPersonalized =
-      Boolean(context.userId || (context.recentViewedIds && context.recentViewedIds.length > 0)) &&
-      hasPersonalizedCandidates;
+      Boolean(
+        context.userId ||
+          (context.recentViewedIds && context.recentViewedIds.length > 0) ||
+          (userProfile?.totalInteractions ?? 0) > 0
+      ) && hasPersonalizedCandidates;
 
     if (diversifiedForYou.length > 0) {
+      diversifiedForYou.forEach((c) => seenHomeIds.add(c.productId));
       sections.push({
         id: 'rec_sec_for_you',
         type: RecommendationType.FOR_YOU,
@@ -162,16 +356,15 @@ export class RecommendationService {
       });
     }
 
-    // ── 2. TRENDING NOW SECTION ───────────────────────────────────────────
-    const trendingCands = await candidateGeneratorService.getTrendingCandidates(40);
-    const rankedTrending = await recommendationRankerV2.rankCandidates(trendingCands, context);
+    // ── Section 5: TRENDING NOW (Strict deduplication — no clone rails) ──────
     const diversifiedTrending = diversityRerankerService.rerankAndDiversify(
       rankedTrending,
-      context,
-      10
+      enrichedContext,
+      10,
+      seenHomeIds
     );
-
-    if (diversifiedTrending.length > 0) {
+    if (diversifiedTrending.length >= 2) {
+      diversifiedTrending.forEach((c) => seenHomeIds.add(c.productId));
       sections.push({
         id: 'rec_sec_trending',
         type: RecommendationType.TRENDING,
@@ -195,23 +388,22 @@ export class RecommendationService {
       });
     }
 
-    // ── 3. POPULAR PRODUCTS SECTION ───────────────────────────────────────
-    const popularCands = await candidateGeneratorService.getPopularCandidates(40);
-    const rankedPopular = await recommendationRankerV2.rankCandidates(popularCands, context);
+    // ── Section 6: POPULAR PRODUCTS (Strict deduplication — no clone rails) ───
     const diversifiedPopular = diversityRerankerService.rerankAndDiversify(
       rankedPopular,
-      context,
-      10
+      enrichedContext,
+      10,
+      seenHomeIds
     );
-
-    if (diversifiedPopular.length > 0) {
+    if (diversifiedPopular.length >= 2) {
+      diversifiedPopular.forEach((c) => seenHomeIds.add(c.productId));
       sections.push({
         id: 'rec_sec_popular',
         type: RecommendationType.POPULAR,
         title: 'Popular Products',
         titleAr: 'الأكثر مبيعاً وشهرة',
         subtitle: 'Top rated and most purchased items',
-        subtitleAr: 'المنتجات الأعلى تقييماً وإقبالاً من المشترين',
+        subtitleAr: 'المنتجات الأعلى تقييماً والأكثر طلباً من المشترين',
         products: diversifiedPopular.map((c) => c.product),
         items: diversifiedPopular.map((c) => ({
           product: c.product,
@@ -228,371 +420,89 @@ export class RecommendationService {
       });
     }
 
-    // ── 4. BECAUSE YOU VIEWED... ──────────────────────────────────────────
-    // Determine the reference product ID:
-    let refProductId = context.recentViewedIds?.[0];
-    if (!refProductId && (context.userId || context.sessionId)) {
-      const recentEvt = await prisma.recommendationEvent.findFirst({
-        where: {
-          OR: [
-            ...(context.userId ? [{ userId: context.userId }] : []),
-            ...(context.sessionId ? [{ sessionId: context.sessionId }] : []),
-          ],
-          eventType: 'PRODUCT_VIEW',
-        },
-        orderBy: { timestamp: 'desc' },
-        select: { productId: true },
-      });
-      if (recentEvt?.productId) {
-        refProductId = recentEvt.productId;
-      }
-    }
-    // If still null, check user profile
-    if (!refProductId) {
-      const profile = await featureStoreService.buildUserProfile(context.userId, context.sessionId);
-      if (profile?.recentProductIds) {
-        try {
-          const ids = JSON.parse(profile.recentProductIds);
-          if (Array.isArray(ids) && ids.length > 0) refProductId = ids[0];
-        } catch (_) {}
-      }
-    }
-    // Fallback if brand new guest with zero history: pick #1 trending product as reference
-    let isBecauseViewedPersonalized = true;
-    if (!refProductId && trendingCands.length > 0) {
-      refProductId = trendingCands[0].productId;
-      isBecauseViewedPersonalized = false;
-    }
-
-    if (refProductId) {
-      const sourceProduct = await prisma.product.findUnique({
-        where: { id: refProductId },
-        select: { id: true, nameEn: true, nameAr: true, categoryId: true, storeId: true },
-      });
-
-      if (sourceProduct) {
-        let similarProducts = await contentSimilarityService.getSimilarProducts(refProductId, 10);
-        // Exclude the source product itself
-        similarProducts = similarProducts.filter((p) => p.id !== refProductId);
-
-        // If fewer than 4 items, backfill from the same category
-        if (similarProducts.length < 4 && sourceProduct.categoryId) {
-          const existingIds = new Set(similarProducts.map((p) => p.id));
-          existingIds.add(refProductId);
-          const categoryBackfill = await prisma.product.findMany({
-            where: {
-              categoryId: sourceProduct.categoryId,
-              id: { notIn: Array.from(existingIds) },
-              isActive: true,
-              isSuspended: false,
-              inventory: { quantity: { gt: 0 } },
-            },
-            include: {
-              store: true,
-              category: true,
-              images: true,
-              inventory: true,
-              ratingSummary: true,
-            },
-            orderBy: { soldCount: 'desc' },
-            take: 10 - similarProducts.length,
-          });
-          similarProducts.push(...categoryBackfill);
-        }
-
-        if (similarProducts.length > 0) {
-          const itemName = sourceProduct.nameEn || 'Recent Product';
-          const itemNameAr = sourceProduct.nameAr || 'منتج مميز';
-
-          sections.push({
-            id: 'rec_sec_because_viewed',
-            type: RecommendationType.BECAUSE_YOU_VIEWED,
-            title: isBecauseViewedPersonalized
-              ? `Because You Viewed "${itemName}"`
-              : `Because Shoppers Love "${itemName}"`,
-            titleAr: isBecauseViewedPersonalized
-              ? `لأنك شاهدت "${itemNameAr}"`
-              : `لأن المتسوقين يفضلون "${itemNameAr}"`,
-            subtitle: 'Similar styles and complementary items',
-            subtitleAr: 'خيارات بديلة ومطابقة في نفس الفئة',
-            products: uniqueById(similarProducts),
-            items: similarProducts.map((p) => ({
-              product: p,
-              score: p.similarityScore || 0.8,
-              explanation: {
-                reason: `Similar to ${itemName}`,
-                reasonAr: `منتج مشابه لـ "${itemNameAr}"`,
-                sourceType: 'CONTENT_SIMILARITY',
-              },
-              algorithm: 'content_cosine_similarity',
-            })),
-            hasMore: false,
-            algorithm: 'content_cosine_similarity',
-          });
-        }
-      }
-    }
-
-    // ── 6. SIMILAR PRODUCTS SECTION (Home) ───────────────────────────────────
-    // Focal point: 2nd viewed item, or category focal, or top rated
-    let similarFocalId = context.recentViewedIds?.[1] || context.recentViewedIds?.[0];
-    if (!similarFocalId || similarFocalId === refProductId) {
-      // Pick a top product from a different category or store
-      const altProduct = await prisma.product.findFirst({
-        where: {
-          isActive: true,
-          isSuspended: false,
-          inventory: { quantity: { gt: 0 } },
-          ...(refProductId ? { id: { not: refProductId } } : {}),
-        },
-        orderBy: [{ rating: 'desc' }, { soldCount: 'desc' }],
-        select: { id: true, categoryId: true },
-      });
-      if (altProduct) similarFocalId = altProduct.id;
-    }
-
-    if (similarFocalId) {
-      let matchingSimilar = await contentSimilarityService.getSimilarProducts(similarFocalId, 10);
-      matchingSimilar = matchingSimilar.filter((p) => p.id !== similarFocalId);
-
-      if (matchingSimilar.length < 4) {
-        const simRef = await prisma.product.findUnique({
-          where: { id: similarFocalId },
-          select: { categoryId: true },
-        });
-        if (simRef?.categoryId) {
-          const catItems = await prisma.product.findMany({
-            where: {
-              categoryId: simRef.categoryId,
-              id: { not: similarFocalId },
-              isActive: true,
-              isSuspended: false,
-              inventory: { quantity: { gt: 0 } },
-            },
-            include: {
-              store: true,
-              category: true,
-              images: true,
-              inventory: true,
-              ratingSummary: true,
-            },
-            orderBy: { rating: 'desc' },
-            take: 10 - matchingSimilar.length,
-          });
-          matchingSimilar.push(...catItems);
-        }
-      }
-
-      if (matchingSimilar.length > 0) {
-        sections.push({
-          id: 'rec_sec_similar_products',
-          type: RecommendationType.SIMILAR_PRODUCTS,
-          title: 'Similar Products You May Like',
-          titleAr: 'منتجات مشابهة قد تعجبك',
-          subtitle: 'Alternatives and matching styles curated for you',
-          subtitleAr: 'تشكيلة مميزة من المنتجات المشابهة لبحثك واهتماماتك',
-          products: uniqueById(matchingSimilar),
-          items: matchingSimilar.map((p) => ({
-            product: p,
-            score: p.similarityScore || 0.75,
-            explanation: {
-              reason: 'Matches your style and preferences',
-              reasonAr: 'خيارات مطابقة ومميزة تناسب ذوقك',
-              sourceType: 'SIMILAR_STYLES',
-            },
-            algorithm: 'content_category_matching',
-          })),
-          hasMore: true,
-          algorithm: 'content_category_matching',
-        });
-      }
-    }
-
-    // ── 7. FREQUENTLY BOUGHT TOGETHER SECTION (Home) ─────────────────────────
-    let fbtFocalId =
-      context.cartProductIds?.[0] ||
-      context.recentViewedIds?.[0] ||
-      diversifiedPopular[0]?.productId ||
-      refProductId;
-
-    if (fbtFocalId) {
-      let fbtList = await associationRulesService.getFrequentlyBoughtTogether(fbtFocalId, 10);
-      fbtList = fbtList.filter((p) => p.id !== fbtFocalId);
-
-      if (fbtList.length < 4) {
-        const focalProduct = await prisma.product.findUnique({
-          where: { id: fbtFocalId },
-          select: { storeId: true, categoryId: true },
-        });
-        const existingFbtIds = new Set(fbtList.map((p) => p.id));
-        existingFbtIds.add(fbtFocalId);
-
-        const complementaryBackfill = await prisma.product.findMany({
-          where: {
-            OR: [
-              ...(focalProduct?.storeId ? [{ storeId: focalProduct.storeId }] : []),
-              ...(focalProduct?.categoryId ? [{ categoryId: focalProduct.categoryId }] : []),
-            ],
-            id: { notIn: Array.from(existingFbtIds) },
-            isActive: true,
-            isSuspended: false,
-            inventory: { quantity: { gt: 0 } },
-          },
-          include: {
-            store: true,
-            category: true,
-            images: true,
-            inventory: true,
-            ratingSummary: true,
-          },
-          orderBy: { soldCount: 'desc' },
-          take: 10 - fbtList.length,
-        });
-        fbtList.push(...complementaryBackfill);
-      }
-
-      if (fbtList.length > 0) {
-        sections.push({
-          id: 'rec_sec_frequently_bought',
-          type: RecommendationType.FREQUENTLY_BOUGHT_TOGETHER,
-          title: 'Frequently Bought Together',
-          titleAr: 'غالباً ما يتم شراؤها معاً',
-          subtitle: 'Top companion product combinations',
-          subtitleAr: 'حزم ومجموعات متوافقة يفضل المتسوقون شراءها معاً',
-          products: uniqueById(fbtList),
-          items: fbtList.map((p) => ({
-            product: p,
-            score: p.fbtScore || 0.85,
-            explanation: {
-              reason: 'Frequently paired by shoppers',
-              reasonAr: 'حزم ومجموعات متوافقة يفضل المتسوقون شراءها معاً',
-              sourceType: 'FREQUENTLY_BOUGHT_TOGETHER',
-            },
-            algorithm: 'frequent_itemsets_apriori',
-          })),
-          hasMore: true,
-          algorithm: 'frequent_itemsets_apriori',
-        });
-      }
-    }
-
-    // ── 8. BASED ON CART SECTION ──────────────────────────────────────────
-    if (context.cartProductIds && context.cartProductIds.length > 0) {
-      const cartComplementary: any[] = [];
-      const cartSet = new Set(context.cartProductIds);
-      for (const cpid of context.cartProductIds.slice(0, 3)) {
-        const fbt = await associationRulesService.getFrequentlyBoughtTogether(cpid, 4);
-        cartComplementary.push(...fbt);
-      }
-      const filteredCartRecs = cartComplementary.filter((p) => !cartSet.has(p.id));
-      if (filteredCartRecs.length > 0) {
-        sections.push({
-          id: 'rec_sec_based_on_cart',
-          type: RecommendationType.BASED_ON_CART,
-          title: 'Frequently Paired with Your Cart',
-          titleAr: 'مكملات مميزة لسلة تسوقك',
-          subtitle: 'Items customers often add with your selections',
-          subtitleAr: 'منتجات يُفضل المتسوقون إضافتها مع محتويات سلتك',
-          products: uniqueById(filteredCartRecs).slice(0, 10),
-          items: filteredCartRecs.map((p) => ({
-            product: p,
-            score: p.fbtScore || 0.85,
-            explanation: {
-              reason: 'Pairs well with your cart',
-              reasonAr: 'مكمل رائع لمحتويات سلتك',
-              sourceType: 'CART_COMPLEMENTARY',
-            },
-            algorithm: 'cart_complementary_fbt',
-          })),
-          hasMore: false,
-          algorithm: 'cart_complementary_fbt',
-        });
-      }
-    }
-
-    // Safety fallback: If zero sections (e.g. fresh empty store), ensure we return fallback popular items (§22)
+    // Safety fallback ONLY when zero sections built and active products exist
     if (sections.length === 0) {
       const fallbackProducts = await prisma.product.findMany({
-        where: { isActive: true, isSuspended: false },
-        include: {
-          store: true,
-          category: true,
-          images: true,
-          inventory: true,
-          ratingSummary: true,
-        },
+        where: activeWhere,
+        include: RECOMMENDATION_PRODUCT_INCLUDE,
+        orderBy: [{ createdAt: 'desc' }],
         take: 12,
       });
-
-      if (fallbackProducts.length > 0) {
+      const validFallback = fallbackProducts.filter(
+        (p) => !cartSet.has(p.id) && isProductAvailable(p, storeIdSet)
+      );
+      if (validFallback.length > 0) {
         sections.push({
           id: 'rec_sec_fallback_popular',
           type: RecommendationType.POPULAR,
           title: 'Featured in SOUQNAA',
           titleAr: 'مميز في سوقناا',
-          products: fallbackProducts,
+          products: validFallback,
           hasMore: false,
           algorithm: 'catalog_fallback',
         });
       }
     }
 
-    // Filter products by serviceable stores if destination is active
-    if (context.serviceableStoreIds && Array.isArray(context.serviceableStoreIds)) {
-      const allowedIds = new Set(context.serviceableStoreIds);
-      for (const sec of sections) {
-        sec.products = sec.products.filter((p: any) => {
-          const sId = p.storeId || p.store?.id;
-          return sId ? allowedIds.has(sId) : false;
-        });
+    // 5. Batch format ALL unique products across ALL sections in ONE single pass
+    const uniqueProductMap = new Map<string, any>();
+    for (const sec of sections) {
+      for (const p of sec.products) {
+        if (p?.id && !uniqueProductMap.has(p.id)) {
+          uniqueProductMap.set(p.id, p);
+        }
       }
     }
 
-    // Format all products within all sections for Flutter client compatibility with active campaign badges
+    const formattedUnique = await formatProductsWithCampaigns(Array.from(uniqueProductMap.values()));
+    const formattedLookup = new Map<string, any>(formattedUnique.map((p: any) => [p.id, p]));
+
     for (const sec of sections) {
-      sec.products = await formatProductsWithCampaigns(sec.products);
+      sec.products = sec.products.map((p: any) => formattedLookup.get(p.id) || p);
       if (Array.isArray(sec.items)) {
-        const itemProducts = sec.items.map((it) => it.product);
-        const formattedItemProducts = await formatProductsWithCampaigns(itemProducts);
-        sec.items = sec.items.map((item, idx) => ({
+        sec.items = sec.items.map((item) => ({
           ...item,
-          product: formattedItemProducts[idx] || item.product,
+          product: formattedLookup.get(item.product?.id) || item.product,
         }));
       }
     }
 
     const filteredSections = sections.filter((sec) => sec.products && sec.products.length > 0);
 
-    // Cache the assembled Home sections for 15 minutes only when safe from leaking private browsing
-    if (!isGenericGuest || !hasPrivateSignals) {
-      await redisService.setJson(cacheKey, filteredSections, 900);
+    // Cache assembled sections for 5 minutes (invalidated immediately on product/user mutations)
+    if (!hasPrivateSignals) {
+      await redisService.setJson(cacheKey, filteredSections, 300);
     }
     return filteredSections;
   }
 
   /**
-   * Product Details Recommendations (§29, §83)
-   * Returns: similar, frequentlyBoughtTogether, alsoViewed
-   * Deduplicates concurrent in-flight executions and caches assembled payload in Redis.
+   * Product Details Recommendations
+   * Strictly same-category for `similar`, and evidence-based for
+   * `frequentlyBoughtTogether` (recorded co-purchases only).
    */
   async getProductRecommendations(
     productId: string,
     serviceableStoreIds?: string[],
-    cityId?: string
+    cityId?: string,
+    forceRefresh = false
   ): Promise<{
     similar: any[];
     frequentlyBoughtTogether: any[];
     alsoViewed: any[];
   }> {
-    const cacheKey = serviceableStoreIds !== undefined
-      ? `recommendations:product_page:${productId}:city:${cityId || 'all'}`
-      : `recommendations:product_page:${productId}`;
-    const cached = await redisService.getJson<any>(cacheKey);
-    if (cached) return cached;
+    const cacheKey =
+      serviceableStoreIds !== undefined
+        ? `recommendations:product_page:${productId}:v2:city:${cityId || 'all'}`
+        : `recommendations:product_page:${productId}:v2`;
 
-    // Deduplicate in-flight requests for the same product to eliminate duplicate heavy calculations
-    if (this.inFlightProductRecs.has(cacheKey)) {
-      return this.inFlightProductRecs.get(cacheKey)!;
+    if (!forceRefresh) {
+      const cached = await redisService.getJson<any>(cacheKey);
+      if (cached) return cached;
+
+      if (this.inFlightProductRecs.has(cacheKey)) {
+        return this.inFlightProductRecs.get(cacheKey)!;
+      }
     }
 
     const task = (async () => {
@@ -603,120 +513,77 @@ export class RecommendationService {
 
         const storeIdSet = serviceableStoreIds ? new Set(serviceableStoreIds) : null;
 
-        let [similar, frequentlyBoughtTogether] = await Promise.all([
+        const [similarRaw, fbtRaw, target] = await Promise.all([
           contentSimilarityService.getSimilarProducts(productId, 12),
           associationRulesService.getFrequentlyBoughtTogether(productId, 6),
+          prisma.product.findUnique({
+            where: { id: productId },
+            select: { categoryId: true },
+          }),
         ]);
 
-        if (storeIdSet) {
-          similar = similar.filter((p: any) => storeIdSet.has(p.storeId || p.store?.id));
-          frequentlyBoughtTogether = frequentlyBoughtTogether.filter((p: any) => storeIdSet.has(p.storeId || p.store?.id));
-        }
+        const similar = similarRaw.filter(
+          (p: any) =>
+            p.id !== productId &&
+            p.categoryId === target?.categoryId &&
+            isProductAvailable(p, storeIdSet)
+        );
+        const fbtCandidates = fbtRaw.filter(
+          (p: any) =>
+            p.id !== productId &&
+            p.isExactAssociation === true &&
+            isProductAvailable(p, storeIdSet)
+        );
 
-        // Also Viewed: other items in same category
-        const target = await prisma.product.findUnique({
-          where: { id: productId },
-          select: { categoryId: true },
-        });
+        // Do not fabricate an "also viewed" section from popular products.
+        const finalSimilar = similar.slice(0, 10);
+        const similarIdSet = new Set(finalSimilar.map((p: any) => p.id));
 
-        let alsoViewed: any[] = [];
-        if (target?.categoryId) {
-          const alsoWhere: any = {
-            categoryId: target.categoryId,
-            id: { not: productId },
-            isActive: true,
-            isSuspended: false,
-          };
-          if (storeIdSet) {
-            alsoWhere.storeId = { in: Array.from(storeIdSet) };
-          }
-          alsoViewed = await prisma.product.findMany({
-            where: alsoWhere,
-            include: {
-              store: true,
-              category: true,
-              images: true,
-              inventory: true,
-              ratingSummary: true,
-            },
-            orderBy: { soldCount: 'desc' },
-            take: 10,
-          });
-        }
+        // Keep real co-purchases out of the Similar rail when the product also
+        // happens to share the target's category.
+        const finalFbt = fbtCandidates
+          .filter((p: any) => p.isExactAssociation === true && !similarIdSet.has(p.id))
+          .slice(0, 6);
 
-        // Fallback: If similar products calculation yielded empty, use alsoViewed or popular category products
-        let finalSimilar = similar && similar.length > 0 ? similar : alsoViewed;
-        if (!finalSimilar || finalSimilar.length === 0) {
-          const fallbackWhere: any = {
-            id: { not: productId },
-            isActive: true,
-            isSuspended: false,
-          };
-          if (storeIdSet) {
-            fallbackWhere.storeId = { in: Array.from(storeIdSet) };
-          }
-          finalSimilar = await prisma.product.findMany({
-            where: fallbackWhere,
-            include: {
-              store: true,
-              category: true,
-              images: true,
-              inventory: true,
-              ratingSummary: true,
-            },
-            orderBy: { soldCount: 'desc' },
-            take: 10,
-          });
-        }
-
-        let finalFbt = frequentlyBoughtTogether && frequentlyBoughtTogether.length > 0
-          ? frequentlyBoughtTogether
-          : finalSimilar.slice(0, 4);
-
-        const targetAlsoViewed = alsoViewed.length > 0 ? alsoViewed : finalSimilar;
-
-        // Batch resolve active campaign badges across unique candidate products in one pass
+        // Batch resolve campaign badges ONCE across all unique products
         const uniqueProductMap = new Map<string, any>();
-        for (const p of [...finalSimilar, ...finalFbt, ...targetAlsoViewed]) {
+        for (const p of [...finalSimilar, ...finalFbt]) {
           if (p?.id && !uniqueProductMap.has(p.id)) {
             uniqueProductMap.set(p.id, p);
           }
         }
-        const formattedUnique = await formatProductsWithCampaigns(Array.from(uniqueProductMap.values()));
+        const formattedUnique = await formatProductsWithCampaigns(
+          Array.from(uniqueProductMap.values())
+        );
         const lookup = new Map<string, any>(formattedUnique.map((p: any) => [p.id, p]));
 
-        let formattedSimilar = finalSimilar.map((p) => lookup.get(p.id) || p);
-        let formattedFbt = finalFbt.map((p) => lookup.get(p.id) || p);
-        let formattedAlsoViewed = targetAlsoViewed.map((p) => lookup.get(p.id) || p);
-
-        if (storeIdSet) {
-          formattedSimilar = formattedSimilar.filter((p: any) => storeIdSet.has(p.storeId || p.store?.id));
-          formattedFbt = formattedFbt.filter((p: any) => storeIdSet.has(p.storeId || p.store?.id));
-          formattedAlsoViewed = formattedAlsoViewed.filter((p: any) => storeIdSet.has(p.storeId || p.store?.id));
-        }
-
         const payload = {
-          similar: formattedSimilar,
-          frequentlyBoughtTogether: formattedFbt,
-          alsoViewed: formattedAlsoViewed,
+          similar: finalSimilar.map((p) => lookup.get(p.id) || p),
+          frequentlyBoughtTogether: finalFbt.map((p) => lookup.get(p.id) || p),
+          alsoViewed: [],
         };
 
-        await redisService.setJson(cacheKey, payload, 3600); // 1 hour cache
+        await redisService.setJson(cacheKey, payload, 1800); // 30 min cache
         return payload;
       } finally {
         this.inFlightProductRecs.delete(cacheKey);
       }
     })();
 
-    this.inFlightProductRecs.set(cacheKey, task);
+    if (!forceRefresh) {
+      this.inFlightProductRecs.set(cacheKey, task);
+    }
     return task;
   }
 
   /**
-   * User Personalized Recommendations (§30)
+   * User Personalized Recommendations
    * Returns: personalized, wishlist, recentlyViewed, becauseYouBought
    */
-  async getUserRecommendations(userId: string, context: RecommendationContext): Promise<{
+  async getUserRecommendations(
+    userId: string,
+    context: RecommendationContext
+  ): Promise<{
     personalized: any[];
     wishlist: any[];
     recentlyViewed: any[];
@@ -726,84 +593,115 @@ export class RecommendationService {
     if (storeIdSet && storeIdSet.size === 0) {
       return { personalized: [], wishlist: [], recentlyViewed: [], becauseYouBought: [] };
     }
-    // 1. Personalized Candidates
-    const candidates = await candidateGeneratorService.generateCandidates({ ...context, userId }, 60);
-    const ranked = await recommendationRankerV2.rankCandidates(candidates, context);
-    const personalized = diversityRerankerService.rerankAndDiversify(ranked, context, 15).map((c) => c.product);
 
-    // 2. Wishlist Recommendations (Similar / Price drops)
-    const wishlistItems = await prisma.wishlistItem.findMany({
-      where: { wishlist: { userId } },
-      include: { product: true },
-      take: 5,
-    });
-    const wishlistRecs: any[] = [];
-    for (const w of wishlistItems) {
-      const sim = await contentSimilarityService.getSimilarProducts(w.productId, 3);
-      wishlistRecs.push(...sim);
-    }
+    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds);
 
-    // 3. Recently Viewed
-    const recentEvents = await prisma.recommendationEvent.findMany({
-      where: {
-        userId,
-        eventType: { in: ['PRODUCT_VIEW', 'PRODUCT_CLICK'] as any },
-      },
-      orderBy: { timestamp: 'desc' },
-      take: 10,
-      select: { productId: true },
-    });
-    const recentProductIds = Array.from(new Set(recentEvents.map((e) => e.productId).filter(Boolean))) as string[];
-    const recentlyViewed = await prisma.product.findMany({
-      where: { id: { in: recentProductIds } },
-      include: {
-        store: true,
-        category: true,
-        images: true,
-        inventory: true,
-        ratingSummary: true,
-      },
-    });
-
-    // 4. Because You Bought
-    const pastOrders = await prisma.orderItem.findMany({
-      where: { sellerOrder: { order: { userId } } },
-      orderBy: { createdAt: 'desc' },
-      take: 5,
-      select: { productId: true },
-    });
-    const purchasedIds = Array.from(new Set(pastOrders.map((o) => o.productId)));
-    const becauseYouBought: any[] = [];
-    for (const pid of purchasedIds) {
-      const fbt = await associationRulesService.getFrequentlyBoughtTogether(pid, 2);
-      becauseYouBought.push(...fbt);
-    }
-
-    const [fmtPersonalized, fmtWishlist, fmtRecentlyViewed, fmtBecauseYouBought] = await Promise.all([
-      formatProductsWithCampaigns(personalized),
-      formatProductsWithCampaigns(wishlistRecs.slice(0, 10)),
-      formatProductsWithCampaigns(recentlyViewed),
-      formatProductsWithCampaigns(becauseYouBought.slice(0, 10)),
+    const [candidates, wishlistItems, recentEvents, pastOrders] = await Promise.all([
+      candidateGeneratorService.generateCandidates({ ...context, userId }, 60),
+      prisma.wishlistItem.findMany({
+        where: { wishlist: { userId } },
+        select: { productId: true },
+        take: 5,
+      }),
+      prisma.recommendationEvent.findMany({
+        where: {
+          userId,
+          eventType: { in: ['PRODUCT_VIEW', 'PRODUCT_CLICK'] as any },
+        },
+        orderBy: { timestamp: 'desc' },
+        take: 10,
+        select: { productId: true },
+      }),
+      prisma.orderItem.findMany({
+        where: { sellerOrder: { order: { userId } } },
+        orderBy: { createdAt: 'desc' },
+        take: 5,
+        select: { productId: true },
+      }),
     ]);
 
+    const recentProductIds = Array.from(
+      new Set(recentEvents.map((e) => e.productId).filter(Boolean))
+    ) as string[];
+    const purchasedIds = Array.from(new Set(pastOrders.map((o) => o.productId)));
+
+    const [ranked, wishlistSimBatches, recentlyViewedRaw, fbtBatches] = await Promise.all([
+      recommendationRankerV2.rankCandidates(candidates, context),
+      Promise.all(
+        wishlistItems.map((w) =>
+          contentSimilarityService.getSimilarProducts(w.productId, 3).catch(() => [])
+        )
+      ),
+      recentProductIds.length > 0
+        ? prisma.product.findMany({
+            where: {
+              ...activeWhere,
+              id: { in: recentProductIds },
+            },
+            include: RECOMMENDATION_PRODUCT_INCLUDE,
+          })
+        : Promise.resolve([]),
+      Promise.all(
+        purchasedIds.map((pid) =>
+          associationRulesService.getFrequentlyBoughtTogether(pid, 3).catch(() => [])
+        )
+      ),
+    ]);
+
+    const personalized = diversityRerankerService
+      .rerankAndDiversify(ranked, context, 15)
+      .map((c) => c.product);
+
+    const seenWishlistIds = new Set<string>();
+    const wishlistRecs = wishlistSimBatches
+      .flat()
+      .filter((p: any) => {
+        if (!isProductAvailable(p, storeIdSet) || seenWishlistIds.has(p.id)) return false;
+        seenWishlistIds.add(p.id);
+        return true;
+      })
+      .slice(0, 10);
+
+    const recentlyViewed = recentlyViewedRaw.filter((p) => isProductAvailable(p, storeIdSet));
+
+    const seenBoughtIds = new Set<string>(purchasedIds);
+    const becauseYouBought = fbtBatches
+      .flat()
+      .filter((p: any) => {
+        if (!isProductAvailable(p, storeIdSet) || seenBoughtIds.has(p.id)) return false;
+        seenBoughtIds.add(p.id);
+        return true;
+      })
+      .slice(0, 10);
+
+    // Single batched campaign badge pass across all 4 arrays
+    const uniqueMap = new Map<string, any>();
+    for (const p of [...personalized, ...wishlistRecs, ...recentlyViewed, ...becauseYouBought]) {
+      if (p?.id && !uniqueMap.has(p.id)) uniqueMap.set(p.id, p);
+    }
+    const formatted = await formatProductsWithCampaigns(Array.from(uniqueMap.values()));
+    const lookup = new Map<string, any>(formatted.map((p: any) => [p.id, p]));
+
     return {
-      personalized: fmtPersonalized,
-      wishlist: fmtWishlist,
-      recentlyViewed: fmtRecentlyViewed,
-      becauseYouBought: fmtBecauseYouBought,
+      personalized: personalized.map((p) => lookup.get(p.id) || p),
+      wishlist: wishlistRecs.map((p) => lookup.get(p.id) || p),
+      recentlyViewed: recentlyViewed.map((p) => lookup.get(p.id) || p),
+      becauseYouBought: becauseYouBought.map((p) => lookup.get(p.id) || p),
     };
   }
 
   /**
-   * Invalidate product recommendation caches upon product modification, suspension, or deletion.
+   * Invalidate product and global recommendation caches upon product modification, suspension, or deletion.
    */
   async invalidateProductCache(productId: string): Promise<void> {
-    await Promise.all([
-      redisService.del(`recommendations:product_page:${productId}`),
-      redisService.del(`recommendations:product:similar:${productId}:12`),
-      redisService.del(`recommendations:product:similar:${productId}:20`),
-      redisService.del(`recommendations:product:fbt:${productId}:5`),
-      redisService.del(`recommendations:product:fbt:${productId}:6`),
+    await Promise.allSettled([
+      redisService.delPattern(`recommendations:product_page:${productId}*`),
+      redisService.delPattern(`recommendations:product:similar:${productId}:*`),
+      redisService.delPattern(`recommendations:product:fbt:${productId}:*`),
+      redisService.delPattern('recommendations:home:*'),
+      redisService.delPattern('recommendations:trending:*'),
+      redisService.delPattern('recommendations:popular:*'),
+      redisService.delPattern('recommendations:user:*'),
     ]);
   }
 }

@@ -29,7 +29,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
       ? `${HOME_CACHE_KEY}:${destination.canonicalCityId || destination.cityId}`
       : `${HOME_CACHE_KEY}:default`;
 
-    const bypassCache = req.query.nocache === 'true';
+    const bypassCache = req.query.nocache === 'true' || req.query.forceRefresh === 'true';
     if (!bypassCache) {
       const cached = await redis.getJson<any>(activeCacheKey);
       if (cached) {
@@ -37,13 +37,13 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
       }
     }
 
-    let storeFilter: any = {};
+    let storeFilter: any = { isActive: true };
     if (isCityDiscoveryActive && destination) {
       if (!destination.isSupported) {
         storeFilter = { id: '__none__' };
       } else {
         const serviceableIds = await deliveryServiceabilityService.getServiceableStoreIds(destination);
-        storeFilter = { id: { in: Array.from(serviceableIds) } };
+        storeFilter = { isActive: true, id: { in: Array.from(serviceableIds) } };
       }
     }
 
@@ -64,7 +64,16 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
             status: 'ACTIVE',
             startAt: { lte: new Date() },
             endAt: { gt: new Date() },
-            ...(storeFilter.id ? { items: { some: { product: { storeId: storeFilter.id } } } } : {}),
+            items: {
+              some: {
+                status: 'ACTIVE',
+                product: {
+                  isActive: true,
+                  isSuspended: false,
+                  store: storeFilter,
+                },
+              },
+            },
           },
           orderBy: [{ priority: 'desc' }, { createdAt: 'desc' }],
           take: 6,
@@ -72,15 +81,20 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
             items: {
               where: {
                 status: 'ACTIVE',
-                ...(storeFilter.id ? { product: { storeId: storeFilter.id } } : {}),
+                product: {
+                  isActive: true,
+                  isSuspended: false,
+                  store: storeFilter,
+                },
               },
               take: 12,
               include: {
                 product: {
                   include: {
                     images: { orderBy: { sortOrder: 'asc' } },
-                    store: { select: { id: true, name: true, logo: true, slug: true } },
+                    store: { select: { id: true, name: true, logo: true, slug: true, isActive: true } },
                     inventory: { select: { quantity: true, reserved: true } },
+                    variants: true,
                   },
                 },
                 variant: true,
@@ -89,27 +103,37 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
           },
         }),
         prisma.product.findMany({
-          where: { isActive: true, ...(storeFilter.id ? { storeId: storeFilter.id } : {}) },
+          where: {
+            isActive: true,
+            isSuspended: false,
+            store: storeFilter,
+          },
           orderBy: [{ isFeatured: 'desc' }, { createdAt: 'desc' }],
           take: 16,
           include: {
-            store: { select: { id: true, name: true, slug: true, logo: true, isVerified: true } },
+            store: { select: { id: true, name: true, slug: true, logo: true, isVerified: true, isActive: true } },
             images: { orderBy: { sortOrder: 'asc' } },
             inventory: { select: { quantity: true, reserved: true } },
+            variants: true,
           },
         }),
         prisma.product.findMany({
-          where: { isActive: true, ...(storeFilter.id ? { storeId: storeFilter.id } : {}) },
+          where: {
+            isActive: true,
+            isSuspended: false,
+            store: storeFilter,
+          },
           orderBy: [{ soldCount: 'desc' }, { createdAt: 'desc' }],
           take: 12,
           include: {
-            store: { select: { id: true, name: true, slug: true, logo: true, isVerified: true } },
+            store: { select: { id: true, name: true, slug: true, logo: true, isVerified: true, isActive: true } },
             images: { orderBy: { sortOrder: 'asc' } },
             inventory: { select: { quantity: true, reserved: true } },
+            variants: true,
           },
         }),
         prisma.store.findMany({
-          where: { isActive: true, ...(storeFilter.id ? storeFilter : {}) },
+          where: { ...storeFilter },
           orderBy: { rating: 'desc' },
           take: 6,
           select: {
@@ -120,7 +144,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
             cover: true,
             rating: true,
             isVerified: true,
-            _count: { select: { products: { where: { isActive: true } } } },
+            _count: { select: { products: { where: { isActive: true, isSuspended: false } } } },
           },
         }),
         prisma.promotion.findMany({

@@ -68,6 +68,9 @@ export interface TimeSeriesPoint {
   commission: number;
   tax: number;
   refunds: number;
+  refundsExact?: string;
+  cancelledAmount?: number;
+  cancelledAmountExact?: string;
 }
 
 export interface SalesBreakdownItem {
@@ -135,8 +138,12 @@ export interface OrderLifecycleAnalytics {
   shippedCount: number;
   deliveredCount: number;
   cancelledCount: number;
+  cancelledAmount: number;
+  cancelledAmountExact: string;
   returnedCount: number;
   refundedCount: number;
+  refundAmount: number;
+  refundAmountExact: string;
   completionRate: number;
   cancellationRate: number;
   refundRate: number;
@@ -293,6 +300,7 @@ export interface AdminOverviewKPIs {
   totalOrders: MetricComparison;
   completedOrders: MetricComparison;
   cancelledOrders: MetricComparison;
+  cancelledAmount: MetricComparison;
   refundAmount: MetricComparison;
   activeSellersCount: MetricComparison;
   activeProductsCount: MetricComparison;

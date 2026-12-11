@@ -1,5 +1,6 @@
 import { ScoredCandidate, RecommendationContext } from '../types/recommendation.types';
 import { recommendationConfigManager } from '../config/recommendation.config';
+import { isProductAvailable } from '../utils/product-availability.util';
 
 export class DiversityRerankerService {
   /**
@@ -17,18 +18,13 @@ export class DiversityRerankerService {
     const maxConsecutiveCategory = config.diversity.maxConsecutiveSameCategory;
     const explorationRatio = recommendationConfigManager.getFlag('exploration.enabled') ? config.explorationRatio : 0;
 
+    const allowedStoreIds = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
+
     // Filter by business constraints & availability
     const validCandidates = rankedList.filter((c) => {
       const p = c.product;
-      if (!p || !p.isActive || p.isSuspended) return false;
-      const availableStock = p.inventory
-        ? Math.max(0, (p.inventory.quantity || 0) - (p.inventory.reserved || 0))
-        : (Array.isArray(p.variants) && p.variants.length > 0
-            ? p.variants.reduce((acc: number, v: any) => acc + (v.stockQuantity || v.stock || 0), 0)
-            : 0);
-      if (availableStock <= 0) return false;
+      if (!isProductAvailable(p, allowedStoreIds)) return false;
       if (excludedProductIds && excludedProductIds.has(p.id)) return false;
-      if (p.store && !p.store.isActive) return false;
       return true;
     });
 

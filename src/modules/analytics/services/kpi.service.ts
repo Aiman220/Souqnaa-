@@ -8,6 +8,7 @@ import {
 } from '../types/analytics.types';
 import { OrderStatus, Prisma, SellerOrderStatus } from '@prisma/client';
 import { TaxMath } from '../../tax/tax.math';
+import { RefundMetricsService } from './refund-metrics.service';
 
 export class KPIService {
   /**
@@ -142,33 +143,28 @@ export class KPIService {
     const prevRepeatCustomers = Array.from(prevCustomerMap.values()).filter((c) => c > 1).length;
 
     // Authoritative refund amount from RefundRequest
-    const [curRefundAgg, prevRefundAgg] = await Promise.all([
-      prisma.refundRequest.aggregate({
-        where: {
-          sellerId,
-          status: 'REFUNDED' as any,
-          resolvedAt: { gte: range.startDate, lte: range.endDate },
-        },
-        _sum: { approvedAmount: true },
+    const [curRefundAmount, prevRefundAmount] = await Promise.all([
+      RefundMetricsService.getCompletedRefundAmount({
+        sellerId,
+        startDate: range.startDate,
+        endDate: range.endDate,
       }),
-      prisma.refundRequest.aggregate({
-        where: {
-          sellerId,
-          status: 'REFUNDED' as any,
-          resolvedAt: { gte: range.previousStartDate, lte: range.previousEndDate },
-        },
-        _sum: { approvedAmount: true },
+      RefundMetricsService.getCompletedRefundAmount({
+        sellerId,
+        startDate: range.previousStartDate,
+        endDate: range.previousEndDate,
       }),
     ]);
-
-    const curRefundAmount = TaxMath.toDecimal(curRefundAgg._sum.approvedAmount);
-    const prevRefundAmount = TaxMath.toDecimal(prevRefundAgg._sum.approvedAmount);
     const curNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(curGrossSales, curRefundAmount));
     const prevNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(prevGrossSales, prevRefundAmount));
 
     return {
       grossSales: ComparisonService.compare(TaxMath.toNumber(curGrossSales), TaxMath.toNumber(prevGrossSales), 'REAL_TIME', curTotalOrders),
-      netSales: ComparisonService.compare(TaxMath.toNumber(curNetSales), TaxMath.toNumber(prevNetSales), 'REAL_TIME', curTotalOrders),
+      netSales: {
+        ...ComparisonService.compare(TaxMath.toNumber(curNetSales), TaxMath.toNumber(prevNetSales), 'REAL_TIME', curTotalOrders),
+        currentValueExact: curNetSales.toFixed(2),
+        previousValueExact: prevNetSales.toFixed(2),
+      },
       totalOrders: ComparisonService.compare(curTotalOrders, prevTotalOrders, 'REAL_TIME', curTotalOrders),
       completedOrders: ComparisonService.compare(curCompleted, prevCompleted, 'REAL_TIME', curCompleted),
       cancelledOrders: ComparisonService.compare(curCancelled, prevCancelled, 'REAL_TIME', curCancelled),
@@ -189,7 +185,11 @@ export class KPIService {
         TaxMath.toNumber(completedSettlements._sum.netSettlementAmount),
         'REAL_TIME'
       ),
-      refundAmount: ComparisonService.compare(TaxMath.toNumber(curRefundAmount), TaxMath.toNumber(prevRefundAmount), 'REAL_TIME', curRefunded),
+      refundAmount: {
+        ...ComparisonService.compare(TaxMath.toNumber(curRefundAmount), TaxMath.toNumber(prevRefundAmount), 'REAL_TIME', curRefunded),
+        currentValueExact: curRefundAmount.toFixed(2),
+        previousValueExact: prevRefundAmount.toFixed(2),
+      },
       taxAmount: ComparisonService.compare(TaxMath.toNumber(curTax), TaxMath.toNumber(prevTax), 'REAL_TIME', curTotalOrders),
       currency: 'YER',
       freshness: 'REAL_TIME',
@@ -206,10 +206,10 @@ export class KPIService {
       prevOrdersAgg,
       curCompletedOrders,
       prevCompletedOrders,
-      curCancelledOrders,
-      prevCancelledOrders,
-      curRefundAgg,
-      prevRefundAgg,
+      curCancelledOrdersAgg,
+      prevCancelledOrdersAgg,
+      curRefund,
+      prevRefund,
       curSellersCount,
       prevSellersCount,
       activeProductsCount,
@@ -246,7 +246,7 @@ export class KPIService {
           createdAt: { gte: range.previousStartDate, lte: range.previousEndDate },
         },
       }),
-      prisma.order.count({
+      prisma.order.aggregate({
         where: {
           status: {
             in: [
@@ -258,8 +258,10 @@ export class KPIService {
           },
           createdAt: { gte: range.startDate, lte: range.endDate },
         },
+        _sum: { total: true },
+        _count: { id: true },
       }),
-      prisma.order.count({
+      prisma.order.aggregate({
         where: {
           status: {
             in: [
@@ -271,20 +273,16 @@ export class KPIService {
           },
           createdAt: { gte: range.previousStartDate, lte: range.previousEndDate },
         },
+        _sum: { total: true },
+        _count: { id: true },
       }),
-      prisma.refundRequest.aggregate({
-        where: {
-          status: 'REFUNDED' as any,
-          resolvedAt: { gte: range.startDate, lte: range.endDate },
-        },
-        _sum: { approvedAmount: true },
+      RefundMetricsService.getCompletedRefundAmount({
+        startDate: range.startDate,
+        endDate: range.endDate,
       }),
-      prisma.refundRequest.aggregate({
-        where: {
-          status: 'REFUNDED' as any,
-          resolvedAt: { gte: range.previousStartDate, lte: range.previousEndDate },
-        },
-        _sum: { approvedAmount: true },
+      RefundMetricsService.getCompletedRefundAmount({
+        startDate: range.previousStartDate,
+        endDate: range.previousEndDate,
       }),
       prisma.seller.count({ where: { status: 'ACTIVE' } }),
       prisma.seller.count({ where: { status: 'ACTIVE', createdAt: { lte: range.previousEndDate } } }),
@@ -319,11 +317,13 @@ export class KPIService {
 
     const curGmv = TaxMath.toDecimal(curOrdersAgg._sum.total);
     const prevGmv = TaxMath.toDecimal(prevOrdersAgg._sum.total);
-    const curRefund = TaxMath.toDecimal(curRefundAgg._sum.approvedAmount);
-    const prevRefund = TaxMath.toDecimal(prevRefundAgg._sum.approvedAmount);
+    const curCancelledAmount = TaxMath.toDecimal(curCancelledOrdersAgg._sum.total);
+    const prevCancelledAmount = TaxMath.toDecimal(prevCancelledOrdersAgg._sum.total);
     const curNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(curGmv, curRefund));
     const prevNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(prevGmv, prevRefund));
 
+    const curCancelledOrders = curCancelledOrdersAgg._count.id || 0;
+    const prevCancelledOrders = prevCancelledOrdersAgg._count.id || 0;
     const curOrdersCount = curOrdersAgg._count.id || 0;
     const prevOrdersCount = prevOrdersAgg._count.id || 0;
     const curAov = TaxMath.toNumber(curOrdersAgg._avg.total);
@@ -341,11 +341,24 @@ export class KPIService {
         currentValueExact: curGmv.toFixed(2),
         previousValueExact: prevGmv.toFixed(2),
       },
-      netSales: ComparisonService.compare(TaxMath.toNumber(curNetSales), TaxMath.toNumber(prevNetSales), 'REAL_TIME', curOrdersCount),
+      netSales: {
+        ...ComparisonService.compare(TaxMath.toNumber(curNetSales), TaxMath.toNumber(prevNetSales), 'REAL_TIME', curOrdersCount),
+        currentValueExact: curNetSales.toFixed(2),
+        previousValueExact: prevNetSales.toFixed(2),
+      },
       totalOrders: ComparisonService.compare(curOrdersCount, prevOrdersCount, 'REAL_TIME', curOrdersCount),
       completedOrders: ComparisonService.compare(curCompletedOrders, prevCompletedOrders, 'REAL_TIME', curCompletedOrders),
       cancelledOrders: ComparisonService.compare(curCancelledOrders, prevCancelledOrders, 'REAL_TIME', curCancelledOrders),
-      refundAmount: ComparisonService.compare(TaxMath.toNumber(curRefund), TaxMath.toNumber(prevRefund), 'REAL_TIME'),
+      cancelledAmount: {
+        ...ComparisonService.compare(TaxMath.toNumber(curCancelledAmount), TaxMath.toNumber(prevCancelledAmount), 'REAL_TIME', curCancelledOrders),
+        currentValueExact: curCancelledAmount.toFixed(2),
+        previousValueExact: prevCancelledAmount.toFixed(2),
+      },
+      refundAmount: {
+        ...ComparisonService.compare(TaxMath.toNumber(curRefund), TaxMath.toNumber(prevRefund), 'REAL_TIME'),
+        currentValueExact: curRefund.toFixed(2),
+        previousValueExact: prevRefund.toFixed(2),
+      },
       activeSellersCount: ComparisonService.compare(curSellersCount, prevSellersCount, 'NEAR_REAL_TIME', curSellersCount),
       activeProductsCount: ComparisonService.compare(activeProductsCount, activeProductsCount, 'NEAR_REAL_TIME', activeProductsCount),
       activeCustomersCount: ComparisonService.compare(curCustomersCount, prevCustomersCount, 'NEAR_REAL_TIME', curCustomersCount),

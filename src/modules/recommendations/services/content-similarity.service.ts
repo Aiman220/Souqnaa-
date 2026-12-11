@@ -1,5 +1,11 @@
 import { prisma } from '../../../database/prisma';
 import { redisService } from '../../../database/redis';
+import { TaxMath } from '../../tax/tax.math';
+import {
+  buildActiveProductWhere,
+  isProductAvailable,
+  RECOMMENDATION_PRODUCT_INCLUDE,
+} from '../utils/product-availability.util';
 
 export class ContentSimilarityService {
   /**
@@ -52,10 +58,16 @@ export class ContentSimilarityService {
     priceScore: number;
     textScore: number;
   } {
-    // 1. Category Similarity (0.35)
+    // 1. Category & Parent Category Similarity
     let categoryScore = 0;
     if (p1.categoryId && p2.categoryId && p1.categoryId === p2.categoryId) {
       categoryScore = 1.0;
+    } else if (
+      p1.category?.parentId &&
+      p2.category?.parentId &&
+      p1.category.parentId === p2.category.parentId
+    ) {
+      categoryScore = 0.55; // Sibling subcategory
     }
 
     // 2. Brand Similarity (0.20)
@@ -64,9 +76,11 @@ export class ContentSimilarityService {
       brandScore = 1.0;
     }
 
-    // 3. Price Similarity (0.15)
-    const maxPrice = Math.max(p1.price, p2.price);
-    const priceDiff = Math.abs(p1.price - p2.price);
+    // 3. Price Similarity (0.15) - Safely convert Prisma Decimals to numbers
+    const price1 = TaxMath.toNumber(p1.price);
+    const price2 = TaxMath.toNumber(p2.price);
+    const maxPrice = Math.max(price1, price2);
+    const priceDiff = Math.abs(price1 - price2);
     const priceScore = maxPrice > 0 ? Math.max(0, 1 - priceDiff / maxPrice) : 1;
 
     // 4. Text Similarity (0.20)
@@ -84,11 +98,11 @@ export class ContentSimilarityService {
 
     // Weighted composite score
     const totalScore =
-      categoryScore * 0.35 +
-      brandScore * 0.20 +
+      categoryScore * 0.38 +
+      brandScore * 0.17 +
       priceScore * 0.15 +
-      textScore * 0.20 +
-      (p1.storeId === p2.storeId ? 0.10 : 0.0);
+      textScore * 0.25 +
+      (p1.storeId && p2.storeId && p1.storeId === p2.storeId ? 0.05 : 0.0);
 
     return {
       totalScore: Math.min(1.0, totalScore),
@@ -101,42 +115,48 @@ export class ContentSimilarityService {
 
   /**
    * Find similar products for a given productId.
-   * Excludes: current product, out of stock, deleted, blocked.
+   * Excludes: current product, out of stock, suspended, inactive stores.
+   * Never pads with unrelated cross-category items.
    */
   async getSimilarProducts(productId: string, limit = 20): Promise<any[]> {
-    const cacheKey = `recommendations:product:similar:${productId}:${limit}`;
+    const cacheKey = `recommendations:product:similar:${productId}:${limit}:v2`;
     const cached = await redisService.getJson<any[]>(cacheKey);
     if (cached && Array.isArray(cached) && cached.length > 0) {
       return cached;
     }
 
+    const targetProduct = await prisma.product.findUnique({
+      where: { id: productId },
+      include: { attributes: true, category: true },
+    });
+
+    if (!targetProduct) return [];
+
+    const activeWhere = buildActiveProductWhere();
+
     // First check precomputed ProductSimilarity table
     const precomputed = await prisma.productSimilarity.findMany({
       where: {
         productId,
-        similarProduct: {
-          isActive: true,
-          isSuspended: false,
-          inventory: { quantity: { gt: 0 } },
-        },
+        similarProduct: activeWhere,
       },
       include: {
         similarProduct: {
-          include: {
-            store: true,
-            category: true,
-            images: true,
-            inventory: true,
-            ratingSummary: true,
-          },
+          include: RECOMMENDATION_PRODUCT_INCLUDE,
         },
       },
       orderBy: { similarityScore: 'desc' },
-      take: limit,
+      take: limit * 2,
     });
 
-    if (precomputed.length >= Math.min(limit, 5)) {
-      const results = precomputed.map((p) => ({
+    const validPrecomputed = precomputed.filter(
+      (p) =>
+        p.similarProduct.categoryId === targetProduct.categoryId &&
+        isProductAvailable(p.similarProduct) &&
+        this.hasMeaningfulSimilarity(targetProduct, p.similarProduct)
+    );
+    if (validPrecomputed.length >= Math.min(limit, 5)) {
+      const results = validPrecomputed.slice(0, limit).map((p) => ({
         ...p.similarProduct,
         similarityScore: p.similarityScore,
         explanation: {
@@ -145,48 +165,35 @@ export class ContentSimilarityService {
           sourceType: 'CONTENT_SIMILARITY',
         },
       }));
-      await redisService.setJson(cacheKey, results, 86400); // 24 hours
+      await redisService.setJson(cacheKey, results, 3600); // 1 hour
       return results;
     }
 
     // Dynamic on-demand calculation from catalog
-    const targetProduct = await prisma.product.findUnique({
-      where: { id: productId },
-      include: { attributes: true },
-    });
-
-    if (!targetProduct) return [];
-
-    // Candidate selection: fetch products from same category or same brand
-    const orConditions: any[] = [{ categoryId: targetProduct.categoryId }];
-    if (targetProduct.brandId) {
-      orConditions.push({ brandId: targetProduct.brandId });
-    }
-
+    // Similar products must belong to the same leaf category. A shared parent
+    // category (for example, apparel) is too broad to guarantee relevance.
     const candidates = await prisma.product.findMany({
       where: {
+        ...activeWhere,
         id: { not: productId },
-        isActive: true,
-        isSuspended: false,
-        inventory: { quantity: { gt: 0 } },
-        OR: orConditions,
+        categoryId: targetProduct.categoryId,
       },
-      include: {
-        store: true,
-        category: true,
-        images: true,
-        inventory: true,
-        ratingSummary: true,
-      },
-      take: 60,
+      include: RECOMMENDATION_PRODUCT_INCLUDE,
+      orderBy: [{ soldCount: 'desc' }, { rating: 'desc' }],
+      take: 120,
     });
 
-    const scored = candidates
+    const filteredCandidates = candidates.filter((c) => isProductAvailable(c));
+
+    const scored = filteredCandidates
       .map((cand) => {
         const sim = this.computeProductSimilarityScore(targetProduct, cand);
         return {
           ...cand,
           similarityScore: sim.totalScore,
+          _categoryScore: sim.categoryScore,
+          _brandScore: sim.brandScore,
+          _textScore: sim.textScore,
           explanation: {
             reason: 'Similar to item you viewed',
             reasonAr: 'منتج مشابه لما شاهدته',
@@ -194,12 +201,21 @@ export class ContentSimilarityService {
           },
         };
       })
-      .filter((c) => c.similarityScore > 0.15)
+      .filter(
+        (c) =>
+          c._categoryScore === 1 &&
+          (c._brandScore === 1 || c._textScore >= 0.12)
+      )
       .sort((a, b) => b.similarityScore - a.similarityScore)
       .slice(0, limit);
 
-    await redisService.setJson(cacheKey, scored, 3600); // 1 hour
+    await redisService.setJson(cacheKey, scored, 1800); // 30 min
     return scored;
+  }
+
+  private hasMeaningfulSimilarity(p1: any, p2: any): boolean {
+    const score = this.computeProductSimilarityScore(p1, p2);
+    return score.categoryScore === 1 && (score.brandScore === 1 || score.textScore >= 0.12);
   }
 }
 

@@ -4,7 +4,7 @@ import { CandidateProduct, RecommendationContext } from '../types/recommendation
 import { featureStoreService } from './feature-store.service';
 import { contentSimilarityService } from './content-similarity.service';
 import { associationRulesService } from './association-rules.service';
-import { recommendationConfigManager } from '../config/recommendation.config';
+import { buildActiveProductWhere } from '../utils/product-availability.util';
 
 export class CandidateGeneratorService {
   /**
@@ -12,6 +12,21 @@ export class CandidateGeneratorService {
    * Gathers up to ~500 candidate products across multiple independent channels.
    */
   async generateCandidates(context: RecommendationContext, targetPoolSize = 500): Promise<CandidateProduct[]> {
+    if (context.serviceableStoreIds !== undefined && context.serviceableStoreIds.length === 0) {
+      return [];
+    }
+
+    // Fetch userProfile ONCE if not already attached
+    let enrichedContext = context;
+    if (context.userProfile === undefined && (context.userId || context.sessionId)) {
+      const profile = await featureStoreService.buildUserProfile(
+        context.userId,
+        context.sessionId,
+        { forceRefresh: context.forceRefresh }
+      );
+      enrichedContext = { ...context, userProfile: profile };
+    }
+
     const candidateMap = new Map<string, CandidateProduct>();
 
     const addCandidate = (cand: CandidateProduct) => {
@@ -32,14 +47,22 @@ export class CandidateGeneratorService {
       freshnessCandidates,
       cartFbtCandidates,
     ] = await Promise.all([
-      this.getPersonalHistoryCandidates(context),
-      this.getTrendingCandidates(60),
-      this.getPopularCandidates(80),
-      this.getCategoryAffinityCandidates(context, 80),
-      this.getSellerAffinityCandidates(context, 50),
-      this.getCampaignCandidates(40),
-      this.getNewArrivalCandidates(50),
-      this.getCartAndWishlistComplementaryCandidates(context, 40),
+      this.getPersonalHistoryCandidates(enrichedContext),
+      this.getTrendingCandidates(60, {
+        forceRefresh: context.forceRefresh,
+        serviceableStoreIds: context.serviceableStoreIds,
+        cityId: context.cityId,
+      }),
+      this.getPopularCandidates(80, {
+        forceRefresh: context.forceRefresh,
+        serviceableStoreIds: context.serviceableStoreIds,
+        cityId: context.cityId,
+      }),
+      this.getCategoryAffinityCandidates(enrichedContext, 80),
+      this.getSellerAffinityCandidates(enrichedContext, 50),
+      this.getCampaignCandidates(40, context.serviceableStoreIds),
+      this.getNewArrivalCandidates(50, context.serviceableStoreIds),
+      this.getCartAndWishlistComplementaryCandidates(enrichedContext, 40),
     ]);
 
     personalCandidates.forEach(addCandidate);
@@ -61,12 +84,14 @@ export class CandidateGeneratorService {
     const candidates: CandidateProduct[] = [];
     const { userId, sessionId } = context;
 
-    // Check user profile for recent interactions
     let recentProductIds: string[] = [];
     if (context.recentViewedIds && context.recentViewedIds.length > 0) {
       recentProductIds = context.recentViewedIds;
     } else {
-      const profile = await featureStoreService.buildUserProfile(userId, sessionId);
+      const profile =
+        context.userProfile !== undefined
+          ? context.userProfile
+          : await featureStoreService.buildUserProfile(userId, sessionId);
       if (profile && profile.recentProductIds) {
         try {
           recentProductIds = JSON.parse(profile.recentProductIds);
@@ -74,18 +99,30 @@ export class CandidateGeneratorService {
       }
     }
 
-    // For each recent product, pull similar candidates
-    for (const pid of recentProductIds.slice(0, 5)) {
-      const similar = await contentSimilarityService.getSimilarProducts(pid, 8);
-      similar.forEach((p, idx) => {
+    if (recentProductIds.length === 0) return [];
+
+    // Fetch similar candidates in parallel for top 4 viewed items
+    const seedIds = recentProductIds.slice(0, 4);
+    const storeIdSet = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
+    const similarBatches = await Promise.all(
+      seedIds.map((pid) => contentSimilarityService.getSimilarProducts(pid, 8).catch(() => []))
+    );
+
+    similarBatches.forEach((similar, seedIdx) => {
+      const pid = seedIds[seedIdx];
+      similar.forEach((p: any, idx: number) => {
+        if (storeIdSet) {
+          const sId = p.storeId || p.store?.id;
+          if (!sId || !storeIdSet.has(sId)) return;
+        }
         candidates.push({
           productId: p.id,
           source: 'SIMILAR',
-          rawScore: 0.9 - idx * 0.05,
+          rawScore: Math.max(0.2, 0.9 - idx * 0.05),
           sourceMetadata: { sourceProductId: pid },
         });
       });
-    }
+    });
 
     return candidates;
   }
@@ -93,66 +130,94 @@ export class CandidateGeneratorService {
   /**
    * Candidate Channel: Trending Products (Recent acceleration)
    */
-  async getTrendingCandidates(limit = 60): Promise<CandidateProduct[]> {
-    const cacheKey = `recommendations:trending:candidates:${limit}`;
-    const cached = await redisService.getJson<CandidateProduct[]>(cacheKey);
-    if (cached) return cached;
+  async getTrendingCandidates(
+    limit = 60,
+    options?: { forceRefresh?: boolean; serviceableStoreIds?: string[]; cityId?: string }
+  ): Promise<CandidateProduct[]> {
+    if (options?.serviceableStoreIds !== undefined && options.serviceableStoreIds.length === 0) {
+      return [];
+    }
 
-    // Fetch from ProductFeature trendingScore
+    const cityKey = options?.cityId || (options?.serviceableStoreIds ? 'filtered' : 'all');
+    const cacheKey = `recommendations:trending:candidates:${limit}:${cityKey}`;
+    if (!options?.forceRefresh && !options?.serviceableStoreIds) {
+      const cached = await redisService.getJson<CandidateProduct[]>(cacheKey);
+      if (cached) return cached;
+    }
+
+    const activeProductWhere = buildActiveProductWhere(options?.serviceableStoreIds);
+
+    // Fetch from ProductFeature trendingScore joined to active/in-stock products
     const features = await prisma.productFeature.findMany({
       where: {
         isActive: true,
         stock: { gt: 0 },
+        product: activeProductWhere,
       },
-      orderBy: { trendingScore: 'desc' },
+      orderBy: [{ trendingScore: 'desc' }, { freshnessScore: 'desc' }],
       take: limit,
       select: { productId: true, trendingScore: true },
     });
 
-    let candidates: CandidateProduct[] = [];
-    if (features.length > 0) {
-      candidates = features.map((f, idx) => ({
-        productId: f.productId,
-        source: 'TRENDING' as const,
-        rawScore: Math.max(0.5, 1.0 - idx * 0.01),
-      }));
-    } else {
-      // Fallback to recent products
+    let candidates: CandidateProduct[] = features.map((f, idx) => ({
+      productId: f.productId,
+      source: 'TRENDING' as const,
+      rawScore: Math.max(0.5, 1.0 - idx * 0.01),
+    }));
+
+    // Top-up with active sold/fresh products if ProductFeature hasn't populated enough items
+    if (candidates.length < Math.min(limit, 16)) {
+      const existingIds = candidates.map((c) => c.productId);
       const fallback = await prisma.product.findMany({
-        where: { isActive: true, isSuspended: false, inventory: { quantity: { gt: 0 } } },
-        orderBy: { soldCount: 'desc' },
-        take: limit,
+        where: {
+          ...activeProductWhere,
+          ...(existingIds.length > 0 ? { id: { notIn: existingIds } } : {}),
+        },
+        orderBy: [{ soldCount: 'desc' }, { createdAt: 'desc' }],
+        take: limit - candidates.length,
         select: { id: true },
       });
-      candidates = fallback.map((p, idx) => ({
-        productId: p.id,
-        source: 'TRENDING' as const,
-        rawScore: 0.8 - idx * 0.01,
-      }));
+      candidates.push(
+        ...fallback.map((p, idx) => ({
+          productId: p.id,
+          source: 'TRENDING' as const,
+          rawScore: Math.max(0.3, 0.8 - (candidates.length + idx) * 0.01),
+        }))
+      );
     }
 
-    await redisService.setJson(cacheKey, candidates, 1800); // 30 min
+    if (!options?.serviceableStoreIds) {
+      await redisService.setJson(cacheKey, candidates, 900); // 15 min
+    }
     return candidates;
   }
 
   /**
    * Candidate Channel: Popular Products (Long-term weighted engagement)
    */
-  async getPopularCandidates(limit = 80): Promise<CandidateProduct[]> {
-    const cacheKey = `recommendations:popular:candidates:${limit}`;
-    const cached = await redisService.getJson<CandidateProduct[]>(cacheKey);
-    if (cached) return cached;
+  async getPopularCandidates(
+    limit = 80,
+    options?: { forceRefresh?: boolean; serviceableStoreIds?: string[]; cityId?: string }
+  ): Promise<CandidateProduct[]> {
+    if (options?.serviceableStoreIds !== undefined && options.serviceableStoreIds.length === 0) {
+      return [];
+    }
+
+    const cacheKey = `recommendations:popular:candidates:${limit}:all`;
+    if (!options?.forceRefresh && !options?.serviceableStoreIds) {
+      const cached = await redisService.getJson<CandidateProduct[]>(cacheKey);
+      if (cached) return cached;
+    }
+
+    const activeWhere = buildActiveProductWhere(options?.serviceableStoreIds);
 
     const products = await prisma.product.findMany({
-      where: {
-        isActive: true,
-        isSuspended: false,
-        inventory: { quantity: { gt: 0 } },
-      },
+      where: activeWhere,
       orderBy: [
         { soldCount: 'desc' },
         { rating: 'desc' },
         { reviewCount: 'desc' },
+        { createdAt: 'desc' },
       ],
       take: limit,
       select: { id: true, soldCount: true, rating: true },
@@ -164,7 +229,9 @@ export class CandidateGeneratorService {
       rawScore: Math.max(0.3, 1.0 - idx * 0.01),
     }));
 
-    await redisService.setJson(cacheKey, candidates, 7200); // 2 hours
+    if (!options?.serviceableStoreIds) {
+      await redisService.setJson(cacheKey, candidates, 1800); // 30 min
+    }
     return candidates;
   }
 
@@ -173,7 +240,10 @@ export class CandidateGeneratorService {
    */
   private async getCategoryAffinityCandidates(context: RecommendationContext, limit = 80): Promise<CandidateProduct[]> {
     const { userId, sessionId } = context;
-    const profile = await featureStoreService.buildUserProfile(userId, sessionId);
+    const profile =
+      context.userProfile !== undefined
+        ? context.userProfile
+        : await featureStoreService.buildUserProfile(userId, sessionId);
     if (!profile || !profile.favoriteCategories) return [];
 
     let favoriteCategories: Array<{ categoryId: string; score: number }> = [];
@@ -186,15 +256,14 @@ export class CandidateGeneratorService {
     if (favoriteCategories.length === 0) return [];
 
     const topCategoryIds = favoriteCategories.slice(0, 3).map((c) => c.categoryId);
+    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds);
 
     const products = await prisma.product.findMany({
       where: {
+        ...activeWhere,
         categoryId: { in: topCategoryIds },
-        isActive: true,
-        isSuspended: false,
-        inventory: { quantity: { gt: 0 } },
       },
-      orderBy: { soldCount: 'desc' },
+      orderBy: [{ soldCount: 'desc' }, { createdAt: 'desc' }],
       take: limit,
       select: { id: true, categoryId: true },
     });
@@ -202,7 +271,7 @@ export class CandidateGeneratorService {
     return products.map((p, idx) => ({
       productId: p.id,
       source: 'CATEGORY' as const,
-      rawScore: 0.85 - idx * 0.005,
+      rawScore: Math.max(0.3, 0.88 - idx * 0.005),
       sourceMetadata: { categoryId: p.categoryId },
     }));
   }
@@ -212,7 +281,10 @@ export class CandidateGeneratorService {
    */
   private async getSellerAffinityCandidates(context: RecommendationContext, limit = 50): Promise<CandidateProduct[]> {
     const { userId, sessionId } = context;
-    const profile = await featureStoreService.buildUserProfile(userId, sessionId);
+    const profile =
+      context.userProfile !== undefined
+        ? context.userProfile
+        : await featureStoreService.buildUserProfile(userId, sessionId);
     if (!profile || !profile.favoriteSellers) return [];
 
     let favoriteSellers: Array<{ sellerId: string; score: number }> = [];
@@ -225,15 +297,17 @@ export class CandidateGeneratorService {
     if (favoriteSellers.length === 0) return [];
 
     const topSellerIds = favoriteSellers.slice(0, 3).map((s) => s.sellerId);
+    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds);
 
     const products = await prisma.product.findMany({
       where: {
-        store: { sellerId: { in: topSellerIds } },
-        isActive: true,
-        isSuspended: false,
-        inventory: { quantity: { gt: 0 } },
+        ...activeWhere,
+        store: {
+          ...activeWhere.store,
+          sellerId: { in: topSellerIds },
+        },
       },
-      orderBy: { soldCount: 'desc' },
+      orderBy: [{ soldCount: 'desc' }, { createdAt: 'desc' }],
       take: limit,
       select: { id: true, store: { select: { sellerId: true } } },
     });
@@ -241,7 +315,7 @@ export class CandidateGeneratorService {
     return products.map((p, idx) => ({
       productId: p.id,
       source: 'SELLER' as const,
-      rawScore: 0.8 - idx * 0.01,
+      rawScore: Math.max(0.3, 0.8 - idx * 0.01),
       sourceMetadata: { sellerId: p.store.sellerId },
     }));
   }
@@ -249,9 +323,10 @@ export class CandidateGeneratorService {
   /**
    * Candidate Channel: Active Campaigns & Flash Sales
    */
-  private async getCampaignCandidates(limit = 40): Promise<CandidateProduct[]> {
+  private async getCampaignCandidates(limit = 40, serviceableStoreIds?: string[]): Promise<CandidateProduct[]> {
     const now = new Date();
-    // Flash sale items active right now
+    const activeProductWhere = buildActiveProductWhere(serviceableStoreIds);
+
     const flashItems = await prisma.flashSaleItem.findMany({
       where: {
         status: 'ACTIVE',
@@ -260,10 +335,7 @@ export class CandidateGeneratorService {
           startAt: { lte: now },
           endAt: { gte: now },
         },
-        product: {
-          isActive: true,
-          isSuspended: false,
-        },
+        product: activeProductWhere,
       },
       take: limit,
       select: { productId: true, flashSalePrice: true, discountValue: true },
@@ -272,7 +344,7 @@ export class CandidateGeneratorService {
     return flashItems.map((fi, idx) => ({
       productId: fi.productId,
       source: 'CAMPAIGN' as const,
-      rawScore: 0.95 - idx * 0.01,
+      rawScore: Math.max(0.4, 0.95 - idx * 0.01),
       sourceMetadata: { isFlashSale: true },
     }));
   }
@@ -280,13 +352,11 @@ export class CandidateGeneratorService {
   /**
    * Candidate Channel: New Arrivals
    */
-  private async getNewArrivalCandidates(limit = 50): Promise<CandidateProduct[]> {
+  private async getNewArrivalCandidates(limit = 50, serviceableStoreIds?: string[]): Promise<CandidateProduct[]> {
+    const activeWhere = buildActiveProductWhere(serviceableStoreIds);
+
     const products = await prisma.product.findMany({
-      where: {
-        isActive: true,
-        isSuspended: false,
-        inventory: { quantity: { gt: 0 } },
-      },
+      where: activeWhere,
       orderBy: { createdAt: 'desc' },
       take: limit,
       select: { id: true },
@@ -295,14 +365,17 @@ export class CandidateGeneratorService {
     return products.map((p, idx) => ({
       productId: p.id,
       source: 'NEW_ARRIVALS' as const,
-      rawScore: 0.75 - idx * 0.01,
+      rawScore: Math.max(0.3, 0.78 - idx * 0.01),
     }));
   }
 
   /**
    * Candidate Channel: Cart and Wishlist Complementary / FBT
    */
-  private async getCartAndWishlistComplementaryCandidates(context: RecommendationContext, limit = 40): Promise<CandidateProduct[]> {
+  private async getCartAndWishlistComplementaryCandidates(
+    context: RecommendationContext,
+    limit = 40
+  ): Promise<CandidateProduct[]> {
     const candidates: CandidateProduct[] = [];
     const sourceIds: string[] = [];
 
@@ -313,19 +386,34 @@ export class CandidateGeneratorService {
       sourceIds.push(...context.wishlistProductIds.slice(0, 3));
     }
 
-    for (const pid of sourceIds.slice(0, 4)) {
-      const fbt = await associationRulesService.getFrequentlyBoughtTogether(pid, 5);
-      fbt.forEach((p, idx) => {
+    if (sourceIds.length === 0) return [];
+
+    const seedIds = sourceIds.slice(0, 4);
+    const cartSet = new Set(context.cartProductIds || []);
+    const storeIdSet = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
+
+    const batches = await Promise.all(
+      seedIds.map((pid) => associationRulesService.getFrequentlyBoughtTogether(pid, 5).catch(() => []))
+    );
+
+    batches.forEach((fbt, seedIdx) => {
+      const pid = seedIds[seedIdx];
+      fbt.forEach((p: any, idx: number) => {
+        if (cartSet.has(p.id)) return;
+        if (storeIdSet) {
+          const sId = p.storeId || p.store?.id;
+          if (!sId || !storeIdSet.has(sId)) return;
+        }
         candidates.push({
           productId: p.id,
           source: 'FBT' as const,
-          rawScore: 0.85 - idx * 0.05,
+          rawScore: Math.max(0.3, 0.85 - idx * 0.05),
           sourceMetadata: { sourceProductId: pid },
         });
       });
-    }
+    });
 
-    return candidates;
+    return candidates.slice(0, limit);
   }
 }
 

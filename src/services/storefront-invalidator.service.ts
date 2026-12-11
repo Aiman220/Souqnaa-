@@ -114,30 +114,46 @@ export class StorefrontInvalidatorService {
     if (storeId) this.invalidateStore(storeId, storeSlug);
     if (categoryId) this.invalidateCategory(categoryId);
 
-    // 2. Invalidate Redis Caches
+    // 2. Invalidate Redis Caches (Home, Recommendations, Search, Storefront)
     try {
       const { redis } = await import('../database/redis');
       await Promise.allSettled([
         redis.delPattern('cache:home:feed*'),
         redis.delPattern('recommendations:home:*'),
+        redis.delPattern('recommendations:trending:*'),
+        redis.delPattern('recommendations:popular:*'),
+        redis.delPattern('recommendations:user:*'),
+        redis.delPattern(`recommendations:product_page:${productId}*`),
+        redis.delPattern(`recommendations:product:*:${productId}:*`),
+        redis.delPattern('recommendations:product:similar:*'),
+        redis.delPattern('rec:*'),
         redis.del('search:catalog:vocab'),
         redis.delPattern('search:suggestions:*'),
         storeSlug ? redis.delPattern(`storefront:${storeSlug}*`) : Promise.resolve(),
         storeId ? redis.delPattern(`storefront:${storeId}*`) : Promise.resolve(),
-        redis.del(`recommendations:product_page:${productId}`),
-        redis.delPattern(`recommendations:product:*:${productId}:*`),
       ]);
     } catch (err: any) {
       console.warn('[StorefrontInvalidator] Redis invalidation error:', err?.message);
     }
 
-    // 3. Update Visual Search index if not deleted
+    // 3. Update Visual Search index and Recommendation ProductFeature store if not deleted
     if (!isDelete) {
       try {
         const { catalogVisualIndexService } = await import('../modules/search/visual/catalog-visual-index.service');
         catalogVisualIndexService.indexProduct(productId).catch((err) => {
           console.warn('[VisualIndex] Background product reindex error:', err);
         });
+      } catch (_) {}
+      try {
+        const { featureStoreService } = await import('../modules/recommendations/services/feature-store.service');
+        featureStoreService.syncProductFeatures(productId).catch((err) => {
+          console.warn('[RecommendationFeatureStore] Background product sync error:', err);
+        });
+      } catch (_) {}
+    } else {
+      try {
+        const { prisma } = await import('../database/prisma');
+        prisma.productFeature.deleteMany({ where: { productId } }).catch(() => {});
       } catch (_) {}
     }
 

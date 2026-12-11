@@ -30,6 +30,7 @@ import { notificationDispatcher } from '../notifications/services/notification-d
 import { NotificationEventFactory } from '../notifications/events/domain-events';
 import { redis } from '../../database/redis';
 import { AdminAnalyticsService } from '../analytics/services/admin-analytics.service';
+import { RefundMetricsService } from '../analytics/services/refund-metrics.service';
 import { AnalyticsPeriod } from '../analytics/types/analytics.types';
 import { config } from '../../config';
 
@@ -48,6 +49,7 @@ import { PREDEFINED_REJECTION_REASONS } from '../sellers/seller-verification.con
 import { resolveCustomerDepositApprovalAmount } from './deposit-approval.policy';
 import { SellerWithdrawalService } from '../withdrawals/seller-withdrawal.service';
 import { recommendationService } from '../recommendations/services/recommendation.service';
+import { StorefrontInvalidatorService } from '../../services/storefront-invalidator.service';
 import { CustomerCodEligibilityService } from '../payments/customer-cod-eligibility.service';
 import { broadcastCategoryUpdate } from '../categories/category.routes';
 import { parseNonNegativeMoney, parseYERAmount } from '../../utils/non-negative-money.util';
@@ -113,6 +115,8 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
       totalProducts,
       inactiveProducts,
       totalOrders,
+      totalCancelledOrdersResult,
+      totalRefundAmount,
       totalRevenueResult,
       totalCommissionResult,
       pendingDisputes,
@@ -138,6 +142,21 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
       prisma.product.count(),
       prisma.product.count({ where: { isActive: false } }),
       prisma.order.count(),
+      prisma.order.aggregate({
+        where: {
+          status: {
+            in: [
+              OrderStatus.CANCELLED_BY_CUSTOMER,
+              OrderStatus.CANCELLED_BY_SELLER,
+              OrderStatus.REJECTED_BY_SELLER,
+              OrderStatus.CANCELLED_BY_ADMIN,
+            ],
+          },
+        },
+        _sum: { total: true },
+        _count: { id: true },
+      }),
+      RefundMetricsService.getCompletedRefundAmount(),
       prisma.order.aggregate({ _sum: { total: true } }),
       prisma.sellerOrder.aggregate({ _sum: { commissionAmount: true } }),
       prisma.dispute.count({ where: { status: DisputeStatus.OPEN } }),
@@ -202,6 +221,9 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
         totalProducts,
         pendingProducts: inactiveProducts,
         totalOrders,
+        totalCancelledOrders: totalCancelledOrdersResult._count.id || 0,
+        totalCancelledAmountExact: TaxMath.toDecimal(totalCancelledOrdersResult._sum.total).toFixed(2),
+        totalRefundAmountExact: totalRefundAmount.toFixed(2),
         totalRevenue: totalRevenueResult._sum.total || 0,
         totalCommission: totalCommissionResult._sum.commissionAmount || 0,
         pendingDisputes,
@@ -1586,12 +1608,18 @@ router.post(['/products/reports/:id/resolve', '/product-reports/:id/resolve'], a
     });
 
     if (suspendProduct && report.productId) {
-      await prisma.product.update({
+      const suspendedProd = await prisma.product.update({
         where: { id: report.productId },
         data: { isActive: false, isSuspended: true },
+        select: { slug: true, storeId: true, categoryId: true },
       });
       await logAdminAction(req.user?.userId, 'PRODUCT_SUSPENDED_VIA_REPORT', 'products', { productId: report.productId, reportId: id, adminNote }, req);
-      recommendationService.invalidateProductCache(report.productId).catch(() => {});
+      StorefrontInvalidatorService.onProductMutation({
+        productId: report.productId,
+        slug: suspendedProd.slug,
+        storeId: suspendedProd.storeId,
+        categoryId: suspendedProd.categoryId,
+      }).catch(() => {});
     }
 
     await logAdminAction(req.user?.userId, 'PRODUCT_REPORT_RESOLVED', 'products', { id, adminNote, suspendProduct }, req);
@@ -1676,10 +1704,15 @@ router.post('/products/:id/approve', async (req: Request, res: Response, next: N
     const id = String(req.params.id);
     const product = await prisma.product.update({
       where: { id },
-      data: { isActive: true },
+      data: { isActive: true, isSuspended: false },
     });
     await logAdminAction(req.user?.userId, 'PRODUCT_APPROVED', 'products', { id }, req);
-    recommendationService.invalidateProductCache(id).catch(() => {});
+    StorefrontInvalidatorService.onProductMutation({
+      productId: id,
+      slug: product.slug,
+      storeId: product.storeId,
+      categoryId: product.categoryId,
+    }).catch(() => {});
     ResponseUtil.success(res, product, 'تم اعتماد وتفعيل نشر المنتج في السوق');
   } catch (error) {
     next(error);
@@ -1692,10 +1725,15 @@ router.post('/products/:id/suspend', async (req: Request, res: Response, next: N
     const { reason, reportType } = req.body;
     const product = await prisma.product.update({
       where: { id },
-      data: { isActive: false },
+      data: { isActive: false, isSuspended: true },
     });
     await logAdminAction(req.user?.userId, 'PRODUCT_SUSPENDED', 'products', { id, reason, reportType }, req);
-    recommendationService.invalidateProductCache(id).catch(() => {});
+    StorefrontInvalidatorService.onProductMutation({
+      productId: id,
+      slug: product.slug,
+      storeId: product.storeId,
+      categoryId: product.categoryId,
+    }).catch(() => {});
     ResponseUtil.success(res, product, 'تم إيقاف وحجب المنتج عن العرض لانتهاك السياسات أو البلاغات');
   } catch (error) {
     next(error);
@@ -1729,7 +1767,12 @@ router.put('/products/:id', async (req: Request, res: Response, next: NextFuncti
     ]);
 
     await logAdminAction(req.user?.userId, 'PRODUCT_UPDATED', 'products', { id, nameAr, price, stock }, req);
-    recommendationService.invalidateProductCache(id).catch(() => {});
+    StorefrontInvalidatorService.onProductMutation({
+      productId: id,
+      slug: updated.slug,
+      storeId: updated.storeId,
+      categoryId: updated.categoryId,
+    }).catch(() => {});
     ResponseUtil.success(res, { ...updated, stock: stock !== undefined ? Number(stock) : undefined }, 'تم تحديث بيانات المنتج بنجاح');
   } catch (error) {
     next(error);
@@ -1748,12 +1791,24 @@ router.delete('/products/:id', async (req: Request, res: Response, next: NextFun
     if (existing._count.orderItems > 0) {
       await prisma.product.update({ where: { id }, data: { isActive: false } });
       await logAdminAction(req.user?.userId, 'PRODUCT_SOFT_DELETED', 'products', { id, reason: 'Has order items' }, req);
-      recommendationService.invalidateProductCache(id).catch(() => {});
+      StorefrontInvalidatorService.onProductMutation({
+        productId: id,
+        slug: existing.slug,
+        storeId: existing.storeId,
+        categoryId: existing.categoryId,
+        isDelete: true,
+      }).catch(() => {});
       ResponseUtil.success(res, null, 'نظراً لوجود مبيعات سابقة للمنتج، تم حجب المنتج وأرشفته');
     } else {
       await prisma.product.delete({ where: { id } });
       await logAdminAction(req.user?.userId, 'PRODUCT_DELETED', 'products', { id }, req);
-      recommendationService.invalidateProductCache(id).catch(() => {});
+      StorefrontInvalidatorService.onProductMutation({
+        productId: id,
+        slug: existing.slug,
+        storeId: existing.storeId,
+        categoryId: existing.categoryId,
+        isDelete: true,
+      }).catch(() => {});
       ResponseUtil.success(res, null, 'تم حذف المنتج نهائياً من قاعدة البيانات');
     }
   } catch (error) {

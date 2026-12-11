@@ -114,6 +114,7 @@ async function main() {
   const fullName = process.env.BOOTSTRAP_ADMIN_NAME?.trim() || '';
   let firstName = process.env.BOOTSTRAP_ADMIN_FIRST_NAME?.trim() || (fullName ? fullName.split(' ')[0] : '');
   let lastName = process.env.BOOTSTRAP_ADMIN_LAST_NAME?.trim() || (fullName ? fullName.split(' ').slice(1).join(' ') : '');
+  const phone = process.env.BOOTSTRAP_ADMIN_PHONE?.trim() || undefined;
 
   // Interactive input if not provided via environment
   if (!email) {
@@ -150,6 +151,7 @@ async function main() {
       password,
       firstName,
       lastName,
+      phone,
       recoveryMode: isRecovery,
       recoveryKey: recoveryKey || undefined,
     });

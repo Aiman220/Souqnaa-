@@ -1,4 +1,4 @@
-import { Prisma } from '@prisma/client';
+import { OrderStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../../database/prisma';
 import {
   DateRange,
@@ -6,6 +6,7 @@ import {
   SalesBreakdownItem,
 } from '../types/analytics.types';
 import { TaxMath } from '../../tax/tax.math';
+import { RefundMetricsService } from './refund-metrics.service';
 
 export class SalesAnalyticsService {
   /**
@@ -43,6 +44,7 @@ export class SalesAnalyticsService {
       commission: Prisma.Decimal;
       tax: Prisma.Decimal;
       refunds: Prisma.Decimal;
+      cancelledAmount: Prisma.Decimal;
     }>();
 
     // Initialize all days in the range so the chart has continuous points
@@ -57,6 +59,7 @@ export class SalesAnalyticsService {
         commission: new Prisma.Decimal(0),
         tax: new Prisma.Decimal(0),
         refunds: new Prisma.Decimal(0),
+        cancelledAmount: new Prisma.Decimal(0),
       });
       currentIter.setDate(currentIter.getDate() + 1);
     }
@@ -71,6 +74,7 @@ export class SalesAnalyticsService {
         commission: new Prisma.Decimal(0),
         tax: new Prisma.Decimal(0),
         refunds: new Prisma.Decimal(0),
+        cancelledAmount: new Prisma.Decimal(0),
       };
 
       entry.grossSales = TaxMath.addExact(entry.grossSales, order.subtotal);
@@ -78,11 +82,61 @@ export class SalesAnalyticsService {
       entry.ordersCount += 1;
       entry.commission = TaxMath.addExact(entry.commission, order.commissionAmount);
       entry.tax = TaxMath.addExact(entry.tax, order.taxAmount);
-
       const units = order.items.reduce((sum, item) => sum + (item.quantity || 0), 0);
       entry.unitsSold += units;
 
       dayMap.set(dateKey, entry);
+    }
+
+    if (sellerId) {
+      const cancelledSellerOrders = await prisma.sellerOrder.findMany({
+        where: {
+          sellerId,
+          status: {
+            in: [
+              'CANCELLED_BY_CUSTOMER',
+              'CANCELLED_BY_SELLER',
+              'REJECTED_BY_SELLER',
+              'CANCELLED_BY_ADMIN',
+            ],
+          },
+          createdAt: { gte: range.startDate, lte: range.endDate },
+        },
+        select: { createdAt: true, subtotal: true },
+      });
+      for (const order of cancelledSellerOrders) {
+        const entry = dayMap.get(order.createdAt.toISOString().slice(0, 10));
+        if (entry) entry.cancelledAmount = TaxMath.addExact(entry.cancelledAmount, order.subtotal);
+      }
+    } else {
+      const cancelledOrders = await prisma.order.findMany({
+        where: {
+          status: {
+            in: [
+              OrderStatus.CANCELLED_BY_CUSTOMER,
+              OrderStatus.CANCELLED_BY_SELLER,
+              OrderStatus.REJECTED_BY_SELLER,
+              OrderStatus.CANCELLED_BY_ADMIN,
+            ],
+          },
+          createdAt: { gte: range.startDate, lte: range.endDate },
+        },
+        select: { createdAt: true, total: true },
+      });
+      for (const order of cancelledOrders) {
+        const entry = dayMap.get(order.createdAt.toISOString().slice(0, 10));
+        if (entry) entry.cancelledAmount = TaxMath.addExact(entry.cancelledAmount, order.total);
+      }
+    }
+
+    const refundsByDay = await RefundMetricsService.getCompletedRefundAmountsByDay({
+      startDate: range.startDate,
+      endDate: range.endDate,
+      sellerId,
+    });
+    for (const [date, entry] of dayMap.entries()) {
+      entry.refunds = refundsByDay.get(date) ?? new Prisma.Decimal(0);
+      dayMap.set(date, entry);
     }
 
     return Array.from(dayMap.entries()).map(([date, d]) => ({
@@ -96,6 +150,9 @@ export class SalesAnalyticsService {
       commission: TaxMath.toNumber(d.commission),
       tax: TaxMath.toNumber(d.tax),
       refunds: TaxMath.toNumber(d.refunds),
+      refundsExact: d.refunds.toFixed(2),
+      cancelledAmount: TaxMath.toNumber(d.cancelledAmount),
+      cancelledAmountExact: d.cancelledAmount.toFixed(2),
     }));
   }
 

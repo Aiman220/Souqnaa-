@@ -1744,17 +1744,20 @@ async function createSellerProduct(userId: string, body: any) {
     return await tx.product.findUnique({
       where: { id: created.id },
       include: {
+        store: { select: { id: true, name: true, slug: true, logo: true, sellerId: true, isActive: true, isVerified: true } },
         images: { orderBy: { sortOrder: 'asc' } },
         variants: true,
         inventory: true,
         category: true,
+        brand: true,
         attributes: true,
       },
     });
   });
 
   if (createdProduct) {
-    StorefrontInvalidatorService.onProductMutation({
+    await invalidateHomeFeedCache().catch(() => {});
+    await StorefrontInvalidatorService.onProductMutation({
       productId: createdProduct.id,
       slug: createdProduct.slug,
       storeId: store.id,
@@ -1965,6 +1968,7 @@ async function updateSellerProduct(userId: string, productId: string, body: any)
     return await tx.product.findUnique({
       where: { id: productId },
       include: {
+        store: { select: { id: true, name: true, slug: true, logo: true, sellerId: true, isActive: true, isVerified: true } },
         images: { orderBy: { sortOrder: 'asc' } },
         variants: true,
         inventory: true,
@@ -1977,8 +1981,8 @@ async function updateSellerProduct(userId: string, productId: string, body: any)
 
   if (updatedProduct) {
     const store = seller.stores.find((s) => s.id === updatedProduct.storeId) || seller.stores[0];
-    invalidateHomeFeedCache().catch(() => {});
-    StorefrontInvalidatorService.onProductMutation({
+    await invalidateHomeFeedCache().catch(() => {});
+    await StorefrontInvalidatorService.onProductMutation({
       productId: updatedProduct.id,
       slug: updatedProduct.slug,
       storeId: store?.id,
@@ -2031,7 +2035,8 @@ async function deleteSellerProduct(userId: string, productId: string) {
   await prisma.product.delete({ where: { id: productId } });
 
   const store = seller.stores.find((s) => s.id === product.storeId) || seller.stores[0];
-  StorefrontInvalidatorService.onProductMutation({
+  await invalidateHomeFeedCache().catch(() => {});
+  await StorefrontInvalidatorService.onProductMutation({
     productId: product.id,
     slug: product.slug,
     storeId: store?.id,

@@ -1,5 +1,10 @@
 import { prisma } from '../../../database/prisma';
 import { redisService } from '../../../database/redis';
+import {
+  buildActiveProductWhere,
+  isProductAvailable,
+  RECOMMENDATION_PRODUCT_INCLUDE,
+} from '../utils/product-availability.util';
 
 export class AssociationRulesService {
   /**
@@ -102,92 +107,52 @@ export class AssociationRulesService {
 
   /**
    * Get Frequently Bought Together recommendations for a given product.
+   * Returns only products with recorded order co-purchases.
    */
-  async getFrequentlyBoughtTogether(productId: string, limit = 5): Promise<any[]> {
-    const cacheKey = `recommendations:product:fbt:${productId}:${limit}`;
+  async getFrequentlyBoughtTogether(
+    productId: string,
+    limit = 5
+  ): Promise<any[]> {
+    const cacheKey = `recommendations:product:fbt:${productId}:${limit}:strict:v2`;
     const cached = await redisService.getJson<any[]>(cacheKey);
     if (cached && Array.isArray(cached) && cached.length > 0) {
       return cached;
     }
 
+    const activeWhere = buildActiveProductWhere();
+
     const associations = await prisma.productAssociation.findMany({
       where: {
         productId,
-        relatedProduct: {
-          isActive: true,
-          isSuspended: false,
-          inventory: { quantity: { gt: 0 } },
-        },
+        relatedProduct: activeWhere,
       },
       include: {
         relatedProduct: {
-          include: {
-            store: true,
-            category: true,
-            images: true,
-            inventory: true,
-            ratingSummary: true,
-          },
+          include: RECOMMENDATION_PRODUCT_INCLUDE,
         },
       },
       orderBy: { score: 'desc' },
-      take: limit,
+      take: limit * 2,
     });
 
-    if (associations.length > 0) {
-      const results = associations.map((a) => ({
+    const validAssociations = associations.filter((a) => isProductAvailable(a.relatedProduct));
+    if (validAssociations.length > 0) {
+      const results = validAssociations.slice(0, limit).map((a) => ({
         ...a.relatedProduct,
         fbtScore: a.score,
         confidence: a.confidence,
+        isExactAssociation: true,
         explanation: {
           reason: 'Frequently bought together with this product',
           reasonAr: 'غالباً ما يتم شراؤه معاً',
           sourceType: 'FREQUENTLY_BOUGHT_TOGETHER',
         },
       }));
-      await redisService.setJson(cacheKey, results, 86400);
+      await redisService.setJson(cacheKey, results, 3600);
       return results;
     }
 
-    // Fallback: If no direct co-occurrence, return complementary items from same category / accessories
-    const target = await prisma.product.findUnique({
-      where: { id: productId },
-      select: { categoryId: true, storeId: true, price: true },
-    });
-
-    if (!target) return [];
-
-    const fallbacks = await prisma.product.findMany({
-      where: {
-        id: { not: productId },
-        categoryId: target.categoryId,
-        isActive: true,
-        isSuspended: false,
-        inventory: { quantity: { gt: 0 } },
-      },
-      include: {
-        store: true,
-        category: true,
-        images: true,
-        inventory: true,
-        ratingSummary: true,
-      },
-      orderBy: { soldCount: 'desc' },
-      take: limit,
-    });
-
-    const results = fallbacks.map((f) => ({
-      ...f,
-      fbtScore: 0.5,
-      explanation: {
-        reason: 'Customers who viewed this also bought',
-        reasonAr: 'العملاء الذين شاهدوا هذا اشتروا أيضاً',
-        sourceType: 'COMPLEMENTARY_FALLBACK',
-      },
-    }));
-
-    await redisService.setJson(cacheKey, results, 3600);
-    return results;
+    return [];
   }
 }
 

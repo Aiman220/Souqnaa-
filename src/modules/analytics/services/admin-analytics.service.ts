@@ -333,7 +333,7 @@ export class AdminAnalyticsService {
               ? ['المتجر', 'التاجر', 'إجمالي المبيعات', 'العمولة المستحقة', 'الرصيد المعلق']
               : (type === 'leaderboard'
                   ? ['الترتيب', 'المتجر', 'المبيعات', 'الطلبات', 'الوحدات', 'نسبة الإلغاء', 'التقييم']
-                  : ['التاريخ', 'إجمالي المبيعات', 'صافي المبيعات', 'الطلبات', 'الوحدات المباعة'])),
+                  : ['التاريخ', 'إجمالي المبيعات', 'صافي المبيعات', 'الطلبات', 'الوحدات المباعة', 'قيمة الطلبات الملغاة', 'المبالغ المستردة'])),
         tableRows: type === 'products'
           ? (overview.topProducts || []).map((p: any) => [
               p.productId,
@@ -368,6 +368,8 @@ export class AdminAnalyticsService {
                       `${t.netSales || TaxMath.multiply(t.grossSales, 0.95)} ر.ي`,
                       t.ordersCount || t.orders,
                       t.unitsSold || 0,
+                      `${t.cancelledAmountExact || t.cancelledAmount || 0} ر.ي`,
+                      `${t.refundsExact || t.refunds || 0} ر.ي`,
                     ]))),
       });
     }
@@ -391,7 +393,7 @@ export class AdminAnalyticsService {
     }
 
     if (type === 'sales') {
-      const headers = ['التاريخ', 'إجمالي المبيعات (GMV)', 'صافي المبيعات', 'عدد الطلبات', 'الوحدات المباعة', 'متوسط قيمة الطلب (AOV)', 'العملة'];
+      const headers = ['التاريخ', 'إجمالي المبيعات (GMV)', 'صافي المبيعات', 'عدد الطلبات', 'الوحدات المباعة', 'متوسط قيمة الطلب (AOV)', 'قيمة الطلبات الملغاة', 'المبالغ المستردة', 'العملة'];
       const rows = overview.timeSeries.map((t: any) => [
         t.date,
         t.grossSales,
@@ -399,6 +401,8 @@ export class AdminAnalyticsService {
         t.ordersCount || t.orders,
         t.unitsSold || 0,
         t.aov || (t.ordersCount > 0 ? TaxMath.divide(t.grossSales, t.ordersCount) : 0),
+        t.cancelledAmountExact || t.cancelledAmount || 0,
+        t.refundsExact || t.refunds || 0,
         'YER',
       ]);
       return AnalyticsExportService.generateCsv(headers, rows);

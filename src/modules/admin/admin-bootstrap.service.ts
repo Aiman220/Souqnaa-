@@ -228,7 +228,7 @@ export class AdminBootstrapService {
       });
 
       return user;
-    });
+    }, { maxWait: 10000, timeout: 30000 });
 
     // 6. Revoke any previous sessions for security hygiene
     await AdminSessionService.revokeAllSessions(result.id);

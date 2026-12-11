@@ -49,12 +49,16 @@ export class EventCollectorService {
 
         accepted++;
 
-        // Cache invalidation for critical mutation events
+        // Cache invalidation for state-changing or browsing events so personalization stays fresh
         if (
           evt.eventType === RecommendationEventType.PURCHASE ||
           evt.eventType === RecommendationEventType.ORDER_COMPLETED ||
           evt.eventType === RecommendationEventType.ADD_TO_CART ||
-          evt.eventType === RecommendationEventType.ADD_TO_WISHLIST
+          evt.eventType === RecommendationEventType.REMOVE_FROM_CART ||
+          evt.eventType === RecommendationEventType.ADD_TO_WISHLIST ||
+          evt.eventType === RecommendationEventType.PRODUCT_VIEW ||
+          evt.eventType === RecommendationEventType.PRODUCT_CLICK ||
+          evt.eventType === RecommendationEventType.SEARCH_RESULT_CLICK
         ) {
           await this.invalidateUserPersonalizationCache(evt.userId, evt.sessionId);
         }
@@ -136,23 +140,29 @@ export class EventCollectorService {
    * Invalidates recommendation cache for user and session upon state change.
    */
   async invalidateUserPersonalizationCache(userId?: string | null, sessionId?: string | null): Promise<void> {
+    const tasks: Promise<any>[] = [];
     if (userId) {
-      await Promise.all([
-        redisService.del(`recommendations:home:user:${userId}`),
-        redisService.del(`recommendations:home:${userId}`),
-        redisService.del(`recommendations:user:${userId}`),
+      tasks.push(
+        redisService.delPattern(`recommendations:home:user:${userId}*`),
+        redisService.delPattern(`recommendations:home:${userId}*`),
+        redisService.delPattern(`recommendations:user:${userId}*`),
+        redisService.del(`recommendations:user_profile:u:${userId}`),
         redisService.del(`rec:home:${userId}`),
-        redisService.del(`rec:for_you:${userId}`),
-      ]);
+        redisService.del(`rec:for_you:${userId}`)
+      );
     }
     if (sessionId) {
-      await Promise.all([
-        redisService.del(`recommendations:home:session:${sessionId}`),
-        redisService.del(`recommendations:home:${sessionId}`),
-        redisService.del(`recommendations:user:${sessionId}`),
+      tasks.push(
+        redisService.delPattern(`recommendations:home:session:${sessionId}*`),
+        redisService.delPattern(`recommendations:home:${sessionId}*`),
+        redisService.delPattern(`recommendations:user:${sessionId}*`),
+        redisService.del(`recommendations:user_profile:s:${sessionId}`),
         redisService.del(`rec:home:${sessionId}`),
-        redisService.del(`rec:for_you:${sessionId}`),
-      ]);
+        redisService.del(`rec:for_you:${sessionId}`)
+      );
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
     }
   }
 }

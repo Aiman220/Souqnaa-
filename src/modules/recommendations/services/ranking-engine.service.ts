@@ -3,40 +3,53 @@ import { CandidateProduct, ScoredCandidate, RecommendationContext, Recommendatio
 import { recommendationConfigManager } from '../config/recommendation.config';
 import { featureStoreService } from './feature-store.service';
 import { TaxMath } from '../../tax/tax.math';
+import {
+  buildActiveProductWhere,
+  isProductAvailable,
+  RECOMMENDATION_PRODUCT_INCLUDE,
+} from '../utils/product-availability.util';
 
 export class RecommendationRankerV2 {
   /**
    * Stage 2: Multi-Signal Ranking with Min-Max Score Normalization
    */
-  async rankCandidates(candidates: CandidateProduct[], context: RecommendationContext): Promise<ScoredCandidate[]> {
+  async rankCandidates(
+    candidates: CandidateProduct[],
+    context: RecommendationContext,
+    prefetchedProductsMap?: Map<string, any>
+  ): Promise<ScoredCandidate[]> {
     if (!candidates || candidates.length === 0) return [];
+    if (context.serviceableStoreIds !== undefined && context.serviceableStoreIds.length === 0) {
+      return [];
+    }
 
     const productIds = Array.from(new Set(candidates.map((c) => c.productId)));
+    const storeIdSet = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
 
-    // Fetch full product models along with features, stores, categories
-    const products = await prisma.product.findMany({
-      where: {
-        id: { in: productIds },
-        isActive: true,
-        isSuspended: false,
-        inventory: { quantity: { gt: 0 } },
-      },
-      include: {
-        store: true,
-        category: true,
-        brand: true,
-        images: true,
-        inventory: true,
-        ratingSummary: true,
-        productFeature: true,
-      },
-    });
+    let products: any[];
+    if (prefetchedProductsMap) {
+      products = productIds
+        .map((id) => prefetchedProductsMap.get(id))
+        .filter((p) => isProductAvailable(p, storeIdSet));
+    } else {
+      const fetched = await prisma.product.findMany({
+        where: {
+          ...buildActiveProductWhere(context.serviceableStoreIds),
+          id: { in: productIds },
+        },
+        include: {
+          ...RECOMMENDATION_PRODUCT_INCLUDE,
+          productFeature: true,
+        },
+      });
+      products = fetched.filter((p) => isProductAvailable(p, storeIdSet));
+    }
 
-    const productMap = new Map<string, any>();
-    products.forEach((p) => productMap.set(p.id, p));
-
-    // Retrieve user recommendation profile
-    const profile = await featureStoreService.buildUserProfile(context.userId, context.sessionId);
+    // Retrieve user recommendation profile once (use preloaded profile if present)
+    const profile =
+      context.userProfile !== undefined
+        ? context.userProfile
+        : await featureStoreService.buildUserProfile(context.userId, context.sessionId);
     let userFavCategories: Array<{ categoryId: string; score: number }> = [];
     let userFavSellers: Array<{ sellerId: string; score: number }> = [];
     let recentProductIds: string[] = [];
@@ -47,6 +60,11 @@ export class RecommendationRankerV2 {
         if (profile.favoriteSellers) userFavSellers = JSON.parse(profile.favoriteSellers);
         if (profile.recentProductIds) recentProductIds = JSON.parse(profile.recentProductIds);
       } catch (_) {}
+    }
+
+    // Incorporate live context views immediately before event batch persistence finishes
+    if (context.recentViewedIds && context.recentViewedIds.length > 0) {
+      recentProductIds = Array.from(new Set([...context.recentViewedIds, ...recentProductIds]));
     }
 
     const config = recommendationConfigManager.getConfig();
@@ -63,6 +81,7 @@ export class RecommendationRankerV2 {
       if (c.rawScore > item.maxRawScore) item.maxRawScore = c.rawScore;
     }
 
+    const cartSet = new Set(context.cartProductIds || []);
     const scoredList: ScoredCandidate[] = [];
 
     for (const product of products) {
@@ -80,7 +99,10 @@ export class RecommendationRankerV2 {
         personalizationScore += 0.3 * Math.min(1.0, sellerMatch.score / 10);
       }
       if (recentProductIds.includes(product.id)) {
-        personalizationScore += 0.2;
+        personalizationScore += 0.15;
+      }
+      if (sources.includes('SIMILAR') || sources.includes('FBT')) {
+        personalizationScore += 0.35;
       }
       personalizationScore = Math.min(1.0, personalizationScore);
 
@@ -129,8 +151,8 @@ export class RecommendationRankerV2 {
         }
       }
 
-      // Final Score Calculation with configured weights
-      const finalScore =
+      // Final Score Calculation with configured weights (demote items already sitting in cart)
+      let finalScore =
         personalizationScore * weights.personalization +
         behaviorSimilarityScore * weights.behaviorSimilarity +
         popularityScore * weights.popularity +
@@ -141,6 +163,10 @@ export class RecommendationRankerV2 {
         sellerQualityScore * weights.sellerQuality +
         campaignRelevanceScore * weights.campaignRelevance +
         priceRelevanceScore * weights.priceRelevance;
+
+      if (cartSet.has(product.id)) {
+        finalScore *= 0.6;
+      }
 
       // Recommendation Explanation
       const explanation = this.generateExplanation(sources, product, catMatch);

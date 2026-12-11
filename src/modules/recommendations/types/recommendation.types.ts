@@ -73,6 +73,7 @@ export interface RecommendationContext {
   cityId?: string;
   serviceableStoreIds?: string[];
   forceRefresh?: boolean;
+  userProfile?: any;
 }
 
 export interface CandidateProduct {
