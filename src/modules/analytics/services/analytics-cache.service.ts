@@ -59,4 +59,9 @@ export class AnalyticsCacheService {
       }
     }
   }
+
+  /** Immediately expires cached admin/seller overviews after financial changes. */
+  public static invalidateFinancialReports(): void {
+    this.invalidate('_overview_');
+  }
 }

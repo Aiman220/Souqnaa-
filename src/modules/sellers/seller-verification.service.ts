@@ -16,8 +16,11 @@ import { buildShortLivedBackendStorageUrl } from '../../utils/storage-signer.uti
 import { SocketService } from '../../services/websocket/socket.service';
 import { NotificationEventFactory } from '../notifications/events/domain-events';
 import { notificationDispatcher } from '../notifications/services/notification-dispatcher';
-import { AdminNotificationRouterService } from '../notifications/services/admin-notification-router.service';
-import { NotificationCategory, NotificationPriority } from '../notifications/notification.types';
+import {
+  enqueueAdminWorkflowEventInTransaction,
+  deliverQueuedAdminWorkflowNotifications,
+} from '../notifications/services/admin-workflow-notification.service';
+import { NotificationCategory } from '../notifications/notification.types';
 import {
   ALL_VERIFICATION_DOCUMENT_TYPES,
   PREDEFINED_REJECTION_REASONS,
@@ -116,17 +119,7 @@ export interface VerificationSummaryDto {
 
 export interface PostCommitNotificationTask {
   notificationId?: string;
-  adminAlert?: {
-    eventType: string;
-    sellerId: string;
-    storeName: string;
-    sellerName: string;
-    titleAr: string;
-    titleEn: string;
-    messageAr: string;
-    messageEn: string;
-    documentType?: string;
-  };
+  adminNotificationIds?: string[];
   socketSellerUserId?: string;
   socketEvents: Array<{
     target: 'USER' | 'ADMINS';
@@ -950,29 +943,11 @@ export class SellerVerificationService {
       }
     }
 
-    if (task.adminAlert) {
-      const a = task.adminAlert;
+    if (task.adminNotificationIds?.length) {
       try {
-        await AdminNotificationRouterService.get().routeAndDispatch({
-          eventType: a.eventType,
-          category: NotificationCategory.SELLER,
-          priority: NotificationPriority.HIGH,
-          titleAr: a.titleAr,
-          titleEn: a.titleEn,
-          messageAr: a.messageAr,
-          messageEn: a.messageEn,
-          referenceId: a.sellerId,
-          requiredPermission: 'sellers:approve',
-          data: {
-            sellerId: a.sellerId,
-            storeName: a.storeName,
-            sellerName: a.sellerName,
-            documentType: a.documentType,
-            route: `/admin/sellers?sellerId=${encodeURIComponent(a.sellerId)}`,
-          },
-        });
+        await deliverQueuedAdminWorkflowNotifications(task.adminNotificationIds);
       } catch (err) {
-        console.error('[SellerVerificationService] Failed to notify admins:', err);
+        console.error('[SellerVerificationService] Admin notification outbox delivery deferred:', err);
       }
     }
 
@@ -2099,6 +2074,22 @@ export class SellerVerificationService {
       });
 
       const enqueued = await notificationDispatcher.enqueueInTransaction(tx, sellerEvent);
+      const adminNotificationIds = await enqueueAdminWorkflowEventInTransaction(tx, {
+        module: 'STORE_VERIFICATION',
+        eventType: 'RESUBMITTED',
+        entityId: seller.id,
+        idempotencyKey: `store-verification:resubmitted:${seller.id}:${params.operationId || `v${updatedSeller.verificationVersion}:${def.documentType}`}`,
+        requiredPermission: 'sellers:approve',
+        category: NotificationCategory.SELLER,
+        titleAr: 'إعادة إرسال مستند توثيق للمراجعة 📋',
+        titleEn: 'Verification document resubmitted for review',
+        messageAr: `قام التاجر ${sellerFullName} بإعادة إرسال (${def.titleAr}) لمتجر "${storeName}" للمراجعة.`,
+        messageEn: `Seller ${sellerFullName} resubmitted (${def.titleEn}) for "${storeName}" review.`,
+        deepLink: `/admin/sellers?sellerId=${encodeURIComponent(seller.id)}`,
+        subjectId: seller.id,
+        subjectType: 'SELLER',
+        subjectName: storeName,
+      });
 
       return {
         updatedSeller,
@@ -2107,17 +2098,7 @@ export class SellerVerificationService {
         deduplicatedNotification: enqueued.deduplicated,
         postCommit: {
           notificationId: enqueued.notificationId,
-          adminAlert: {
-            eventType: 'ADMIN_SELLER_VERIFICATION_RESUBMITTED',
-            sellerId: seller.id,
-            storeName,
-            sellerName: sellerFullName,
-            titleAr: 'إعادة إرسال مستند توثيق للمراجعة 📋',
-            titleEn: 'Verification Document Resubmitted 📋',
-            messageAr: `قام التاجر ${sellerFullName} بإعادة إرسال (${def.titleAr}) لمتجر "${storeName}" للمراجعة.`,
-            messageEn: `Seller ${sellerFullName} resubmitted (${def.titleEn}) for "${storeName}" review.`,
-            documentType: def.documentType,
-          },
+          adminNotificationIds,
           socketSellerUserId: seller.userId,
           socketEvents: [
             {
@@ -2472,30 +2453,34 @@ export class SellerVerificationService {
 
         const enqueued = await notificationDispatcher.enqueueInTransaction(tx, sellerEvent);
         notificationId = enqueued.notificationId;
+        const adminNotificationIds = await enqueueAdminWorkflowEventInTransaction(tx, {
+          module: 'STORE_VERIFICATION',
+          eventType: hasResub ? 'RESUBMITTED' : 'SUBMITTED',
+          entityId: seller.id,
+          idempotencyKey: `store-verification:${hasResub ? 'resubmitted' : 'submitted'}:${seller.id}:${params.operationId || `v${updatedSeller.verificationVersion}:${primaryChangedDoc || 'APP'}`}`,
+          requiredPermission: 'sellers:approve',
+          category: NotificationCategory.SELLER,
+          titleAr: hasResub
+            ? 'إعادة إرسال وثائق توثيق للمراجعة 📋'
+            : 'طلب توثيق متجر جديد 📋',
+          titleEn: hasResub
+            ? 'Verification documents resubmitted for review'
+            : 'New store verification submitted',
+          messageAr: hasResub
+            ? `قام التاجر ${sellerFullName} بتحديث وإعادة إرسال وثائق توثيق "${storeName}" للمراجعة.`
+            : `قدم التاجر ${sellerFullName} وثائق توثيق المتجر "${storeName}" للمراجعة والاعتماد.`,
+          messageEn: hasResub
+            ? `Seller ${sellerFullName} resubmitted verification documents for "${storeName}".`
+            : `Seller ${sellerFullName} submitted verification documents for "${storeName}".`,
+          deepLink: `/admin/sellers?sellerId=${encodeURIComponent(seller.id)}`,
+          subjectId: seller.id,
+          subjectType: 'SELLER',
+          subjectName: storeName,
+        });
 
         postCommit = {
           notificationId: enqueued.notificationId,
-          adminAlert: {
-            eventType: hasResub
-              ? 'ADMIN_SELLER_VERIFICATION_RESUBMITTED'
-              : 'ADMIN_SELLER_VERIFICATION_SUBMITTED',
-            sellerId: seller.id,
-            storeName,
-            sellerName: sellerFullName,
-            titleAr: hasResub
-              ? 'إعادة إرسال وثائق توثيق للمراجعة 📋'
-              : 'طلب توثيق متجر جديد 📋',
-            titleEn: hasResub
-              ? 'Verification Documents Resubmitted 📋'
-              : 'New Store Verification Submitted 📋',
-            messageAr: hasResub
-              ? `قام التاجر ${sellerFullName} بتحديث وإعادة إرسال وثائق توثيق "${storeName}" للمراجعة.`
-              : `قدم التاجر ${sellerFullName} وثائق توثيق المتجر "${storeName}" للمراجعة والاعتماد.`,
-            messageEn: hasResub
-              ? `Seller ${sellerFullName} resubmitted verification documents for "${storeName}".`
-              : `Seller ${sellerFullName} submitted verification documents for "${storeName}".`,
-            documentType: primaryChangedDoc,
-          },
+          adminNotificationIds,
           socketSellerUserId: seller.userId,
           socketEvents: [
             {

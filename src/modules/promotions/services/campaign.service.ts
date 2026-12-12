@@ -1,11 +1,12 @@
 import { prisma } from '../../../database/prisma';
 import { TaxMath } from '../../tax/tax.math';
-import { CampaignStatus, CampaignType, CampaignProductStatus } from '@prisma/client';
+import { CampaignStatus, CampaignType, CampaignProductStatus, Prisma } from '@prisma/client';
 import { AppError } from '../../../middleware/error.middleware';
 import { bannerCacheService } from './banner-cache.service';
 import { scheduleService } from './schedule.service';
 import { SocketService } from '../../../services/websocket/socket.service';
 import { campaignBadgeService } from './campaign-badge.service';
+import { campaignNotificationService, SellerNotificationTargeting } from './campaign-notification.service';
 
 export interface CreateCampaignInput {
   name: string;
@@ -37,6 +38,7 @@ export interface CreateCampaignInput {
   desktopAsset?: string;
   landingPageConfig?: any;
   eligibilityRules?: any;
+  sellerNotificationTargeting?: SellerNotificationTargeting;
   targetingRules?: Array<{
     ruleGroup?: string;
     ruleType: string;
@@ -322,9 +324,11 @@ class CampaignService {
     let initialStatus: CampaignStatus = 'DRAFT';
     if (input.ownerType === 'SELLER') {
       initialStatus = 'PENDING_APPROVAL';
-    } else {
-      initialStatus = now >= startAt && now <= endAt ? 'ACTIVE' : 'SCHEDULED';
     }
+    const sellerNotificationTargeting = await campaignNotificationService.validateTargeting(
+      prisma,
+      input.sellerNotificationTargeting,
+    );
 
     const campaign = await prisma.campaign.create({
       data: {
@@ -359,6 +363,7 @@ class CampaignService {
         desktopAsset: input.desktopAsset || null,
         landingPageConfig: input.landingPageConfig || {},
         eligibilityRules: input.eligibilityRules || {},
+        sellerNotificationTargeting: sellerNotificationTargeting as Prisma.InputJsonValue,
         targetingRules: Array.isArray(input.targetingRules) && input.targetingRules.length > 0
           ? {
               create: input.targetingRules.map((r) => ({
@@ -499,9 +504,12 @@ class CampaignService {
     return campaign;
   }
 
-  async updateCampaign(id: string, data: Partial<CreateCampaignInput & { status: CampaignStatus }>) {
+  async updateCampaign(id: string, data: Partial<CreateCampaignInput & { status: CampaignStatus }>, adminId?: string) {
     const existing = await prisma.campaign.findUnique({ where: { id } });
     if (!existing) throw new AppError('Campaign not found', 404);
+    if (data.status !== undefined && data.status !== existing.status) {
+      throw new AppError('Use the publish, pause, resume, or cancel action to change campaign status', 400);
+    }
 
     if (data.startAt || data.endAt || data.priority !== undefined) {
       const newStart = data.startAt ? new Date(data.startAt) : existing.startAt;
@@ -535,13 +543,41 @@ class CampaignService {
     const updateData: any = { ...data };
     if (data.startAt) updateData.startAt = new Date(data.startAt);
     if (data.endAt) updateData.endAt = new Date(data.endAt);
+    if (data.sellerNotificationTargeting !== undefined) {
+      updateData.sellerNotificationTargeting = await campaignNotificationService.validateTargeting(
+        prisma,
+        data.sellerNotificationTargeting,
+      );
+    }
 
     delete updateData.targetingRules;
     delete updateData.schedules;
+    delete updateData.status;
 
-    const updated = await prisma.campaign.update({
-      where: { id },
-      data: updateData,
+    const relevantFields: Array<keyof typeof updateData> = [
+      'name', 'nameAr', 'nameEn', 'description', 'campaignType', 'startAt', 'endAt',
+      'eligibilityRules', 'sellerNotificationTargeting', 'targetingMode', 'targetingEnabled',
+    ];
+    const isRelevantChange = relevantFields.some((field) => {
+      if (updateData[field] === undefined) return false;
+      const before = existing[field as keyof typeof existing];
+      const after = updateData[field];
+      const normalize = (value: any) => value instanceof Date ? value.getTime() : JSON.stringify(value);
+      return normalize(before) !== normalize(after);
+    });
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const campaign = await tx.campaign.update({ where: { id }, data: updateData });
+      const alreadyPublished = Boolean(existing.publishedAt) &&
+        (existing.status === 'ACTIVE' || (existing.status === 'SCHEDULED' && existing.startAt <= new Date()));
+      if (isRelevantChange && alreadyPublished) {
+        const parent = await campaignNotificationService.latestNotificationEvent(tx, 'CAMPAIGN', id);
+        await campaignNotificationService.recordCampaignEvent(tx, campaign, 'UPDATED', adminId, {
+          parentEventId: parent?.id,
+          targeting: (campaign.sellerNotificationTargeting || {}) as SellerNotificationTargeting,
+        });
+      }
+      return campaign;
     });
 
     await bannerCacheService.invalidateAllBanners();
@@ -564,22 +600,31 @@ class CampaignService {
       }
     }
 
+    if (campaign.publishedAt && ['ACTIVE', 'SCHEDULED'].includes(campaign.status)) return campaign;
+    if (campaign.endAt <= new Date()) throw new AppError('Cannot publish a campaign that has already ended', 400);
     const now = new Date();
-    const nextStatus: CampaignStatus =
-      now >= campaign.startAt && now <= campaign.endAt ? 'ACTIVE' : 'SCHEDULED';
+    const nextStatus: CampaignStatus = campaign.startAt > now ? 'SCHEDULED' : 'ACTIVE';
 
-    const updated = await prisma.campaign.update({
-      where: { id },
-      data: {
-        status: nextStatus,
-        approvedBy,
-      },
-    });
-
-    // Also approve and activate all its promotional banners so they immediately appear on placements
-    await prisma.promotionalBanner.updateMany({
-      where: { campaignId: id },
-      data: { status: 'APPROVED', isActive: true },
+    const result = await prisma.$transaction(async (tx) => {
+      const changed = await tx.campaign.updateMany({
+        where: { id, publishedAt: null, status: { in: ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'SCHEDULED'] } },
+        data: { status: nextStatus, approvedBy, publishedAt: now },
+      });
+      if (changed.count === 0) {
+        const current = await tx.campaign.findUnique({ where: { id } });
+        if (!current) throw new AppError('Campaign not found', 404);
+        return current;
+      }
+      const updated = await tx.campaign.findUnique({ where: { id } });
+      if (!updated) throw new AppError('Campaign not found', 404);
+      await tx.promotionalBanner.updateMany({
+        where: { campaignId: id },
+        data: { status: 'APPROVED', isActive: true },
+      });
+      await campaignNotificationService.recordCampaignEvent(tx, updated, 'PUBLISHED', approvedBy, {
+        scheduledAt: nextStatus === 'SCHEDULED' ? updated.startAt : now,
+      });
+      return updated;
     });
 
     await bannerCacheService.invalidateAllBanners();
@@ -587,9 +632,43 @@ class CampaignService {
     try {
       SocketService.get()?.emitGlobal('promotions:campaigns_updated', {
         campaignId: id,
-        status: nextStatus,
+        status: result.status,
         action: 'APPROVE',
         timestamp: Date.now(),
+      });
+    } catch (_) {}
+    return result;
+  }
+
+  async cancelCampaign(id: string, adminId: string) {
+    const existing = await prisma.campaign.findUnique({ where: { id } });
+    if (!existing) throw new AppError('Campaign not found', 404);
+    if (existing.status === 'CANCELLED') return existing;
+    if (!['ACTIVE', 'SCHEDULED', 'PAUSED'].includes(existing.status)) {
+      throw new AppError('Only a published campaign can be cancelled', 400);
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const result = await tx.campaign.update({ where: { id }, data: { status: 'CANCELLED' } });
+      await tx.promotionalBanner.updateMany({
+        where: { campaignId: id },
+        data: { status: 'PAUSED', isActive: false },
+      });
+      const parent = await campaignNotificationService.latestNotificationEvent(tx, 'CAMPAIGN', id);
+      await campaignNotificationService.cancelPendingPublishEvents(tx, 'CAMPAIGN', id);
+      if (parent) {
+        await campaignNotificationService.recordCampaignEvent(tx, result, 'CANCELLED', adminId, {
+          parentEventId: parent.id,
+        });
+      }
+      return result;
+    });
+
+    await bannerCacheService.invalidateAllBanners();
+    await campaignBadgeService.invalidateActiveCampaignsCache();
+    try {
+      SocketService.get()?.emitGlobal('promotions:campaigns_updated', {
+        campaignId: id, status: 'CANCELLED', action: 'CANCEL', timestamp: Date.now(),
       });
     } catch (_) {}
     return updated;
@@ -652,7 +731,15 @@ class CampaignService {
     return updated;
   }
 
-  async archiveCampaign(id: string) {
+  async archiveCampaign(id: string, adminId?: string) {
+    const existing = await prisma.campaign.findUnique({ where: { id } });
+    if (!existing) throw new AppError('Campaign not found', 404);
+    if (
+      existing.publishedAt &&
+      ['ACTIVE', 'SCHEDULED', 'PAUSED'].includes(existing.status)
+    ) {
+      return this.cancelCampaign(id, adminId || 'ADMIN');
+    }
     // Soft delete: Move campaign to DRAFT and deactivate its banners as requested
     const updated = await prisma.campaign.update({
       where: { id },
@@ -1268,8 +1355,10 @@ class CampaignService {
     const now = new Date();
     const campaigns = await prisma.campaign.findMany({
       where: {
-        status: { in: ['ACTIVE', 'SCHEDULED'] },
-        endAt: { gt: now },
+        OR: [
+          { status: { in: ['ACTIVE', 'SCHEDULED'] }, endAt: { gt: now } },
+          { notificationEvents: { some: { recipients: { some: { sellerId } } } } },
+        ],
       },
       include: {
         _count: {
@@ -1285,6 +1374,10 @@ class CampaignService {
           where: { sellerId },
           select: { id: true, status: true },
         },
+        notificationEvents: {
+          where: { recipients: { some: { sellerId } } },
+          select: { id: true, eventType: true, status: true },
+        },
       },
       orderBy: [{ priority: 'desc' }, { startAt: 'asc' }],
     });
@@ -1294,6 +1387,7 @@ class CampaignService {
       name: c.name,
       slug: c.slug,
       description: c.description,
+      eligibilityRules: c.eligibilityRules,
       campaignType: c.campaignType,
       status: c.status,
       startAt: c.startAt,
@@ -1306,13 +1400,26 @@ class CampaignService {
       myApprovedCount: c.campaignProducts.filter((p) => p.status === 'APPROVED').length,
       totalProducts: c._count.campaignProducts,
       totalSellers: c._count.campaignSellers,
+      canParticipate:
+        c.endAt > now &&
+        (c.status === 'SCHEDULED' || (c.status === 'ACTIVE' && c.startAt <= now)),
+      participationStatus: c.campaignSellers[0]?.status || 'NOT_JOINED',
+      notificationHistory: c.notificationEvents.map((event) => ({
+        eventType: event.eventType,
+        status: event.status,
+      })),
     }));
   }
 
   async applySellerToCampaign(campaignId: string, sellerId: string, storeId: string) {
     const campaign = await prisma.campaign.findUnique({ where: { id: campaignId } });
     if (!campaign) throw new AppError('الحملة غير موجودة', 404);
-    if (!['ACTIVE', 'SCHEDULED'].includes(campaign.status)) {
+    const now = new Date();
+    if (
+      campaign.endAt <= now ||
+      !['ACTIVE', 'SCHEDULED'].includes(campaign.status) ||
+      (campaign.status === 'ACTIVE' && campaign.startAt > now)
+    ) {
       throw new AppError('هذه الحملة لا تستقبل طلبات مشاركة جديدة حالياً', 400);
     }
 
@@ -1320,6 +1427,11 @@ class CampaignService {
       where: { id: storeId, sellerId },
     });
     if (!store) throw new AppError('المتجر غير تابع لحسابك', 403);
+    if (!(await campaignNotificationService.isSellerEligibleForTargeting(
+      sellerId,
+      campaign.sellerNotificationTargeting,
+      { storeId },
+    ))) throw new AppError('هذا المتجر غير مؤهل للمشاركة في الحملة', 403);
 
     return prisma.campaignSeller.upsert({
       where: { campaignId_sellerId: { campaignId, sellerId } },

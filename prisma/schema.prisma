@@ -796,6 +796,7 @@ model Seller {
   promotions        SellerPromotion[]
   campaignProducts  CampaignProduct[]
   campaignSellers   CampaignSeller[]
+  campaignNotificationRecipients CampaignNotificationRecipient[]
   refundRequests    RefundRequest[]      @relation("SellerRefundRequests")
   sellerRefundDecisions SellerRefundDecision[]
   financialTransactions FinancialTransaction[]
@@ -937,12 +938,31 @@ model Country {
   isActive  Boolean  @default(true)
 
   cities    City[]
+  governorates Governorate[]
+}
+
+model Governorate {
+  id        String   @id @default(uuid())
+  countryId String
+  country   Country  @relation(fields: [countryId], references: [id], onDelete: Cascade)
+  code      String?
+  nameAr    String
+  nameEn    String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  cities    City[]
+
+  @@unique([countryId, code])
+  @@index([countryId, isActive])
 }
 
 model City {
   id        String     @id @default(uuid())
   countryId String
   country   Country    @relation(fields: [countryId], references: [id], onDelete: Cascade)
+  governorateId String?
+  governorate Governorate? @relation(fields: [governorateId], references: [id], onDelete: SetNull)
   nameAr    String
   nameEn    String
   latitude  Float?
@@ -954,6 +974,7 @@ model City {
   deliveryZones DeliveryZone[]
 
   @@index([countryId])
+  @@index([governorateId])
 }
 
 model District {
@@ -2680,6 +2701,7 @@ model FlashSaleCampaign {
   allowedCustomerSegments String?
   allowedCountries        String?
   allowedCities           String?
+  sellerNotificationTargeting Json? @default("{}")
   minimumOrderAmount      Decimal?  @db.Decimal(24, 2)
   maximumOrders           Int?
   publishedAt             DateTime?
@@ -2691,6 +2713,7 @@ model FlashSaleCampaign {
   items                   FlashSaleItem[]
   submissions             FlashSaleSellerSubmission[]
   reservations            FlashSaleReservation[]
+  notificationEvents      CampaignNotificationEvent[]
 
   @@index([status])
   @@index([startAt])
@@ -3145,6 +3168,7 @@ model Notification {
   createdAt       DateTime          @default(now())
 
   deliveries      NotificationDelivery[]
+  campaignNotificationRecipient CampaignNotificationRecipient?
 
   @@unique([userId, idempotencyKey])
   @@index([userId])
@@ -4110,7 +4134,9 @@ model Campaign {
   badgeDisplayMode String                 @default("PRIMARY_BADGE") // "PRIMARY_BADGE", "BADGE_DISABLED", "MULTIPLE_BADGES"
   badgeClickable   Boolean                @default(true)
   landingPageUri   String?
+  sellerNotificationTargeting Json? @default("{}")
   badgeAssetVersion Int                   @default(1)
+  publishedAt      DateTime?
   createdBy        String?
   approvedBy       String?
   createdAt        DateTime               @default(now())
@@ -4127,6 +4153,7 @@ model Campaign {
   campaignSellers    CampaignSeller[]
   shippingPromotions ShippingPromotion[]
   badgeAssets        CampaignBadgeAsset[]
+  notificationEvents CampaignNotificationEvent[]
 
   @@index([status])
   @@index([startAt])
@@ -4851,6 +4878,10 @@ enum FinancialTransactionType {
   SHIPPING_SUBSIDY_PLATFORM
   SELLER_DELIVERY_REIMBURSEMENT
   SELLER_SHIPPING_CONTRIBUTION
+  ORDER_CANCELLED
+  FULL_REFUND_COMPLETED
+  PARTIAL_REFUND_COMPLETED
+  REFUND_REVERSED
 }
 
 model RefundReason {
@@ -5230,6 +5261,7 @@ model RefundMessage {
 model FinancialTransaction {
   id                 String                   @id @default(uuid())
   transactionNumber  String                   @unique
+  idempotencyKey     String?                  @unique
   type               FinancialTransactionType
   orderId            String?
   order              Order?                   @relation(fields: [orderId], references: [id], onDelete: SetNull)
@@ -6414,6 +6446,7 @@ model OrderTaxSnapshot {
 /// Immutable record of tax refunds
 model RefundTaxRecord {
   id                   String         @id @default(uuid())
+  idempotencyKey       String?        @unique
   refundId             String
   refundRequest        RefundRequest  @relation(fields: [refundId], references: [id], onDelete: Cascade)
   orderId              String
@@ -7712,6 +7745,58 @@ model SmsAlertIncident {
   @@index([status, severity, lastTriggeredAt(sort: Desc)])
   @@index([ruleCode, status])
   @@map("sms_alert_incidents")
+}
+
+/// Durable, auditable lifecycle notification outbox for admin campaigns and flash sales.
+model CampaignNotificationEvent {
+  id                    String   @id @default(uuid())
+  campaignId            String?
+  campaign              Campaign? @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  flashSaleCampaignId   String?
+  flashSaleCampaign     FlashSaleCampaign? @relation(fields: [flashSaleCampaignId], references: [id], onDelete: Cascade)
+  parentEventId         String?
+  parentEvent           CampaignNotificationEvent? @relation("CampaignNotificationFollowups", fields: [parentEventId], references: [id], onDelete: SetNull)
+  followupEvents        CampaignNotificationEvent[] @relation("CampaignNotificationFollowups")
+  entityType            String
+  eventType             String
+  eventKey              String   @unique
+  status                String   @default("QUEUED") // QUEUED, PROCESSING, DISPATCHED, CANCELLED, FAILED
+  scheduledAt           DateTime
+  publishedAt           DateTime?
+  createdBy             String?
+  targeting             Json     @default("{}")
+  targetingCursor       String?
+  claimToken            String?
+  claimedAt             DateTime?
+  targetedCount         Int      @default(0)
+  attemptCount          Int      @default(0)
+  maxAttempts           Int      @default(5)
+  notificationCreatedAt DateTime @default(now())
+  processedAt           DateTime?
+  lastError             String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  recipients            CampaignNotificationRecipient[]
+
+  @@index([campaignId, createdAt(sort: Desc)])
+  @@index([flashSaleCampaignId, createdAt(sort: Desc)])
+  @@index([status, scheduledAt])
+  @@index([parentEventId])
+}
+
+model CampaignNotificationRecipient {
+  id             String                    @id @default(uuid())
+  eventId        String
+  event          CampaignNotificationEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  sellerId       String
+  seller         Seller                    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  notificationId String?                   @unique
+  notification   Notification?             @relation(fields: [notificationId], references: [id], onDelete: SetNull)
+  createdAt      DateTime                  @default(now())
+  updatedAt      DateTime                  @updatedAt
+
+  @@unique([eventId, sellerId])
+  @@index([sellerId, createdAt(sort: Desc)])
 }
 
 

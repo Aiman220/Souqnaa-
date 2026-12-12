@@ -49,6 +49,10 @@ import { invalidateHomeFeedCache } from '../home/home.routes';
 import { formatProductForClient } from '../../utils/product-formatter.util';
 import { parseNonNegativeMoney, parseYERAmount, parseYERAmountDecimal } from '../../utils/non-negative-money.util';
 import { TaxMath } from '../tax/tax.math';
+import {
+  enqueueAdminWorkflowEventInTransaction,
+  deliverQueuedAdminWorkflowNotifications,
+} from '../notifications/services/admin-workflow-notification.service';
 
 const router = Router();
 router.use(authenticate, requireSeller);
@@ -4399,7 +4403,7 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
 
     const currency = (seller.balance?.currency && seller.balance?.currency !== 'SAR') ? seller.balance?.currency : 'YER';
 
-    const withdrawal = await prisma.$transaction(async (tx) => {
+    const withdrawalResult = await prisma.$transaction(async (tx) => {
       // Atomic conditional update ensuring non-negative balance invariant without polluting order settlement pendingBalance
       const updatedBalanceRows: any = await tx.$queryRaw`
         UPDATE "SellerBalance"
@@ -4446,8 +4450,26 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
         },
       });
 
-      return created;
+      const notificationIds = await enqueueAdminWorkflowEventInTransaction(tx, {
+        module: 'SELLER_WITHDRAWALS',
+        eventType: 'REQUESTED',
+        entityId: created.id,
+        idempotencyKey: `seller-withdrawal-requested:${created.id}`,
+        requiredPermission: 'finance:withdrawals',
+        category: NotificationCategory.WALLET,
+        titleAr: 'طلب سحب جديد من تاجر',
+        titleEn: 'New seller withdrawal request',
+        messageAr: 'يوجد طلب سحب أرباح جديد من تاجر بانتظار المراجعة.',
+        messageEn: 'A seller withdrawal request is waiting for review.',
+        deepLink: `/admin/finance?tab=withdrawals&recordId=${encodeURIComponent(created.id)}`,
+        subjectId: seller.id,
+        subjectType: 'SELLER',
+        subjectName: seller.stores?.[0]?.name,
+      });
+      return { withdrawal: created, notificationIds };
     });
+    const withdrawal = withdrawalResult.withdrawal;
+    await deliverQueuedAdminWorkflowNotifications(withdrawalResult.notificationIds);
 
     SocketService.get()?.emitToUser(req.user!.userId, 'withdrawal:created', withdrawal);
     SocketService.get()?.emitToUser(req.user!.userId, 'seller:finance_updated', { withdrawalId: withdrawal.id });
@@ -4456,7 +4478,6 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
       sellerId: withdrawal.sellerId,
       status: withdrawal.status,
     });
-
     ResponseUtil.created(res, withdrawal, 'تم تقديم طلب السحب بنجاح وسيتم معالجته من قبل الإدارة');
     } finally {
       await redisService.releaseLock(`seller:withdrawal:${seller.id}`, lock.token);
@@ -4486,21 +4507,41 @@ router.post('/me/deposits', async (req: Request, res: Response, next: NextFuncti
       throw new AppError('صورة سند التحويل أو إشعار الإيداع مطلوبة', 400);
     }
 
-    const deposit = await prisma.walletDeposit.create({
-      data: {
-        userType: 'SELLER',
-        userId: seller.userId,
-        sellerId: seller.id,
-        amount: parsedAmount,
-        currency: 'YER',
-        walletProvider: walletProvider.trim().toUpperCase(),
-        transferReference: transferReference.trim(),
-        proofImageUrl: proofImageUrl.trim(),
-        senderName: senderName ? String(senderName).trim() : null,
-        senderPhone: senderPhone ? String(senderPhone).trim() : null,
-        status: 'PENDING',
-      },
+    const { deposit, notificationIds } = await prisma.$transaction(async (tx) => {
+      const createdDeposit = await tx.walletDeposit.create({
+        data: {
+          userType: 'SELLER',
+          userId: seller.userId,
+          sellerId: seller.id,
+          amount: parsedAmount,
+          currency: 'YER',
+          walletProvider: walletProvider.trim().toUpperCase(),
+          transferReference: transferReference.trim(),
+          proofImageUrl: proofImageUrl.trim(),
+          senderName: senderName ? String(senderName).trim() : null,
+          senderPhone: senderPhone ? String(senderPhone).trim() : null,
+          status: 'PENDING',
+        },
+      });
+      const queuedIds = await enqueueAdminWorkflowEventInTransaction(tx, {
+        module: 'SELLER_DEPOSITS',
+        eventType: 'REQUESTED',
+        entityId: createdDeposit.id,
+        idempotencyKey: `seller-deposit-requested:${createdDeposit.id}`,
+        requiredPermission: 'finance:payments',
+        category: NotificationCategory.PAYMENT,
+        titleAr: 'طلب إيداع جديد من تاجر',
+        titleEn: 'New seller deposit request',
+        messageAr: 'يوجد طلب إيداع جديد من تاجر بانتظار المراجعة.',
+        messageEn: 'A seller deposit request is waiting for review.',
+        deepLink: `/admin/finance?tab=deposits&recordId=${encodeURIComponent(createdDeposit.id)}`,
+        subjectId: seller.id,
+        subjectType: 'SELLER',
+        subjectName: seller.stores?.[0]?.name,
+      });
+      return { deposit: createdDeposit, notificationIds: queuedIds };
     });
+    await deliverQueuedAdminWorkflowNotifications(notificationIds);
 
     // Real-time broadcast
     SocketService.get()?.emitToUser(seller.userId, 'seller:deposit_created', deposit);

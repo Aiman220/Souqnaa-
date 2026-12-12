@@ -315,10 +315,13 @@ export class KPIService {
       }),
     ]);
 
+    const [curCancelledAmount, prevCancelledAmount] = await Promise.all([
+      this.getCancelledOrderValue(range.startDate, range.endDate),
+      this.getCancelledOrderValue(range.previousStartDate, range.previousEndDate),
+    ]);
+
     const curGmv = TaxMath.toDecimal(curOrdersAgg._sum.total);
     const prevGmv = TaxMath.toDecimal(prevOrdersAgg._sum.total);
-    const curCancelledAmount = TaxMath.toDecimal(curCancelledOrdersAgg._sum.total);
-    const prevCancelledAmount = TaxMath.toDecimal(prevCancelledOrdersAgg._sum.total);
     const curNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(curGmv, curRefund));
     const prevNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(prevGmv, prevRefund));
 
@@ -384,5 +387,53 @@ export class KPIService {
       freshness: 'REAL_TIME',
       generatedAt: new Date().toISOString(),
     };
+  }
+
+  private static async getCancelledOrderValue(startDate: Date, endDate: Date): Promise<Prisma.Decimal> {
+    const cancelledStatuses = [
+      OrderStatus.CANCELLED_BY_CUSTOMER,
+      OrderStatus.CANCELLED_BY_SELLER,
+      OrderStatus.REJECTED_BY_SELLER,
+      OrderStatus.CANCELLED_BY_ADMIN,
+    ];
+    const [cancelledSellerOrders, cancelledParentOrders] = await Promise.all([
+      prisma.sellerOrder.findMany({
+        where: { status: { in: cancelledStatuses }, createdAt: { gte: startDate, lte: endDate } },
+        select: {
+          orderId: true,
+          subtotal: true,
+          customerDeliveryCharge: true,
+          deliveryFee: true,
+          taxAmount: true,
+          voucherDiscountAmount: true,
+        },
+      }),
+      prisma.order.findMany({
+        where: { status: { in: cancelledStatuses }, createdAt: { gte: startDate, lte: endDate } },
+        select: { id: true, total: true },
+      }),
+    ]);
+    const cancelledParentIds = new Set(cancelledParentOrders.map((order) => order.id));
+    const sellerAmounts = new Map<string, Prisma.Decimal>();
+    for (const order of cancelledSellerOrders) {
+      const amount = TaxMath.nonNegativeExact(
+        TaxMath.subtractExact(
+          TaxMath.addExact(
+            TaxMath.addExact(order.subtotal, order.customerDeliveryCharge ?? order.deliveryFee ?? 0),
+            order.taxAmount ?? 0
+          ),
+          order.voucherDiscountAmount ?? 0
+        )
+      );
+      sellerAmounts.set(order.orderId, TaxMath.addExact(sellerAmounts.get(order.orderId) ?? 0, amount));
+    }
+
+    let total = Array.from(sellerAmounts.entries())
+      .filter(([orderId]) => !cancelledParentIds.has(orderId))
+      .reduce((sum, [, amount]) => TaxMath.addExact(sum, amount), new Prisma.Decimal(0));
+    for (const order of cancelledParentOrders) {
+      total = TaxMath.addExact(total, order.total);
+    }
+    return total;
   }
 }

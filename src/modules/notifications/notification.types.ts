@@ -128,6 +128,7 @@ export interface DomainNotificationEvent {
   recipientPhone?: string;
   entityType?: string; // e.g. 'order', 'product', 'chat', 'wallet', 'incident'
   entityId?: string;
+  deepLink?: string;
   incidentId?: string;
   isResolved?: boolean;
   digestGroupKey?: string;

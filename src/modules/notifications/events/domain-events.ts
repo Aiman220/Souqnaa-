@@ -417,6 +417,7 @@ export class NotificationEventFactory {
       | 'DISPUTE_CREATED'
       | 'DISPUTE_SELLER_NOTIFIED'
       | 'DISPUTE_SELLER_RESPONDED'
+      | 'DISPUTE_ADMIN_REPLIED'
       | 'DISPUTE_EVIDENCE_SUBMITTED'
       | 'DISPUTE_INFO_REQUESTED'
       | 'DISPUTE_ESCALATED'
@@ -437,6 +438,7 @@ export class NotificationEventFactory {
     deadline?: string;
     senderName?: string;
     note?: string;
+    idempotencyKey?: string;
   }): DomainNotificationEvent {
     const isUrgent =
       params.eventType === 'DISPUTE_DEADLINE_APPROACHING' ||
@@ -451,7 +453,8 @@ export class NotificationEventFactory {
 
     return {
       eventId: randomUUID(),
-      idempotencyKey: `dispute_${params.disputeId}_${params.recipientId}_${params.eventType}`,
+      idempotencyKey:
+        params.idempotencyKey || `dispute_${params.disputeId}_${params.recipientId}_${params.eventType}`,
       eventType: params.eventType,
       category: NotificationCategory.REFUND,
       priority: isUrgent ? NotificationPriority.URGENT : NotificationPriority.HIGH,
@@ -792,6 +795,7 @@ export class NotificationEventFactory {
     referenceId?: string;
     incidentId?: string;
     isResolved?: boolean;
+      deepLink?: string;
     digestGroupKey?: string;
     idempotencyKey?: string;
     requiredPermission?: string;
@@ -870,6 +874,7 @@ export class NotificationEventFactory {
         isResolved: params.isResolved,
         priority: resolvedPriority,
       },
+      deepLink: params.deepLink || params.data?.deepLink,
       bypassQuietHours: isP0, // Only P0 critical incidents bypass quiet hours immediately
       bypassRateLimit: isP0 || isP1, // Critical and operational alerts bypass rate limits
       createdAt: new Date(),

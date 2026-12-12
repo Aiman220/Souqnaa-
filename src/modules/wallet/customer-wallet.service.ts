@@ -6,6 +6,8 @@ import { notificationEventBus } from '../notifications/services/event-bus';
 import { NotificationEventFactory } from '../notifications/events/domain-events';
 import { parseYERAmount } from '../../utils/non-negative-money.util';
 import { TaxMath } from '../tax/tax.math';
+import { enqueueAdminWorkflowEventInTransaction, deliverQueuedAdminWorkflowNotifications } from '../notifications/services/admin-workflow-notification.service';
+import { NotificationCategory } from '../notifications/notification.types';
 
 export class CustomerWalletService {
   /**
@@ -492,7 +494,7 @@ export class CustomerWalletService {
     const { userId, savedWalletId, amount } = params;
     if (!Number.isFinite(amount) || amount <= 0) throw new AppError('مبلغ السحب يجب أن يكون أكبر من الصفر', 400);
     if (amount < 100) throw new AppError('الحد الأدنى للسحب هو 100 ريال يمني', 400);
-    return await prisma.$transaction(async (tx) => {
+    const transactionResult = await prisma.$transaction(async (tx) => {
       const account = await tx.walletAccount.findUnique({ where: { userId } });
       if (!account) throw new AppError('لم يتم العثور على حساب المحفظة', 404);
       const effectiveAvailable = TaxMath.subtractExact(account.availableBalance, account.pendingBalance);
@@ -528,8 +530,25 @@ export class CustomerWalletService {
           metadata: JSON.stringify({ withdrawalId: withdrawal.id }),
         },
       });
-      return withdrawal;
+      const workflowNotificationIds = await enqueueAdminWorkflowEventInTransaction(tx, {
+        module: 'CUSTOMER_WITHDRAWALS',
+        eventType: 'REQUESTED',
+        entityId: withdrawal.id,
+        idempotencyKey: `customer-withdrawal-requested:${withdrawal.id}`,
+        requiredPermission: 'finance:withdrawals',
+        category: NotificationCategory.WALLET,
+        titleAr: 'طلب سحب جديد من عميل',
+        titleEn: 'New customer withdrawal request',
+        messageAr: 'يوجد طلب سحب جديد من عميل بانتظار المراجعة.',
+        messageEn: 'A customer withdrawal request is waiting for review.',
+        deepLink: `/admin/finance?tab=customer-withdrawals&recordId=${encodeURIComponent(withdrawal.id)}`,
+        subjectId: userId,
+        subjectType: 'CUSTOMER',
+      });
+      return { withdrawal, workflowNotificationIds };
     });
+    await deliverQueuedAdminWorkflowNotifications(transactionResult.workflowNotificationIds);
+    return transactionResult.withdrawal;
   }
 
   static async getMyWithdrawals(userId: string) {

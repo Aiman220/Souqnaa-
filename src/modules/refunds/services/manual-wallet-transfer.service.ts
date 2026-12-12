@@ -9,6 +9,12 @@ import {
 } from '@prisma/client';
 import { WalletProviderRegistry } from '../../payments/adapters/wallet-provider.adapter';
 import { storageService } from '../../../services/storage/storage.service';
+import { RefundFundingWaterfallService } from './refund-funding-waterfall.service';
+import { FinancialAdjustmentService } from '../../financial-adjustments/financial-adjustment.service';
+import { AnalyticsCacheService } from '../../analytics/services/analytics-cache.service';
+import { RewardsReversalService } from '../../rewards/services/rewards-reversal.service';
+import { MembershipEligibilityService } from '../../membership/membership-eligibility.service';
+import { TaxMath } from '../../tax/tax.math';
 
 export class ManualWalletTransferService {
   /**
@@ -284,6 +290,8 @@ export class ManualWalletTransferService {
         refund: {
           include: {
             order: true,
+            sellerOrder: true,
+            snapshot: true,
             executionLock: true,
           },
         },
@@ -315,7 +323,42 @@ export class ManualWalletTransferService {
       }
     }
 
-    return await prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "ManualWalletTransferRequest" WHERE "id" = ${transfer.id} FOR UPDATE
+      `;
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "RefundRequest" WHERE "id" = ${transfer.refundId} FOR UPDATE
+      `;
+      const currentTransfer = await tx.manualWalletTransferRequest.findUnique({
+        where: { id: transfer.id },
+        select: { status: true },
+      });
+      if (!currentTransfer || currentTransfer.status === ManualTransferStatus.COMPLETED) {
+        throw new AppError('تم تأكيد واكتمال هذا التحويل مسبقاً', 409);
+      }
+      const refund = await tx.refundRequest.findUnique({
+        where: { id: transfer.refundId },
+        include: { order: true, sellerOrder: true, snapshot: true },
+      });
+      if (!refund || refund.status !== RefundStatus.REFUND_PROCESSING) {
+        throw new AppError('طلب الاسترداد لم يعد في حالة تنفيذ قابلة للاعتماد', 409);
+      }
+
+      // Apply seller and marketplace funding only when the external payment is
+      // verified. Until now the request has remained a pending reservation.
+      await RefundFundingWaterfallService.allocateRefundFunding(tx, {
+        refundId: refund.id,
+        orderId: refund.orderId,
+        sellerId: refund.sellerId,
+        approvedAmount: TaxMath.toNumber(transfer.amount),
+        currency: transfer.currency || refund.currency || 'YER',
+        orderNumber: refund.order?.orderNumber || refund.refundNumber,
+        sellerOrderNumber: refund.sellerOrder?.sellerOrderNumber || undefined,
+        bypassExposureLimit: true,
+        adminUserId,
+      });
+
       // 1. Acquire & Check Execution Lock
       const existingLock = await tx.refundExecutionLock.findUnique({
         where: { refundId: transfer.refundId },
@@ -382,6 +425,41 @@ export class ManualWalletTransferService {
         },
       });
 
+      const completedRefund = {
+        ...refund,
+        status: RefundStatus.REFUND_COMPLETED,
+        approvedAmount: transfer.amount,
+      };
+      await FinancialAdjustmentService.recordCompletedRefund(tx, completedRefund, {
+        amount: transfer.amount,
+        sourceTransactionId: transfer.id,
+        actorId: adminUserId,
+      });
+
+      const payment = await tx.payment.findUnique({ where: { orderId: refund.orderId } });
+      if (payment) {
+        const { RefundService } = await import('./refund.service');
+        await RefundService.syncPostRefundCompletionStatuses({
+          tx,
+          refund: completedRefund,
+          payment,
+          approvedAmount: TaxMath.toNumber(transfer.amount),
+          adminUserId,
+          logOrderRefundHistory: false,
+        });
+      }
+
+      try {
+        await RewardsReversalService.onOrderRefunded({
+          orderId: refund.orderId,
+          refundAmount: TaxMath.toNumber(transfer.amount),
+          refundId: refund.id,
+          externalTx: tx,
+        });
+      } catch (error) {
+        console.error('[Rewards] Failed to reverse coins after manual refund completion:', error);
+      }
+
       // 5. Audit Log
       await tx.auditLog.create({
         data: {
@@ -414,6 +492,15 @@ export class ManualWalletTransferService {
 
       return completedTransfer;
     });
+
+    AnalyticsCacheService.invalidateFinancialReports();
+    MembershipEligibilityService.onRefundCompleted({
+      userId: transfer.customerId,
+      refundId: transfer.refundId,
+      approvedAmount: TaxMath.toNumber(transfer.amount),
+    }).catch((error) => console.error('[Membership] Re-eval after manual refund error:', error));
+
+    return result;
   }
 
   /**
@@ -440,6 +527,20 @@ export class ManualWalletTransferService {
     }
 
     return await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "ManualWalletTransferRequest" WHERE "id" = ${transfer.id} FOR UPDATE
+      `;
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "RefundRequest" WHERE "id" = ${transfer.refundId} FOR UPDATE
+      `;
+      const latestTransfer = await tx.manualWalletTransferRequest.findUnique({
+        where: { id: transfer.id },
+        select: { status: true },
+      });
+      if (!latestTransfer || latestTransfer.status === ManualTransferStatus.COMPLETED) {
+        throw new AppError('لا يمكن رفض طلب تحويل تم اكتماله مسبقاً', 409);
+      }
+
       const updated = await tx.manualWalletTransferRequest.update({
         where: { id: transferId },
         data: {
@@ -448,6 +549,28 @@ export class ManualWalletTransferService {
           verifiedByAdminId: adminUserId,
         },
       });
+
+      const latestRefund = await tx.refundRequest.findUnique({
+        where: { id: transfer.refundId },
+        select: { id: true, status: true },
+      });
+      if (latestRefund && latestRefund.status === RefundStatus.REFUND_PROCESSING) {
+        await tx.refundRequest.update({
+          where: { id: transfer.refundId },
+          data: { status: RefundStatus.REFUND_PENDING },
+        });
+        await tx.refundStatusHistory.create({
+          data: {
+            refundRequestId: transfer.refundId,
+            fromStatus: RefundStatus.REFUND_PROCESSING,
+            toStatus: RefundStatus.REFUND_PENDING,
+            changedBy: adminUserId,
+            actorType: 'ADMIN',
+            reason: `تعذر تنفيذ التحويل الخارجي: ${rejectionReason}`,
+            metadata: JSON.stringify({ transferId: transfer.id, rejectionReason }),
+          },
+        });
+      }
 
       // Notify customer that transfer failed and requires updated wallet destination
       await tx.notification.create({

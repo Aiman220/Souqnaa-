@@ -7,6 +7,7 @@ import { AppError } from '../../middleware/error.middleware';
 import { parseNonNegativeMoney } from '../../utils/non-negative-money.util';
 import { TaxMath } from '../tax/tax.math';
 import { flashSaleService } from './flash-sale.service';
+import { campaignNotificationService } from '../promotions/services/campaign-notification.service';
 import { FlashSaleStatus, FlashSaleDiscountType, FlashSaleItemStatus } from '@prisma/client';
 
 const router = Router();
@@ -120,6 +121,7 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       couponPolicy,
       minimumOrderAmount,
       maximumOrders,
+      sellerNotificationTargeting,
     } = req.body;
 
     const campaignName = name || titleAr || title;
@@ -152,6 +154,7 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       couponPolicy: couponPolicy || undefined,
       minimumOrderAmount: minimumOrderAmount !== undefined && minimumOrderAmount !== null && minimumOrderAmount !== '' ? parseNonNegativeMoney(minimumOrderAmount, 'Minimum order amount') : undefined,
       maximumOrders: maximumOrders ? parseInt(String(maximumOrders), 10) : undefined,
+      sellerNotificationTargeting,
       createdBy: req.user!.userId,
     });
 
@@ -208,6 +211,24 @@ router.patch('/:id', handleUpdateCampaign);
 router.delete('/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
+    const existing = await prisma.flashSaleCampaign.findUnique({ where: { id } });
+    if (!existing) throw new AppError('Flash Sale campaign not found', 404);
+    if (existing.publishedAt || existing.status !== FlashSaleStatus.DRAFT) {
+      const cancellableStatuses: FlashSaleStatus[] = [
+        FlashSaleStatus.ACTIVE,
+        FlashSaleStatus.SCHEDULED,
+        FlashSaleStatus.PAUSED,
+      ];
+      if (cancellableStatuses.includes(existing.status)) {
+        await flashSaleService.setCampaignStatus(
+          id,
+          FlashSaleStatus.CANCELLED as Parameters<typeof flashSaleService.setCampaignStatus>[1],
+          req.user!.userId,
+        );
+        return ResponseUtil.success(res, null, 'Published campaign cancelled; notification history was retained');
+      }
+      throw new AppError('Published campaign history is retained. Use the cancellation action before archiving.', 409);
+    }
     await prisma.$transaction(async (tx) => {
       await tx.flashSaleReservation.deleteMany({ where: { campaignId: id } });
       await tx.flashSaleItem.deleteMany({ where: { campaignId: id } });
@@ -366,6 +387,48 @@ router.post('/:id/cancel', async (req: Request, res: Response, next: NextFunctio
       req.user!.userId
     );
     ResponseUtil.success(res, updated, 'Campaign cancelled');
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/:id/notifications', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id);
+    const exists = await prisma.flashSaleCampaign.findUnique({ where: { id }, select: { id: true } });
+    if (!exists) throw new AppError('Flash Sale campaign not found', 404);
+    ResponseUtil.success(res, await campaignNotificationService.getHistory('FLASH_SALE', id));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/:id/notifications/:eventId/recipients', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const campaignId = String(req.params.id);
+    const eventId = String(req.params.eventId);
+    const event = await prisma.campaignNotificationEvent.findFirst({ where: { id: eventId, flashSaleCampaignId: campaignId } });
+    if (!event) throw new AppError('Campaign notification event not found', 404);
+    const result = await campaignNotificationService.getRecipients(
+      eventId,
+      typeof req.query.status === 'string' ? req.query.status : undefined,
+      Number(req.query.page || 1),
+      Number(req.query.limit || 50),
+    );
+    ResponseUtil.success(res, result);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/:id/notifications/:eventId/retry', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const campaignId = String(req.params.id);
+    const eventId = String(req.params.eventId);
+    const event = await prisma.campaignNotificationEvent.findFirst({ where: { id: eventId, flashSaleCampaignId: campaignId } });
+    if (!event) throw new AppError('Campaign notification event not found', 404);
+    const result = await campaignNotificationService.retryFailed(eventId, req.user!.userId);
+    ResponseUtil.success(res, result, 'Failed campaign notifications have been queued for retry');
   } catch (error) {
     next(error);
   }

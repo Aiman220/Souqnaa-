@@ -61,12 +61,16 @@ export interface TimeSeriesPoint {
   date: string;
   timestamp: string;
   grossSales: number;
+  grossSalesExact?: string;
   netSales: number;
+  netSalesExact?: string;
   ordersCount: number;
   unitsSold: number;
   aov: number;
   commission: number;
+  commissionExact?: string;
   tax: number;
+  taxExact?: string;
   refunds: number;
   refundsExact?: string;
   cancelledAmount?: number;

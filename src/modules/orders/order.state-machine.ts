@@ -24,6 +24,8 @@ import { SellerFinancialRiskService } from '../commission/seller-financial-risk.
 import { SellerReserveService } from '../commission/seller-reserve.service';
 import { CustomerCodEligibilityService } from '../payments/customer-cod-eligibility.service';
 import { TaxMath } from '../tax/tax.math';
+import { FinancialAdjustmentService } from '../financial-adjustments/financial-adjustment.service';
+import { AnalyticsCacheService } from '../analytics/services/analytics-cache.service';
 
 /**
  * Valid transitions for Seller Orders / Orders based on current status.
@@ -407,6 +409,8 @@ export class OrderStateMachine {
             sellerOrder.order.payment.status === PaymentStatus.PARTIALLY_REFUNDED ||
             sellerOrder.order.payment.paidAt !== null)
         );
+        let cancellationRefundAmount = TaxMath.toDecimal(0);
+        let refundLedgerEntryId: string | null = null;
 
         if (isPaid) {
           // Query sibling seller orders for this parent order
@@ -467,7 +471,7 @@ export class OrderStateMachine {
           }
 
           if (refundAmount > 0) {
-            await CustomerWalletService.creditForOrderRefund(
+            const refundCredit = await CustomerWalletService.creditForOrderRefund(
               {
                 customerId: sellerOrder.order.userId,
                 orderId: sellerOrder.orderId,
@@ -482,6 +486,8 @@ export class OrderStateMachine {
               },
               tx
             );
+            refundLedgerEntryId = (refundCredit as any).ledgerEntry?.id || null;
+            cancellationRefundAmount = TaxMath.toDecimal(refundAmount);
 
             const isOrderFullyRefunded = TaxMath.subtract(maxRemainingToRefund, refundAmount) <= 0.01;
             await tx.payment.update({
@@ -495,7 +501,36 @@ export class OrderStateMachine {
               await OrderStateMachine.releasePromotionsAndVouchersOnCancellation(tx, sellerOrder.orderId);
             }
           }
+
         }
+
+        const cancelledValue = TaxMath.nonNegativeExact(
+          TaxMath.subtractExact(
+            TaxMath.addExact(
+              TaxMath.addExact(sellerOrder.subtotal, sellerOrder.customerDeliveryCharge ?? sellerOrder.deliveryFee ?? 0),
+              sellerOrder.taxAmount ?? 0
+            ),
+            sellerOrder.voucherDiscountAmount ?? 0
+          )
+        );
+        await FinancialAdjustmentService.record(tx, {
+          kind: 'ORDER_CANCELLED',
+          idempotencyKey: `order-cancel:seller-order:${sellerOrder.id}`,
+          orderId: sellerOrder.orderId,
+          sellerId: sellerOrder.sellerId,
+          amount: cancellationRefundAmount,
+          currency: sellerOrder.order.currency || 'YER',
+          referenceId: refundLedgerEntryId,
+          description: `Seller order cancellation adjustment ${sellerOrder.sellerOrderNumber || sellerOrder.id}`,
+          metadata: {
+            sellerOrderId: sellerOrder.id,
+            cancelledValueExact: cancelledValue.toFixed(2),
+            customerRefundExact: cancellationRefundAmount.toFixed(2),
+            status: targetStatusStr,
+            changedBy,
+            changedByRole,
+          },
+        });
       } else if (targetStatusStr === 'DELIVERED') {
         const wasDelivered = currentStatus === 'DELIVERED';
         // Permanent stock deduction & sold count increment (Idempotent: only if not previously delivered)
@@ -831,7 +866,7 @@ export class OrderStateMachine {
             }
 
             if (retRefundAmt > 0) {
-              await CustomerWalletService.creditForOrderRefund(
+              const refundCredit = await CustomerWalletService.creditForOrderRefund(
                 {
                   customerId: sellerOrder.order.userId,
                   orderId: sellerOrder.orderId,
@@ -844,6 +879,33 @@ export class OrderStateMachine {
               );
 
               const isOrderFullyRefunded = TaxMath.subtract(maxRemainingToRefund, retRefundAmt) <= 0.01;
+              await FinancialAdjustmentService.record(tx, {
+                kind: isOrderFullyRefunded ? 'FULL_REFUND_COMPLETED' : 'PARTIAL_REFUND_COMPLETED',
+                idempotencyKey: `return-completion:seller-order:${sellerOrder.id}`,
+                orderId: sellerOrder.orderId,
+                sellerId: sellerOrder.sellerId,
+                amount: retRefundAmt,
+                currency: sellerOrder.order.currency || 'YER',
+                referenceId: (refundCredit as any).ledgerEntry?.id || null,
+                description: `Return refund adjustment ${sellerOrder.sellerOrderNumber || sellerOrder.id}`,
+                metadata: {
+                  sellerOrderId: sellerOrder.id,
+                  customerRefundExact: TaxMath.toDecimal(retRefundAmt).toFixed(2),
+                  cumulativeOrderRefundExact: TaxMath.addExact(priorRefundTotal, retRefundAmt).toFixed(2),
+                  returnedValueExact: TaxMath.nonNegativeExact(
+                    TaxMath.subtractExact(
+                      TaxMath.addExact(
+                        TaxMath.addExact(sellerOrder.subtotal, sellerOrder.customerDeliveryCharge ?? sellerOrder.deliveryFee ?? 0),
+                        sellerOrder.taxAmount ?? 0
+                      ),
+                      sellerOrder.voucherDiscountAmount ?? 0
+                    )
+                  ).toFixed(2),
+                  status: 'COMPLETED',
+                  changedBy,
+                  changedByRole,
+                },
+              });
               await tx.payment.update({
                 where: { orderId: sellerOrder.orderId },
                 data: {
@@ -941,6 +1003,10 @@ export class OrderStateMachine {
       maxWait: 10000,
       timeout: 30000,
     });
+
+    if (isCancellationOrRejection || targetStatusStr === 'RETURN_APPROVED') {
+      AnalyticsCacheService.invalidateFinancialReports();
+    }
 
     // 6. Realtime WebSocket Broadcast
     try {
@@ -1493,6 +1559,8 @@ export class OrderStateMachine {
 
       // 3. Handle Payment & Direct Wallet Refund
       if (isCancellationOrRejection) {
+        let actualRefundAmount = TaxMath.toDecimal(0);
+        let refundLedgerEntryId: string | null = null;
         const isPaid = Boolean(
           order.payment &&
           (order.payment.status === PaymentStatus.PAID ||
@@ -1511,9 +1579,10 @@ export class OrderStateMachine {
           const priorRefundTotal = TaxMath.sumExact(priorRefundLedgers.map((l: any) => l.amount ?? 0));
           const fullOrderPayment = TaxMath.toDecimal(order.total ?? 0);
           const remainingToRefund = TaxMath.nonNegative(TaxMath.subtract(fullOrderPayment, priorRefundTotal));
+          actualRefundAmount = TaxMath.toDecimal(remainingToRefund);
 
           if (remainingToRefund > 0) {
-            await CustomerWalletService.creditForOrderRefund(
+            const refundCredit = await CustomerWalletService.creditForOrderRefund(
               {
                 customerId: order.userId,
                 orderId: order.id,
@@ -1524,6 +1593,7 @@ export class OrderStateMachine {
               },
               tx
             );
+            refundLedgerEntryId = (refundCredit as any).ledgerEntry?.id || null;
           }
 
           await tx.payment.update({
@@ -1531,6 +1601,28 @@ export class OrderStateMachine {
             data: { status: PaymentStatus.REFUNDED },
           });
         }
+
+        await FinancialAdjustmentService.record(tx, {
+          kind: 'ORDER_CANCELLED',
+          idempotencyKey: `order-cancel:parent-order:${order.id}`,
+          orderId: order.id,
+          amount: actualRefundAmount,
+          currency: order.currency || 'YER',
+          referenceId: refundLedgerEntryId,
+          description: `Parent order cancellation adjustment ${order.orderNumber}`,
+          metadata: {
+            cancelledValueExact: TaxMath.toDecimal(order.total).toFixed(2),
+            customerRefundExact: actualRefundAmount.toFixed(2),
+            subtotalExact: TaxMath.toDecimal(order.subtotal).toFixed(2),
+            deliveryExact: TaxMath.toDecimal(order.deliveryFee).toFixed(2),
+            discountExact: TaxMath.toDecimal(order.discountAmount).toFixed(2),
+            taxExact: TaxMath.toDecimal(order.taxAmount).toFixed(2),
+            sellerOrderIds: order.sellerOrders.map((sellerOrder: any) => sellerOrder.id),
+            status: targetStatusStr,
+            changedBy,
+            changedByRole,
+          },
+        });
       } else if (targetStatusStr === 'DELIVERED') {
         if (order.payment && order.payment.status === PaymentStatus.PENDING) {
           await tx.payment.update({
@@ -1584,6 +1676,8 @@ export class OrderStateMachine {
       maxWait: 10000,
       timeout: 30000,
     });
+
+    if (isCancellationOrRejection) AnalyticsCacheService.invalidateFinancialReports();
 
     // 6. Broadcast via Socket
     try {

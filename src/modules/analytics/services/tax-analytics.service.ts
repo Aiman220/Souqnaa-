@@ -5,16 +5,22 @@ import { TaxMath } from '../../tax/tax.math';
 
 export interface TaxAnalyticsReport {
   taxableSales: number;
+  taxableSalesExact: string;
   exemptSales: number;
   taxCollected: number;
+  taxCollectedExact: string;
   taxRefunded: number;
+  taxRefundedExact: string;
   netTax: number;
+  netTaxExact: string;
   effectiveTaxRate: number;
   byCategory: {
     categoryId: string;
     categoryNameAr: string;
     taxableAmount: number;
+    taxableAmountExact: string;
     taxAmount: number;
+    taxAmountExact: string;
   }[];
   authoritativeSource: 'TAX_ENGINE_SNAPSHOTS';
   ruleVersionsApplied: string[];
@@ -57,7 +63,14 @@ export class TaxAnalyticsService {
     const refundTaxRecords = await prisma.refundTaxRecord.findMany({
       where: {
         createdAt: { gte: range.startDate, lte: range.endDate },
-        ...(sellerId ? { sellerOrderId: { in: (await prisma.sellerOrder.findMany({ where: { sellerId }, select: { id: true } })).map((s) => s.id) } } : {}),
+        ...(sellerId
+          ? {
+              OR: [
+                { sellerOrderId: { in: (await prisma.sellerOrder.findMany({ where: { sellerId }, select: { id: true } })).map((s) => s.id) } },
+                { refundRequest: { sellerId } },
+              ],
+            }
+          : {}),
       },
       select: { refundedTax: true },
     });
@@ -94,15 +107,21 @@ export class TaxAnalyticsService {
       categoryId: cId,
       categoryNameAr: d.nameAr,
       taxableAmount: TaxMath.toNumber(d.taxable),
+      taxableAmountExact: d.taxable.toFixed(2),
       taxAmount: TaxMath.toNumber(d.tax),
+      taxAmountExact: d.tax.toFixed(2),
     })).sort((a, b) => b.taxAmount - a.taxAmount);
 
     return {
       taxableSales: TaxMath.toNumber(taxableSales),
+      taxableSalesExact: taxableSales.toFixed(2),
       exemptSales: TaxMath.toNumber(exemptSales),
       taxCollected: TaxMath.toNumber(taxCollected),
+      taxCollectedExact: taxCollected.toFixed(2),
       taxRefunded: TaxMath.toNumber(taxRefunded),
+      taxRefundedExact: taxRefunded.toFixed(2),
       netTax: TaxMath.toNumber(netTax),
+      netTaxExact: netTax.toFixed(2),
       effectiveTaxRate,
       byCategory,
       authoritativeSource: 'TAX_ENGINE_SNAPSHOTS',

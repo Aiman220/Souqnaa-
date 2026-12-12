@@ -14,6 +14,10 @@ import { notificationDispatcher } from '../notifications/services/notification-d
 import { NotificationEventFactory } from '../notifications/events/domain-events';
 import { adminNotificationRouter } from '../notifications/services/admin-notification-router.service';
 import { NotificationCategory, NotificationPriority } from '../notifications/notification.types';
+import {
+  enqueueAdminWorkflowEventInTransaction,
+  deliverQueuedAdminWorkflowNotifications,
+} from '../notifications/services/admin-workflow-notification.service';
 import { CustomerWalletService } from '../wallet/customer-wallet.service';
 import { RefundService } from '../refunds/services/refund.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
@@ -314,10 +318,26 @@ export class DisputeService {
         },
       });
 
-      return { dispute, order, targetSeller, refundReq };
+      const workflowNotificationIds = await enqueueAdminWorkflowEventInTransaction(tx, {
+        module: 'DISPUTES',
+        eventType: 'CREATED',
+        entityId: dispute.id,
+        idempotencyKey: `dispute-created:${dispute.id}`,
+        requiredPermission: 'disputes:resolve',
+        category: NotificationCategory.REFUND,
+        titleAr: `نزاع جديد على الطلب #${order.orderNumber}`,
+        titleEn: `New dispute on order #${order.orderNumber}`,
+        messageAr: `تم فتح نزاع جديد للطلب #${order.orderNumber} بسبب: ${reason}`,
+        messageEn: `New dispute opened for order #${order.orderNumber} for reason: ${reason}`,
+        deepLink: `/admin/disputes?disputeId=${encodeURIComponent(dispute.id)}`,
+        subjectId: customerId,
+        subjectType: 'CUSTOMER',
+      });
+      return { dispute, order, targetSeller, refundReq, workflowNotificationIds };
     });
 
-    const { dispute, refundReq: finalRefundReq } = result;
+    const { dispute, refundReq: finalRefundReq, workflowNotificationIds } = result;
+    await deliverQueuedAdminWorkflowNotifications(workflowNotificationIds);
 
     // Real-time broadcasts
     try {
@@ -412,27 +432,6 @@ export class DisputeService {
         );
       }
 
-      // Notify authorized administrators via RBAC
-      dispatches.push(
-        adminNotificationRouter.routeAndDispatch({
-          eventType: 'DISPUTE_CREATED',
-          category: NotificationCategory.REFUND,
-          priority: NotificationPriority.HIGH,
-          titleAr: `نزاع جديد على الطلب #${order.orderNumber}`,
-          titleEn: `New dispute on order #${order.orderNumber}`,
-          messageAr: `تم فتح نزاع جديد للطلب #${order.orderNumber} بسبب: ${reason}`,
-          messageEn: `New dispute opened for order #${order.orderNumber} for reason: ${reason}`,
-          referenceId: dispute.id,
-          data: {
-            disputeId: dispute.id,
-            orderId: order.id,
-            orderNumber: order.orderNumber,
-            reason,
-            deepLink: `souqnaa://admin/disputes/${dispute.id}`,
-          },
-        })
-      );
-
       await Promise.allSettled(dispatches);
     } catch (notifErr) {
       console.error('[DisputeService] Notification dispatch error:', notifErr);
@@ -480,7 +479,7 @@ export class DisputeService {
       }
     }
 
-    const updatedDispute = await prisma.$transaction(async (tx) => {
+    const sellerResponseResult = await prisma.$transaction(async (tx) => {
       const timestamp = new Date().toISOString();
       const updatedNotes = `${dispute.adminNotes || ''}\n[${timestamp}] رد المتجر: ${response}`.trim();
 
@@ -551,8 +550,25 @@ export class DisputeService {
         },
       });
 
-      return updated;
+      const workflowNotificationIds = await enqueueAdminWorkflowEventInTransaction(tx, {
+        module: 'DISPUTES',
+        eventType: 'SELLER_RESPONSE',
+        entityId: dispute.id,
+        idempotencyKey: `dispute-seller-response:${dispute.id}:${updated.updatedAt.toISOString()}`,
+        requiredPermission: 'disputes:resolve',
+        category: NotificationCategory.REFUND,
+        titleAr: 'رد جديد من التاجر على نزاع',
+        titleEn: 'New seller response on a dispute',
+        messageAr: 'أرسل التاجر رداً جديداً على النزاع.',
+        messageEn: 'The seller sent a new response on the dispute.',
+        deepLink: `/admin/disputes?disputeId=${encodeURIComponent(dispute.id)}`,
+        subjectId: dispute.sellerId,
+        subjectType: 'SELLER',
+      });
+      return { updated, workflowNotificationIds };
     });
+    const updatedDispute = sellerResponseResult.updated;
+    await deliverQueuedAdminWorkflowNotifications(sellerResponseResult.workflowNotificationIds);
 
     // Real-time broadcasts
     try {
@@ -577,7 +593,7 @@ export class DisputeService {
     // Notifications
     try {
       // Notify Customer
-      notificationDispatcher.dispatch(
+      await notificationDispatcher.dispatch(
         NotificationEventFactory.disputeEvent({
           eventType: 'DISPUTE_SELLER_RESPONDED',
           recipientId: dispute.customerId,
@@ -641,18 +657,38 @@ export class DisputeService {
       });
     }
 
-    const evidence = await prisma.refundEvidence.create({
-      data: {
-        refundRequestId: refundReq.id,
-        uploadedBy: userId,
-        uploadedByRole: role,
-        fileUrl,
-        fileType: fileType || 'image/jpeg',
-        fileSize: fileSize || 0,
-        mimeType: mimeType || 'image/jpeg',
-        description: description || null,
-      },
+    const evidenceResult = await prisma.$transaction(async (tx) => {
+      const evidence = await tx.refundEvidence.create({
+        data: {
+          refundRequestId: refundReq.id,
+          uploadedBy: userId,
+          uploadedByRole: role,
+          fileUrl,
+          fileType: fileType || 'image/jpeg',
+          fileSize: fileSize || 0,
+          mimeType: mimeType || 'image/jpeg',
+          description: description || null,
+        },
+      });
+      const notificationIds = await enqueueAdminWorkflowEventInTransaction(tx, {
+        module: 'DISPUTES',
+        eventType: 'ATTACHMENT_UPLOADED',
+        entityId: dispute.id,
+        idempotencyKey: `dispute-evidence:${evidence.id}`,
+        requiredPermission: 'disputes:resolve',
+        category: NotificationCategory.REFUND,
+        titleAr: role === RefundActorType.SELLER ? 'مرفق جديد من التاجر في نزاع' : 'مرفق جديد من العميل في نزاع',
+        titleEn: role === RefundActorType.SELLER ? 'New seller attachment on a dispute' : 'New customer attachment on a dispute',
+        messageAr: role === RefundActorType.SELLER ? 'أضاف التاجر مستنداً إلى النزاع.' : 'أضاف العميل مستنداً إلى النزاع.',
+        messageEn: role === RefundActorType.SELLER ? 'The seller added an attachment to the dispute.' : 'The customer added an attachment to the dispute.',
+        deepLink: `/admin/disputes?disputeId=${encodeURIComponent(dispute.id)}`,
+        subjectId: userId,
+        subjectType: role === RefundActorType.SELLER ? 'SELLER' : 'CUSTOMER',
+      });
+      return { evidence, notificationIds };
     });
+    const evidence = evidenceResult.evidence;
+    await deliverQueuedAdminWorkflowNotifications(evidenceResult.notificationIds);
 
     // Real-time broadcasts
     try {
@@ -717,38 +753,89 @@ export class DisputeService {
       throw new AppError('غير مصرح لك بالمشاركة في هذا النزاع', 403);
     }
 
-    let refundReq = await prisma.refundRequest.findFirst({
-      where: { orderId: dispute.orderId },
-      orderBy: { createdAt: 'desc' },
-    });
+    const messageResult = await prisma.$transaction(async (tx) => {
+      let refundReq = await tx.refundRequest.findFirst({
+        where: { orderId: dispute.orderId },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (!refundReq) {
+        refundReq = await tx.refundRequest.create({
+          data: {
+            refundNumber: `REF-DSP-${dispute.id.substring(0, 8)}`,
+            orderId: dispute.orderId,
+            customerId: dispute.customerId,
+            sellerId: dispute.sellerId,
+            status: RefundStatus.ADMIN_REVIEW,
+            reasonText: dispute.reason,
+            description: dispute.description,
+            requestedAmount: dispute.refundAmount || 0,
+          },
+        });
+      }
 
-    if (!refundReq) {
-      refundReq = await prisma.refundRequest.create({
+      const createdMsg = await tx.refundMessage.create({
         data: {
-          refundNumber: `REF-DSP-${dispute.id.substring(0, 8)}`,
-          orderId: dispute.orderId,
-          customerId: dispute.customerId,
-          sellerId: dispute.sellerId,
-          status: RefundStatus.ADMIN_REVIEW,
-          reasonText: dispute.reason,
-          description: dispute.description,
-          requestedAmount: dispute.refundAmount || 0,
+          refundRequestId: refundReq.id,
+          senderId,
+          senderRole,
+          message,
+          isPrivateAdminNote: senderRole === RefundActorType.ADMIN && isPrivateAdminNote,
+        },
+        include: {
+          sender: { select: { id: true, firstName: true, lastName: true, role: true } },
         },
       });
-    }
 
-    const createdMsg = await prisma.refundMessage.create({
-      data: {
-        refundRequestId: refundReq.id,
-        senderId,
-        senderRole,
-        message,
-        isPrivateAdminNote: senderRole === RefundActorType.ADMIN && isPrivateAdminNote,
-      },
-      include: {
-        sender: { select: { id: true, firstName: true, lastName: true, role: true } },
-      },
+      const workflowNotificationIds: string[] = [];
+      if (senderRole === RefundActorType.ADMIN) {
+        if (!createdMsg.isPrivateAdminNote) {
+          const senderName = `${createdMsg.sender?.firstName || ''} ${createdMsg.sender?.lastName || ''}`.trim();
+          for (const recipient of [
+            { userId: dispute.customerId, role: 'CUSTOMER' as const, suffix: 'customer' },
+            { userId: dispute.seller.userId, role: 'SELLER' as const, suffix: 'seller' },
+          ]) {
+            const queued = await notificationDispatcher.enqueueInTransaction(
+              tx,
+              NotificationEventFactory.disputeEvent({
+                eventType: 'DISPUTE_ADMIN_REPLIED',
+                recipientId: recipient.userId,
+                disputeId: dispute.id,
+                orderId: dispute.orderId,
+                senderName,
+                recipientRole: recipient.role,
+                idempotencyKey: `admin-dispute-reply:${createdMsg.id}:${recipient.suffix}`,
+              }),
+            );
+            if (queued.notificationId && !queued.deduplicated) {
+              workflowNotificationIds.push(queued.notificationId);
+            }
+          }
+        }
+      } else {
+        const subjectName = `${createdMsg.sender?.firstName || ''} ${createdMsg.sender?.lastName || ''}`.trim();
+        workflowNotificationIds.push(
+          ...await enqueueAdminWorkflowEventInTransaction(tx, {
+            module: 'DISPUTES',
+            eventType: senderRole === RefundActorType.SELLER ? 'SELLER_MESSAGE' : 'CUSTOMER_MESSAGE',
+            entityId: dispute.id,
+            idempotencyKey: `dispute-message:${createdMsg.id}`,
+            requiredPermission: 'disputes:resolve',
+            category: NotificationCategory.REFUND,
+            titleAr: senderRole === RefundActorType.SELLER ? 'رسالة جديدة من التاجر في نزاع' : 'رسالة جديدة من العميل في نزاع',
+            titleEn: senderRole === RefundActorType.SELLER ? 'New seller message on a dispute' : 'New customer message on a dispute',
+            messageAr: senderRole === RefundActorType.SELLER ? 'أرسل التاجر رسالة جديدة في النزاع.' : 'أرسل العميل رسالة جديدة في النزاع.',
+            messageEn: senderRole === RefundActorType.SELLER ? 'The seller sent a new message in the dispute.' : 'The customer sent a new message in the dispute.',
+            deepLink: `/admin/disputes?disputeId=${encodeURIComponent(dispute.id)}`,
+            subjectId: senderId,
+            subjectType: senderRole === RefundActorType.SELLER ? 'SELLER' : 'CUSTOMER',
+            subjectName,
+          }),
+        );
+      }
+      return { createdMsg, workflowNotificationIds };
     });
+    const createdMsg = messageResult.createdMsg;
+    await deliverQueuedAdminWorkflowNotifications(messageResult.workflowNotificationIds);
 
     // Real-time broadcast
     try {

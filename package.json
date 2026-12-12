@@ -21,6 +21,7 @@
     "test:infra": "ts-node tests/cloudflare-upstash-infrastructure.test.ts",
     "bootstrap:admin": "ts-node scripts/bootstrap-admin.ts",
     "test:performance": "ts-node tests/seller-performance.test.ts && ts-node tests/seller-performance-security.test.ts",
+    "test:campaign-notifications": "ts-node tests/campaign-notification-policy.test.ts",
     "test": "npm run security:gate",
     "test:images": "ts-node tests/image-delivery-optimization.test.ts",
     "test:upload": "ts-node tests/upload-pipeline.test.ts",

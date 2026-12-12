@@ -6,13 +6,18 @@ import { TaxMath } from '../../tax/tax.math';
 export interface SettlementAnalyticsReport {
   pendingCount: number;
   pendingVolume: number;
+  pendingVolumeExact: string;
   processingCount: number;
   processingVolume: number;
+  processingVolumeExact: string;
   completedCount: number;
   completedVolume: number;
+  completedVolumeExact: string;
   failedCount: number;
   failedVolume: number;
+  failedVolumeExact: string;
   totalSettlementValue: number;
+  totalSettlementValueExact: string;
   recentSettlements: {
     id: string;
     settlementNumber: string;
@@ -20,6 +25,7 @@ export interface SettlementAnalyticsReport {
     sellerName?: string;
     status: string;
     netPayout: number;
+    netPayoutExact: string;
     periodStart: Date;
     periodEnd: Date;
     createdAt: Date;
@@ -95,6 +101,7 @@ export class SettlementAnalyticsService {
         'تاجر',
       status: s.status,
       netPayout: TaxMath.toNumber(s.netSettlementAmount),
+      netPayoutExact: TaxMath.toDecimal(s.netSettlementAmount).toFixed(2),
       periodStart: s.periodStart,
       periodEnd: s.periodEnd,
       createdAt: s.createdAt,
@@ -103,13 +110,18 @@ export class SettlementAnalyticsService {
     return {
       pendingCount,
       pendingVolume: TaxMath.toNumber(pendingVolume),
+      pendingVolumeExact: pendingVolume.toFixed(2),
       processingCount,
       processingVolume: TaxMath.toNumber(processingVolume),
+      processingVolumeExact: processingVolume.toFixed(2),
       completedCount,
       completedVolume: TaxMath.toNumber(completedVolume),
+      completedVolumeExact: completedVolume.toFixed(2),
       failedCount,
       failedVolume: TaxMath.toNumber(failedVolume),
+      failedVolumeExact: failedVolume.toFixed(2),
       totalSettlementValue: TaxMath.toNumber(totalSettlementValue),
+      totalSettlementValueExact: totalSettlementValue.toFixed(2),
       recentSettlements,
       authoritativeSource: 'SETTLEMENT_ENGINE',
     };

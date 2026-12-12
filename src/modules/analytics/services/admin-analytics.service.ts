@@ -330,7 +330,7 @@ export class AdminAnalyticsService {
         tableHeaders: type === 'products'
           ? ['المعرف', 'اسم المنتج', 'SKU', 'الوحدات المباعة', 'الإيرادات', 'الطلبات', 'المخزون']
           : (type === 'commission'
-              ? ['المتجر', 'التاجر', 'إجمالي المبيعات', 'العمولة المستحقة', 'الرصيد المعلق']
+              ? ['البائع', 'إجمالي المبيعات', 'العمولة الإجمالية', 'عكس العمولة', 'صافي العمولة']
               : (type === 'leaderboard'
                   ? ['الترتيب', 'المتجر', 'المبيعات', 'الطلبات', 'الوحدات', 'نسبة الإلغاء', 'التقييم']
                   : ['التاريخ', 'إجمالي المبيعات', 'صافي المبيعات', 'الطلبات', 'الوحدات المباعة', 'قيمة الطلبات الملغاة', 'المبالغ المستردة'])),
@@ -345,12 +345,12 @@ export class AdminAnalyticsService {
               p.currentStock || 0,
             ])
           : (type === 'commission'
-              ? overview.sellerLeaderboard.map((s: any) => [
-                  s.storeName,
-                  s.ownerName || s.sellerName || '',
+              ? overview.commissionAnalytics.bySeller.map((s: any) => [
+                  s.sellerName,
                   `${s.grossSales} ر.ي`,
-                  `${s.commissionAmount || s.commissionGenerated || 0} ر.ي`,
-                  `${s.pendingSettlement || 0} ر.ي`,
+                  `${s.commissionAmountExact || s.commissionAmount} ر.ي`,
+                  `${s.commissionAdjustmentsExact || s.commissionAdjustments} ر.ي`,
+                  `${s.netCommissionAmountExact || s.netCommissionAmount} ر.ي`,
                 ])
               : (type === 'leaderboard'
                   ? overview.sellerLeaderboard.map((s: any, idx: number) => [
@@ -364,8 +364,8 @@ export class AdminAnalyticsService {
                     ])
                   : overview.timeSeries.map((t: any) => [
                       t.date,
-                      `${t.grossSales} ر.ي`,
-                      `${t.netSales || TaxMath.multiply(t.grossSales, 0.95)} ر.ي`,
+                      `${t.grossSalesExact || t.grossSales} ر.ي`,
+                      `${t.netSalesExact ?? t.netSales} ر.ي`,
                       t.ordersCount || t.orders,
                       t.unitsSold || 0,
                       `${t.cancelledAmountExact || t.cancelledAmount || 0} ر.ي`,
@@ -396,28 +396,26 @@ export class AdminAnalyticsService {
       const headers = ['التاريخ', 'إجمالي المبيعات (GMV)', 'صافي المبيعات', 'عدد الطلبات', 'الوحدات المباعة', 'متوسط قيمة الطلب (AOV)', 'قيمة الطلبات الملغاة', 'المبالغ المستردة', 'العملة'];
       const rows = overview.timeSeries.map((t: any) => [
         t.date,
-        t.grossSales,
-        t.netSales || TaxMath.multiply(t.grossSales, 0.95),
+        t.grossSalesExact || t.grossSales,
+        t.netSalesExact ?? t.netSales,
         t.ordersCount || t.orders,
         t.unitsSold || 0,
         t.aov || (t.ordersCount > 0 ? TaxMath.divide(t.grossSales, t.ordersCount) : 0),
-        t.cancelledAmountExact || t.cancelledAmount || 0,
-        t.refundsExact || t.refunds || 0,
+        t.cancelledAmountExact || t.cancelledAmount || '0.00',
+        t.refundsExact || t.refunds || '0.00',
         'YER',
       ]);
       return AnalyticsExportService.generateCsv(headers, rows);
     }
 
     if (type === 'commission') {
-      const headers = ['المتجر', 'التاجر', 'إجمالي المبيعات (ر.ي)', 'نسبة العمولة %', 'عمولة المنصة المحصلة (ر.ي)', 'المستحقات المعلقة (ر.ي)', 'المستحقات المصروفة (ر.ي)', 'العملة'];
-      const rows = overview.sellerLeaderboard.map((s: any) => [
-        s.storeName,
-        s.ownerName || s.sellerName || '',
+      const headers = ['البائع', 'إجمالي المبيعات (ر.ي)', 'العمولة الإجمالية (ر.ي)', 'عكس العمولة (ر.ي)', 'صافي عمولة المنصة (ر.ي)', 'العملة'];
+      const rows = overview.commissionAnalytics.bySeller.map((s: any) => [
+        s.sellerName,
         s.grossSales,
-        s.effectiveRate || '5.0%',
-        s.commissionAmount || s.commissionGenerated || 0,
-        s.pendingSettlement || 0,
-        s.settledAmount || 0,
+        s.commissionAmountExact || s.commissionAmount,
+        s.commissionAdjustmentsExact || s.commissionAdjustments,
+        s.netCommissionAmountExact || s.netCommissionAmount,
         'YER',
       ]);
       return AnalyticsExportService.generateCsv(headers, rows);

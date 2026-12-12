@@ -493,8 +493,8 @@ export class RecommendationService {
   }> {
     const cacheKey =
       serviceableStoreIds !== undefined
-        ? `recommendations:product_page:${productId}:v2:city:${cityId || 'all'}`
-        : `recommendations:product_page:${productId}:v2`;
+        ? `recommendations:product_page:${productId}:v3:city:${cityId || 'all'}`
+        : `recommendations:product_page:${productId}:v3`;
 
     if (!forceRefresh) {
       const cached = await redisService.getJson<any>(cacheKey);
@@ -518,7 +518,7 @@ export class RecommendationService {
           associationRulesService.getFrequentlyBoughtTogether(productId, 6),
           prisma.product.findUnique({
             where: { id: productId },
-            select: { categoryId: true },
+            include: { category: true },
           }),
         ]);
 
@@ -528,6 +528,45 @@ export class RecommendationService {
             p.categoryId === target?.categoryId &&
             isProductAvailable(p, storeIdSet)
         );
+
+        // Content matching can be sparse for products with short or generic
+        // names. Backfill from the same leaf category, ranked by the same
+        // brand/price/text signals, so the detail page still has useful
+        // alternatives without mixing in unrelated categories.
+        if (target?.categoryId && similar.length < 10) {
+          const excludedIds = [productId, ...similar.map((p: any) => p.id)];
+          const categoryProducts = await prisma.product.findMany({
+            where: {
+              ...buildActiveProductWhere(serviceableStoreIds),
+              categoryId: target.categoryId,
+              id: { notIn: excludedIds },
+            },
+            include: RECOMMENDATION_PRODUCT_INCLUDE,
+            orderBy: [
+              { soldCount: 'desc' },
+              { rating: 'desc' },
+              { createdAt: 'desc' },
+            ],
+            take: 50,
+          });
+
+          const rankedCategoryProducts = categoryProducts
+            .filter((product) => isProductAvailable(product, storeIdSet))
+            .map((product) => ({
+              ...product,
+              similarityScore: contentSimilarityService
+                .computeProductSimilarityScore(target, product).totalScore,
+              explanation: {
+                reason: 'Available in the same product category',
+                reasonAr: 'متوفر ضمن نفس فئة المنتج',
+                sourceType: 'CATEGORY_MATCH',
+              },
+            }))
+            .sort((a, b) => b.similarityScore - a.similarityScore);
+
+          similar.push(...rankedCategoryProducts.slice(0, 10 - similar.length));
+        }
+
         const fbtCandidates = fbtRaw.filter(
           (p: any) =>
             p.id !== productId &&

@@ -11,6 +11,10 @@ import { notificationDispatcher } from './services/notification-dispatcher';
 import { NotificationEventFactory } from './events/domain-events';
 import { NotificationCategory, NotificationPriority, NotificationChannel, AppType, normalizePriority } from './notification.types';
 import { adminNotificationRouter } from './services/admin-notification-router.service';
+import {
+  ADMIN_WORKFLOW_MODULES,
+  summarizeAdminWorkflowNotifications,
+} from './services/admin-workflow-notification.service';
 import { smtpEmailProvider } from './providers/email.provider';
 import { emailTrackingService } from './services/email-tracking.service';
 import { smsNotificationProvider } from './providers/sms.provider';
@@ -137,6 +141,67 @@ router.post('/webhooks/sms/alawael', async (req: Request, res: Response, next: N
 
 router.use(authenticate);
 
+async function getAdminWorkflowUnreadCounts(userId: string) {
+  const rows = await prisma.notification.findMany({
+    where: { userId, recipientType: 'ADMIN', isRead: false },
+    select: { data: true },
+  });
+  return summarizeAdminWorkflowNotifications(rows);
+}
+
+// Workflow counters are derived from this administrator's persisted notifications.
+router.get('/admin/workflow-unread-counts', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin privileges required');
+    const [unreadCount, workflowUnreadCounts] = await Promise.all([
+      prisma.notification.count({ where: { userId: req.user!.userId, isRead: false } }),
+      getAdminWorkflowUnreadCounts(req.user!.userId),
+    ]);
+    ResponseUtil.success(res, { unreadCount, workflowUnreadCounts });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Mark only this admin's notifications for the record they just opened.
+router.patch('/admin/workflow-notifications/read', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin privileges required');
+    const module = String(req.body?.module || '');
+    const entityId = String(req.body?.entityId || '').trim();
+    if (!(ADMIN_WORKFLOW_MODULES as readonly string[]).includes(module) || !entityId || entityId.length > 200) {
+      return ResponseUtil.badRequest(res, 'A valid workflow module and record ID are required');
+    }
+    const userId = req.user!.userId;
+    await prisma.notification.updateMany({
+      where: {
+        userId,
+        recipientType: 'ADMIN',
+        isRead: false,
+        AND: [
+          { data: { contains: `"module":"${module}"` } },
+          { data: { contains: `"entityId":"${entityId}"` } },
+        ],
+      },
+      data: { isRead: true, readAt: new Date() },
+    });
+    const [unreadCount, workflowUnreadCounts] = await Promise.all([
+      prisma.notification.count({ where: { userId, isRead: false } }),
+      getAdminWorkflowUnreadCounts(userId),
+    ]);
+    SocketService.get()?.emitNotificationBadge(userId, unreadCount);
+    SocketService.get()?.emitToUser(userId, 'notification:workflow_read', {
+      module,
+      entityId,
+      unreadCount,
+      workflowUnreadCounts,
+    });
+    ResponseUtil.success(res, { unreadCount, workflowUnreadCounts });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // ==============================================================================
 // 1. NOTIFICATION CENTER (CUSTOMER / SELLER / ADMIN)
 // ==============================================================================
@@ -153,9 +218,8 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
     const recipientType = req.query.recipientType as string | undefined;
     const unreadOnly = req.query.unread === 'true';
 
-    const userFilter: any = req.user!.role === 'ADMIN'
-      ? { OR: [{ userId: req.user!.userId }, { recipientType: 'ADMIN' }] }
-      : { userId: req.user!.userId };
+    // Notifications are per recipient, including admin alerts. Never expose another admin's rows.
+    const userFilter: any = { userId: req.user!.userId };
 
     const where: any = { ...userFilter };
     if (recipientType && recipientType !== 'ALL') {
@@ -339,9 +403,7 @@ router.post('/admin/route-alert', async (req: Request, res: Response, next: Next
 // GET /api/v1/notifications/unread-count — Light & fast unread counter
 router.get('/unread-count', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const userFilter: any = req.user!.role === 'ADMIN'
-      ? { OR: [{ userId: req.user!.userId }, { recipientType: 'ADMIN' }] }
-      : { userId: req.user!.userId };
+    const userFilter: any = { userId: req.user!.userId };
     const unreadCount = await prisma.notification.count({
       where: { ...userFilter, isRead: false },
     });
@@ -355,9 +417,7 @@ router.get('/unread-count', async (req: Request, res: Response, next: NextFuncti
 router.all('/read-all', async (req: Request, res: Response, next: NextFunction) => {
   if (req.method !== 'PATCH' && req.method !== 'PUT' && req.method !== 'POST') return next();
   try {
-    const userFilter: any = req.user!.role === 'ADMIN'
-      ? { OR: [{ userId: req.user!.userId }, { recipientType: 'ADMIN' }] }
-      : { userId: req.user!.userId };
+    const userFilter: any = { userId: req.user!.userId };
     await prisma.notification.updateMany({
       where: { ...userFilter, isRead: false },
       data: { isRead: true, readAt: new Date() },
@@ -377,9 +437,7 @@ router.all('/:id/read', async (req: Request, res: Response, next: NextFunction) 
   if (req.method !== 'PATCH' && req.method !== 'PUT' && req.method !== 'POST') return next();
   try {
     const id = String(req.params.id);
-    const userFilter: any = req.user!.role === 'ADMIN'
-      ? { OR: [{ userId: req.user!.userId }, { recipientType: 'ADMIN' }] }
-      : { userId: req.user!.userId };
+    const userFilter: any = { userId: req.user!.userId };
     const notif = await prisma.notification.updateMany({
       where: { id, ...userFilter },
       data: { isRead: true, readAt: new Date() },

@@ -10,6 +10,11 @@ import { remoteConfigService } from '../remote-config/remote-config.service';
 import { financialLimiter } from '../../middleware/rate-limiter.middleware';
 import { requireIntegrity } from '../integrity/integrity.middleware'; // AR-2.5
 import { parseYERAmount } from '../../utils/non-negative-money.util';
+import {
+  enqueueAdminWorkflowEventInTransaction,
+  deliverQueuedAdminWorkflowNotifications,
+} from '../notifications/services/admin-workflow-notification.service';
+import { NotificationCategory } from '../notifications/notification.types';
 
 const router = Router();
 router.use(authenticate);
@@ -253,7 +258,6 @@ router.post('/withdraw', financialLimiter, requireIntegrity('WALLET_WITHDRAWAL')
       'admin:customer_withdrawal_created',
       { withdrawalId: result.id, status: result.status }
     );
-
     ResponseUtil.created(res, result, 'تم تقديم طلب السحب بنجاح وسيتم معالجته في أقرب وقت');
   } catch (error) {
     next(error);
@@ -339,20 +343,39 @@ router.post('/deposits', financialLimiter, async (req: Request, res: Response, n
       );
     }
 
-    const deposit = await prisma.walletDeposit.create({
-      data: {
-        userType: 'CUSTOMER',
-        userId,
-        amount: parsedAmount,
-        currency: 'YER',
-        walletProvider: cleanProvider,
-        transferReference: cleanRef,
-        proofImageUrl: proofImageUrl.trim(),
-        senderName: senderName ? String(senderName).trim() : null,
-        senderPhone: senderPhone ? String(senderPhone).trim() : null,
-        status: 'PENDING',
-      },
+    const { deposit, workflowNotificationIds } = await prisma.$transaction(async (tx) => {
+      const createdDeposit = await tx.walletDeposit.create({
+        data: {
+          userType: 'CUSTOMER',
+          userId,
+          amount: parsedAmount,
+          currency: 'YER',
+          walletProvider: cleanProvider,
+          transferReference: cleanRef,
+          proofImageUrl: proofImageUrl.trim(),
+          senderName: senderName ? String(senderName).trim() : null,
+          senderPhone: senderPhone ? String(senderPhone).trim() : null,
+          status: 'PENDING',
+        },
+      });
+      const notificationIds = await enqueueAdminWorkflowEventInTransaction(tx, {
+        module: 'CUSTOMER_DEPOSITS',
+        eventType: 'REQUESTED',
+        entityId: createdDeposit.id,
+        idempotencyKey: `customer-deposit-requested:${createdDeposit.id}`,
+        requiredPermission: 'finance:payments',
+        category: NotificationCategory.PAYMENT,
+        titleAr: 'طلب إيداع جديد من عميل',
+        titleEn: 'New customer deposit request',
+        messageAr: 'يوجد طلب إيداع جديد من عميل بانتظار المراجعة.',
+        messageEn: 'A customer deposit request is waiting for review.',
+        deepLink: `/admin/finance?tab=customer-deposits&recordId=${encodeURIComponent(createdDeposit.id)}`,
+        subjectId: userId,
+        subjectType: 'CUSTOMER',
+      });
+      return { deposit: createdDeposit, workflowNotificationIds: notificationIds };
     });
+    await deliverQueuedAdminWorkflowNotifications(workflowNotificationIds);
 
     // Real-time broadcast
     SocketService.get()?.emitToUser(userId, 'customer:deposit_created', deposit);

@@ -25,6 +25,7 @@ import { OrderStateMachine } from '../orders/order.state-machine';
 import { SocketService } from '../../services/websocket/socket.service';
 import { CustomerWalletService } from '../wallet/customer-wallet.service';
 import { RefundService } from '../refunds/services/refund.service';
+import { FinancialAdjustmentService } from '../financial-adjustments/financial-adjustment.service';
 import { OrderInvoiceService } from '../../services/orders/order-invoice.service';
 import { notificationDispatcher } from '../notifications/services/notification-dispatcher';
 import { NotificationEventFactory } from '../notifications/events/domain-events';
@@ -116,6 +117,7 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
       inactiveProducts,
       totalOrders,
       totalCancelledOrdersResult,
+      totalCancelledSellerOrders,
       totalRefundAmount,
       totalRevenueResult,
       totalCommissionResult,
@@ -155,6 +157,26 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
         },
         _sum: { total: true },
         _count: { id: true },
+      }),
+      prisma.sellerOrder.findMany({
+        where: {
+          status: {
+            in: [
+              SellerOrderStatus.CANCELLED_BY_CUSTOMER,
+              SellerOrderStatus.CANCELLED_BY_SELLER,
+              SellerOrderStatus.REJECTED_BY_SELLER,
+              SellerOrderStatus.CANCELLED_BY_ADMIN,
+            ],
+          },
+        },
+        select: {
+          orderId: true,
+          subtotal: true,
+          customerDeliveryCharge: true,
+          deliveryFee: true,
+          taxAmount: true,
+          voucherDiscountAmount: true,
+        },
       }),
       RefundMetricsService.getCompletedRefundAmount(),
       prisma.order.aggregate({ _sum: { total: true } }),
@@ -212,6 +234,47 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
       }).catch(() => []),
     ]);
 
+    const cancelledParentOrders = await prisma.order.findMany({
+      where: {
+        status: {
+          in: [
+            OrderStatus.CANCELLED_BY_CUSTOMER,
+            OrderStatus.CANCELLED_BY_SELLER,
+            OrderStatus.REJECTED_BY_SELLER,
+            OrderStatus.CANCELLED_BY_ADMIN,
+          ],
+        },
+      },
+      select: { id: true, total: true },
+    });
+    const cancelledParentIds = new Set(cancelledParentOrders.map((order) => order.id));
+    const cancelledSellerValues = new Map<string, Prisma.Decimal>();
+    for (const order of totalCancelledSellerOrders) {
+      const value = TaxMath.nonNegativeExact(
+        TaxMath.subtractExact(
+          TaxMath.addExact(
+            TaxMath.addExact(order.subtotal, order.customerDeliveryCharge ?? order.deliveryFee ?? 0),
+            order.taxAmount ?? 0
+          ),
+          order.voucherDiscountAmount ?? 0
+        )
+      );
+      cancelledSellerValues.set(
+        order.orderId,
+        TaxMath.addExact(cancelledSellerValues.get(order.orderId) ?? 0, value)
+      );
+    }
+    let totalCancelledAmount = Array.from(cancelledSellerValues.entries())
+      .filter(([orderId]) => !cancelledParentIds.has(orderId))
+      .reduce((sum, [, amount]) => TaxMath.addExact(sum, amount), new Prisma.Decimal(0));
+    for (const order of cancelledParentOrders) {
+      totalCancelledAmount = TaxMath.addExact(totalCancelledAmount, order.total);
+    }
+    const totalCancelledOrderCount = new Set([
+      ...cancelledParentIds,
+      ...cancelledSellerValues.keys(),
+    ]).size;
+
     ResponseUtil.success(res, {
       kpis: {
         totalUsers,
@@ -221,8 +284,8 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
         totalProducts,
         pendingProducts: inactiveProducts,
         totalOrders,
-        totalCancelledOrders: totalCancelledOrdersResult._count.id || 0,
-        totalCancelledAmountExact: TaxMath.toDecimal(totalCancelledOrdersResult._sum.total).toFixed(2),
+        totalCancelledOrders: totalCancelledOrderCount || totalCancelledOrdersResult._count.id || 0,
+        totalCancelledAmountExact: totalCancelledAmount.toFixed(2),
         totalRefundAmountExact: totalRefundAmount.toFixed(2),
         totalRevenue: totalRevenueResult._sum.total || 0,
         totalCommission: totalCommissionResult._sum.commissionAmount || 0,
@@ -3339,6 +3402,8 @@ router.post('/refunds/:id/process', requirePermission('finance:payments', 'dispu
       const capturedAmount = Number(currentOrder.payment.amount ?? currentOrder.total);
       const alreadyRefunded = Number(priorRefunds._sum.amount ?? 0);
       const refundAmount = resolveRefundAmount(amount, capturedAmount, alreadyRefunded);
+      const isFullyRefunded = TaxMath.addExact(alreadyRefunded, refundAmount)
+        .greaterThanOrEqualTo(TaxMath.subtractExact(capturedAmount, '0.01'));
 
       const ref = await tx.refund.create({
         data: {
@@ -3351,27 +3416,31 @@ router.post('/refunds/:id/process', requirePermission('finance:payments', 'dispu
 
       await tx.payment.update({
         where: { orderId: currentOrder.id },
-        data: { status: PaymentStatus.REFUNDED },
+        data: { status: isFullyRefunded ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED },
       });
 
-      await tx.order.update({
-        where: { id: currentOrder.id },
-        data: { status: OrderStatus.REFUNDED },
-      });
+      if (isFullyRefunded) {
+        await tx.order.update({
+          where: { id: currentOrder.id },
+          data: { status: OrderStatus.REFUNDED },
+        });
+      }
 
+      let sourceTransactionId: string | null = null;
       if (currentOrder.userId) {
-        await CustomerWalletService.creditRefund(
+        const walletCredit = await CustomerWalletService.creditForOrderRefund(
           {
             customerId: currentOrder.userId,
-            amount: refundAmount,
-            refundId: ref.id,
-            currency: currentOrder.currency || 'YER',
+            orderId: currentOrder.id,
             orderNumber: currentOrder.orderNumber,
-            refundNumber: ref.id,
+            amount: refundAmount,
+            currency: currentOrder.currency || 'YER',
+            referenceType: `LEGACY_REFUND_${ref.id}`,
             adminUserId: req.user!.userId,
           },
           tx
         );
+        sourceTransactionId = (walletCredit as any).ledgerEntry?.id || null;
       }
 
       // Deduct from seller wallet
@@ -3383,11 +3452,32 @@ router.post('/refunds/:id/process', requirePermission('finance:payments', 'dispu
             orderId: currentOrder.id,
             currency: currentOrder.currency || 'YER',
             refundNumber: `REF-${ref.id.substring(0, 8).toUpperCase()}`,
+            sourceTransactionId,
           },
           refundAmount,
           tx
         );
       }
+
+      await FinancialAdjustmentService.record(tx, {
+        kind: isFullyRefunded ? 'FULL_REFUND_COMPLETED' : 'PARTIAL_REFUND_COMPLETED',
+        idempotencyKey: `legacy-refund:${ref.id}`,
+        orderId: currentOrder.id,
+        sellerId: currentOrder.sellerOrders[0]?.sellerId || null,
+        amount: refundAmount,
+        currency: currentOrder.currency || 'YER',
+        referenceId: sourceTransactionId || ref.id,
+        description: `Legacy admin refund ${ref.id}`,
+        metadata: {
+          refundRecordId: ref.id,
+          capturedAmountExact: TaxMath.toDecimal(capturedAmount).toFixed(2),
+          priorCompletedRefundsExact: TaxMath.toDecimal(alreadyRefunded).toFixed(2),
+          cumulativeRefundExact: TaxMath.addExact(alreadyRefunded, refundAmount).toFixed(2),
+          customerRefundExact: TaxMath.toDecimal(refundAmount).toFixed(2),
+          status: 'COMPLETED',
+          actorId: req.user!.userId,
+        },
+      });
 
       await tx.orderStatusHistory.create({
         data: {

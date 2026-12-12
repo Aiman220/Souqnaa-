@@ -507,10 +507,11 @@ export class TaxEngine {
     input: RefundTaxCalculationInput
   ): Promise<RefundTaxCalculationResult> {
     const { orderId, items, refundShipping, shippingRefundAmount } = input;
+    const client = input.tx || prisma;
 
     // Load original immutable order snapshots
-    const snapshots = await prisma.orderTaxSnapshot.findMany({
-      where: { orderId },
+    const snapshots = await client.orderTaxSnapshot.findMany({
+      where: { orderId, ...(input.sellerOrderId ? { sellerOrderId: input.sellerOrderId } : {}) },
     });
 
     if (snapshots.length === 0) {
@@ -520,6 +521,7 @@ export class TaxEngine {
         totalRefundableTax: 0,
         totalRefundableAmount: 0,
         shippingTaxRefund: 0,
+        shippingSellerOrderId: input.sellerOrderId || null,
         items: [],
         calculationReference: 'NO_TAX_RECORDED',
         currency: 'YER',
@@ -527,8 +529,11 @@ export class TaxEngine {
     }
 
     // Load past refund tax records to prevent duplicate tax refunds
-    const pastRefundRecords = await prisma.refundTaxRecord.findMany({
-      where: { orderId },
+    const pastRefundRecords = await client.refundTaxRecord.findMany({
+      where: {
+        orderId,
+        ...(input.refundRequestId ? { refundId: { not: input.refundRequestId } } : {}),
+      },
     });
 
     const previouslyRefundedPerItem = new Map<string, Prisma.Decimal>();
@@ -569,6 +574,7 @@ export class TaxEngine {
 
       itemResults.push({
         orderItemId: item.orderItemId,
+        sellerOrderId: snapshot.sellerOrderId,
         productId: snapshot.metadata ? JSON.parse(snapshot.metadata).productId : '',
         sellerId: snapshot.sellerId || '',
         originalTax: TaxMath.toNumber(originalTax),
@@ -580,9 +586,11 @@ export class TaxEngine {
 
     // Shipping tax refund handling
     let shippingTaxRefund = new Prisma.Decimal(0);
+    let shippingSellerOrderId: string | null = null;
     if (refundShipping && shippingRefundAmount && TaxMath.toDecimal(shippingRefundAmount).gt(0)) {
       const shippingSnapshot = snapshots.find((s) => TaxMath.toDecimal(s.shippingTax).gt(0));
       if (shippingSnapshot) {
+        shippingSellerOrderId = shippingSnapshot.sellerOrderId;
         const pastShippingRefunds = pastRefundRecords
           .filter((r) => !r.orderItemId && r.calculationReference.includes('SHIPPING'))
           .reduce((sum, r) => TaxMath.addExact(sum, r.refundedTax), new Prisma.Decimal(0));
@@ -606,8 +614,11 @@ export class TaxEngine {
       totalRefundableTax,
       totalRefundableAmount,
       shippingTaxRefund: TaxMath.toNumber(shippingTaxRefund),
+      shippingSellerOrderId,
       items: itemResults,
-      calculationReference: `REFUND_TAX_CALC_${new Date().getTime()}`,
+      calculationReference: input.refundRequestId
+        ? `REFUND_TAX_${input.refundRequestId}`
+        : `REFUND_TAX_CALC_${new Date().getTime()}`,
       currency: snapshots[0].currency,
     };
   }
@@ -623,10 +634,25 @@ export class TaxEngine {
     for (const item of result.items) {
       if (item.refundableTax <= 0) continue;
 
+      const idempotencyKey = `refund-tax:${refundRequestId}:item:${item.orderItemId}`;
+      const existing = await tx.refundTaxRecord.findUnique({ where: { idempotencyKey } });
+      if (existing) {
+        if (
+          existing.refundId !== refundRequestId ||
+          existing.orderId !== result.orderId ||
+          existing.orderItemId !== item.orderItemId ||
+          TaxMath.toDecimal(existing.refundedTax).comparedTo(item.refundableTax) !== 0
+        ) {
+          throw new AppError('تعذر مطابقة قيد الضريبة السابق مع الاسترداد الحالي.', 409, 'REFUND_TAX_IDEMPOTENCY_MISMATCH');
+        }
+        continue;
+      }
       await tx.refundTaxRecord.create({
         data: {
+          idempotencyKey,
           refundId: refundRequestId,
           orderId: result.orderId,
+          sellerOrderId: item.sellerOrderId || null,
           orderItemId: item.orderItemId,
           originalTax: item.originalTax,
           refundedTax: item.refundableTax,
@@ -637,17 +663,38 @@ export class TaxEngine {
     }
 
     if (result.shippingTaxRefund > 0) {
-      await tx.refundTaxRecord.create({
-        data: {
+      const idempotencyKey = `refund-tax:${refundRequestId}:shipping`;
+      const shippingSnapshot = result.shippingSellerOrderId
+        ? { sellerOrderId: result.shippingSellerOrderId }
+        : await tx.orderTaxSnapshot.findFirst({
+            where: { orderId: result.orderId, shippingTax: { gt: 0 } },
+            select: { sellerOrderId: true },
+          });
+      const existing = await tx.refundTaxRecord.findUnique({ where: { idempotencyKey } });
+      if (existing) {
+        if (
+          existing.refundId !== refundRequestId ||
+          existing.orderId !== result.orderId ||
+          existing.orderItemId !== null ||
+          TaxMath.toDecimal(existing.refundedTax).comparedTo(result.shippingTaxRefund) !== 0
+        ) {
+          throw new AppError('تعذر مطابقة قيد ضريبة الشحن السابق مع الاسترداد الحالي.', 409, 'REFUND_TAX_IDEMPOTENCY_MISMATCH');
+        }
+      } else {
+        await tx.refundTaxRecord.create({
+          data: {
+          idempotencyKey,
           refundId: refundRequestId,
           orderId: result.orderId,
+          sellerOrderId: shippingSnapshot?.sellerOrderId || null,
           orderItemId: null,
           originalTax: result.shippingTaxRefund,
           refundedTax: result.shippingTaxRefund,
           remainingTax: 0,
           calculationReference: `${result.calculationReference}_SHIPPING`,
         },
-      });
+        });
+      }
     }
   }
 

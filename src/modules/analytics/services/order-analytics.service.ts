@@ -25,6 +25,10 @@ export class OrderAnalyticsService {
         id: true,
         status: true,
         subtotal: true,
+        customerDeliveryCharge: true,
+        deliveryFee: true,
+        taxAmount: true,
+        voucherDiscountAmount: true,
         createdAt: true,
         orderId: true,
         order: {
@@ -51,6 +55,7 @@ export class OrderAnalyticsService {
 
     let totalGross = new Prisma.Decimal(0);
     let cancelledGross = new Prisma.Decimal(0);
+    const cancelledSellerOrderAmounts = new Map<string, Prisma.Decimal>();
     let fulfillmentHoursSum = 0;
     let fulfillmentCount = 0;
     let deliveryHoursSum = 0;
@@ -82,7 +87,23 @@ export class OrderAnalyticsService {
         case SellerOrderStatus.REJECTED_BY_SELLER:
         case SellerOrderStatus.CANCELLED_BY_ADMIN:
           cancelledCount++;
-          cancelledGross = TaxMath.addExact(cancelledGross, o.subtotal);
+          const cancelledSellerValue = TaxMath.nonNegativeExact(
+            TaxMath.subtractExact(
+              TaxMath.addExact(
+                TaxMath.addExact(o.subtotal, o.customerDeliveryCharge ?? o.deliveryFee ?? 0),
+                o.taxAmount ?? 0
+              ),
+              o.voucherDiscountAmount ?? 0
+            )
+          );
+          cancelledGross = TaxMath.addExact(
+            cancelledGross,
+            cancelledSellerValue
+          );
+          cancelledSellerOrderAmounts.set(
+            o.orderId,
+            TaxMath.addExact(cancelledSellerOrderAmounts.get(o.orderId) ?? 0, cancelledSellerValue)
+          );
           break;
         case SellerOrderStatus.RETURNED:
           returnedCount++;
@@ -125,7 +146,7 @@ export class OrderAnalyticsService {
     const averageDeliveryHours = deliveryCount > 0 ? Number((deliveryHoursSum / deliveryCount).toFixed(1)) : 0;
 
     if (!sellerId) {
-      const cancelledOrderTotals = await prisma.order.aggregate({
+      const cancelledParentOrders = await prisma.order.findMany({
         where: {
           status: {
             in: [
@@ -137,9 +158,16 @@ export class OrderAnalyticsService {
           },
           createdAt: { gte: range.startDate, lte: range.endDate },
         },
-        _sum: { total: true },
+        select: { id: true, total: true },
       });
-      cancelledGross = TaxMath.toDecimal(cancelledOrderTotals._sum.total);
+      const cancelledParentIds = new Set(cancelledParentOrders.map((order) => order.id));
+      const sellerCancelledAmount = Array.from(cancelledSellerOrderAmounts.entries())
+        .filter(([orderId]) => !cancelledParentIds.has(orderId))
+        .reduce((total, [, amount]) => TaxMath.addExact(total, amount), new Prisma.Decimal(0));
+      const parentCancelledAmount = cancelledParentOrders
+        .filter((order) => !cancelledSellerOrderAmounts.has(order.id))
+        .reduce((total, order) => TaxMath.addExact(total, order.total), new Prisma.Decimal(0));
+      cancelledGross = TaxMath.addExact(sellerCancelledAmount, parentCancelledAmount);
     }
 
     const refundedAmount = await RefundMetricsService.getCompletedRefundAmount({

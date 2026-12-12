@@ -8,6 +8,7 @@ import { placementService } from '../services/placement.service';
 import { deepLinkService } from '../services/deep-link.service';
 import { bannerAnalyticsService } from '../services/banner-analytics.service';
 import { campaignBadgeService } from '../services/campaign-badge.service';
+import { campaignNotificationService } from '../services/campaign-notification.service';
 import { prisma } from '../../../database/prisma';
 import { AppError } from '../../../middleware/error.middleware';
 
@@ -87,7 +88,8 @@ router.get('/campaigns/:id', async (req: Request, res: Response, next: NextFunct
 // PATCH /api/v1/admin/campaigns/:id  (also accept PUT for client compatibility)
 router.patch('/campaigns/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const updated = await campaignService.updateCampaign(String(req.params.id), req.body);
+    const user = (req as any).user;
+    const updated = await campaignService.updateCampaign(String(req.params.id), req.body, user?.userId);
     ResponseUtil.success(res, updated, 'تم تعديل الحملة بنجاح');
   } catch (error) {
     next(error);
@@ -95,7 +97,8 @@ router.patch('/campaigns/:id', async (req: Request, res: Response, next: NextFun
 });
 router.put('/campaigns/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const updated = await campaignService.updateCampaign(String(req.params.id), req.body);
+    const user = (req as any).user;
+    const updated = await campaignService.updateCampaign(String(req.params.id), req.body, user?.userId);
     ResponseUtil.success(res, updated, 'تم تعديل الحملة بنجاح');
   } catch (error) {
     next(error);
@@ -108,6 +111,59 @@ router.post('/campaigns/:id/publish', async (req: Request, res: Response, next: 
     const user = (req as any).user;
     const approved = await campaignService.approveCampaign(String(req.params.id), user?.userId || 'ADMIN');
     ResponseUtil.success(res, approved, 'تم اعتماد ونشر الحملة بنجاح');
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/campaigns/:id/cancel', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = (req as any).user;
+    const cancelled = await campaignService.cancelCampaign(String(req.params.id), user?.userId || 'ADMIN');
+    ResponseUtil.success(res, cancelled, 'تم إلغاء الحملة وإبلاغ البائعين الذين تم إشعارهم');
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/campaigns/:id/notifications', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id);
+    const exists = await prisma.campaign.findUnique({ where: { id }, select: { id: true } });
+    if (!exists) throw new AppError('Campaign not found', 404);
+    ResponseUtil.success(res, await campaignNotificationService.getHistory('CAMPAIGN', id));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/campaigns/:id/notifications/:eventId/recipients', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const campaignId = String(req.params.id);
+    const eventId = String(req.params.eventId);
+    const event = await prisma.campaignNotificationEvent.findFirst({ where: { id: eventId, campaignId } });
+    if (!event) throw new AppError('Campaign notification event not found', 404);
+    const result = await campaignNotificationService.getRecipients(
+      eventId,
+      typeof req.query.status === 'string' ? req.query.status : undefined,
+      Number(req.query.page || 1),
+      Number(req.query.limit || 50),
+    );
+    ResponseUtil.success(res, result);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/campaigns/:id/notifications/:eventId/retry', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const campaignId = String(req.params.id);
+    const eventId = String(req.params.eventId);
+    const event = await prisma.campaignNotificationEvent.findFirst({ where: { id: eventId, campaignId } });
+    if (!event) throw new AppError('Campaign notification event not found', 404);
+    const user = (req as any).user;
+    const result = await campaignNotificationService.retryFailed(eventId, user?.userId || 'ADMIN');
+    ResponseUtil.success(res, result, 'تمت جدولة إعادة المحاولة للإشعارات الفاشلة');
   } catch (error) {
     next(error);
   }
@@ -136,7 +192,8 @@ router.post('/campaigns/:id/resume', async (req: Request, res: Response, next: N
 // POST /api/v1/admin/campaigns/:id/archive
 router.post('/campaigns/:id/archive', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const archived = await campaignService.archiveCampaign(String(req.params.id));
+    const user = (req as any).user;
+    const archived = await campaignService.archiveCampaign(String(req.params.id), user?.userId);
     ResponseUtil.success(res, archived, 'تم أرشفة الحملة');
   } catch (error) {
     next(error);
@@ -146,7 +203,8 @@ router.post('/campaigns/:id/archive', async (req: Request, res: Response, next: 
 // DELETE /api/v1/admin/campaigns/:id
 router.delete('/campaigns/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    await campaignService.archiveCampaign(String(req.params.id));
+    const user = (req as any).user;
+    await campaignService.archiveCampaign(String(req.params.id), user?.userId);
     ResponseUtil.success(res, null, 'تم حذف الحملة بنجاح');
   } catch (error) {
     next(error);

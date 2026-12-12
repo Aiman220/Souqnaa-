@@ -16,6 +16,7 @@ import { notificationEventBus } from '../notifications/services/event-bus';
 import { NotificationEventFactory } from '../notifications/events/domain-events';
 import { AppType } from '../notifications/notification.types';
 import { TaxMath } from '../tax/tax.math';
+import { campaignNotificationService, SellerNotificationTargeting } from '../promotions/services/campaign-notification.service';
 
 export interface PriceCalculationResult {
   originalPrice: number;
@@ -158,6 +159,7 @@ export class FlashSaleService {
     allowedCities?: string;
     minimumOrderAmount?: number;
     maximumOrders?: number;
+    sellerNotificationTargeting?: SellerNotificationTargeting;
     createdBy?: string;
   }) {
     if (new Date(data.startAt) >= new Date(data.endAt)) {
@@ -168,6 +170,10 @@ export class FlashSaleService {
       data.slug ||
       `${data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36)}`;
 
+    const sellerNotificationTargeting = await campaignNotificationService.validateTargeting(
+      prisma,
+      data.sellerNotificationTargeting,
+    );
     const campaign = await prisma.flashSaleCampaign.create({
       data: {
         name: data.name,
@@ -195,6 +201,7 @@ export class FlashSaleService {
         allowedCities: data.allowedCities,
         minimumOrderAmount: data.minimumOrderAmount,
         maximumOrders: data.maximumOrders,
+        sellerNotificationTargeting: sellerNotificationTargeting as Prisma.InputJsonValue,
         createdBy: data.createdBy,
       },
     });
@@ -224,6 +231,7 @@ export class FlashSaleService {
       couponPolicy: FlashSaleCouponPolicy;
       minimumOrderAmount: number;
       maximumOrders: number;
+      sellerNotificationTargeting: SellerNotificationTargeting;
     }>,
     adminId?: string
   ) {
@@ -234,13 +242,42 @@ export class FlashSaleService {
       throw new AppError('Cannot update an ended or cancelled campaign', 400);
     }
 
-    const updated = await prisma.flashSaleCampaign.update({
-      where: { id },
-      data: {
-        ...data,
-        startAt: data.startAt ? new Date(data.startAt) : undefined,
-        endAt: data.endAt ? new Date(data.endAt) : undefined,
-      },
+    const updateData: any = {
+      ...data,
+      startAt: data.startAt ? new Date(data.startAt) : undefined,
+      endAt: data.endAt ? new Date(data.endAt) : undefined,
+    };
+    if (data.sellerNotificationTargeting !== undefined) {
+      updateData.sellerNotificationTargeting = await campaignNotificationService.validateTargeting(
+        prisma,
+        data.sellerNotificationTargeting,
+      );
+    }
+    const relevantFields = [
+      'name', 'description', 'startAt', 'endAt', 'termsAndConditions', 'customerEligibility',
+      'allowedCities', 'allowedCountries', 'allowedCustomerSegments', 'sellerNotificationTargeting',
+    ];
+    const isRelevantChange = relevantFields.some((field) => {
+      if (updateData[field] === undefined) return false;
+      const before: any = (existing as any)[field];
+      const after = updateData[field];
+      const normalize = (value: any) => value instanceof Date ? value.getTime() : JSON.stringify(value);
+      return normalize(before) !== normalize(after);
+    });
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const current = await tx.flashSaleCampaign.update({ where: { id }, data: updateData });
+      const alreadyPublished = Boolean(existing.publishedAt) &&
+        (existing.status === FlashSaleStatus.ACTIVE ||
+          (existing.status === FlashSaleStatus.SCHEDULED && existing.startAt <= new Date()));
+      if (isRelevantChange && alreadyPublished) {
+        const parent = await campaignNotificationService.latestNotificationEvent(tx, 'FLASH_SALE', id);
+        await campaignNotificationService.recordFlashSaleEvent(tx, current, 'UPDATED', adminId, {
+          parentEventId: parent?.id,
+          targeting: (current.sellerNotificationTargeting || {}) as SellerNotificationTargeting,
+        });
+      }
+      return current;
     });
 
     await this.logAudit(adminId, 'UPDATE_CAMPAIGN', 'FlashSaleCampaign', id, existing, updated);
@@ -251,26 +288,46 @@ export class FlashSaleService {
   async setCampaignStatus(id: string, nextStatus: FlashSaleStatus, adminId?: string) {
     const campaign = await prisma.flashSaleCampaign.findUnique({ where: { id } });
     if (!campaign) throw new AppError('Campaign not found', 404, 'FLASH_SALE_NOT_FOUND');
+    if (campaign.status === nextStatus) return campaign;
 
-    this.validateStatusTransition(campaign.status, nextStatus);
+    const now = new Date();
+    const effectiveStatus = nextStatus === FlashSaleStatus.ACTIVE && campaign.startAt > now
+      ? FlashSaleStatus.SCHEDULED
+      : nextStatus;
+    this.validateStatusTransition(campaign.status, effectiveStatus);
 
-    const updateData: any = { status: nextStatus };
-    if (nextStatus === FlashSaleStatus.ACTIVE && !campaign.publishedAt) {
-      updateData.publishedAt = new Date();
-    }
-    if (nextStatus === FlashSaleStatus.CANCELLED) {
-      updateData.cancelledAt = new Date();
-    }
+    const updated = await prisma.$transaction(async (tx) => {
+      const data: any = { status: effectiveStatus };
+      if ((effectiveStatus === FlashSaleStatus.SCHEDULED || effectiveStatus === FlashSaleStatus.ACTIVE) && !campaign.publishedAt) {
+        data.publishedAt = now;
+      }
+      if (effectiveStatus === FlashSaleStatus.CANCELLED) data.cancelledAt = now;
+      const current = await tx.flashSaleCampaign.update({ where: { id }, data });
 
-    const updated = await prisma.flashSaleCampaign.update({
-      where: { id },
-      data: updateData,
+      const isFirstPublish = !campaign.publishedAt &&
+        (campaign.status === FlashSaleStatus.DRAFT || campaign.status === FlashSaleStatus.SCHEDULED) &&
+        (effectiveStatus === FlashSaleStatus.SCHEDULED || effectiveStatus === FlashSaleStatus.ACTIVE);
+      if (isFirstPublish) {
+        await campaignNotificationService.recordFlashSaleEvent(tx, current, 'PUBLISHED', adminId, {
+          scheduledAt: effectiveStatus === FlashSaleStatus.SCHEDULED ? current.startAt : now,
+        });
+      }
+      if (effectiveStatus === FlashSaleStatus.CANCELLED && campaign.publishedAt) {
+        const parent = await campaignNotificationService.latestNotificationEvent(tx, 'FLASH_SALE', id);
+        await campaignNotificationService.cancelPendingPublishEvents(tx, 'FLASH_SALE', id);
+        if (parent) {
+          await campaignNotificationService.recordFlashSaleEvent(tx, current, 'CANCELLED', adminId, {
+            parentEventId: parent.id,
+          });
+        }
+      }
+      return current;
     });
 
     // Notify via WebSocket
-    this.broadcastCampaignEvent(nextStatus, updated);
+    this.broadcastCampaignEvent(effectiveStatus, updated);
 
-    await this.logAudit(adminId, `CAMPAIGN_STATUS_${nextStatus}`, 'FlashSaleCampaign', id, campaign.status, nextStatus);
+    await this.logAudit(adminId, `CAMPAIGN_STATUS_${effectiveStatus}`, 'FlashSaleCampaign', id, campaign.status, effectiveStatus);
     await this.invalidateCampaignCache();
     return updated;
   }
@@ -290,10 +347,11 @@ export class FlashSaleService {
     const campaign = await prisma.flashSaleCampaign.findUnique({ where: { id: data.campaignId } });
     if (!campaign) throw new AppError('Campaign not found', 404, 'FLASH_SALE_NOT_FOUND');
 
+    const now = new Date();
     if (
-      campaign.status !== FlashSaleStatus.DRAFT &&
-      campaign.status !== FlashSaleStatus.SCHEDULED &&
-      campaign.status !== FlashSaleStatus.ACTIVE
+      (campaign.status !== FlashSaleStatus.SCHEDULED && campaign.status !== FlashSaleStatus.ACTIVE) ||
+      campaign.endAt <= now ||
+      (campaign.status === FlashSaleStatus.ACTIVE && campaign.startAt > now)
     ) {
       throw new AppError('Campaign is not accepting seller submissions', 400);
     }
@@ -306,6 +364,14 @@ export class FlashSaleService {
     if (!product || product.store.sellerId !== sellerId) {
       throw new AppError('Product not found or does not belong to this seller', 403);
     }
+    if (!product.isActive || product.isSuspended || !product.store.isActive) {
+      throw new AppError('Product or store is not eligible for this campaign', 400);
+    }
+    if (!(await campaignNotificationService.isSellerEligibleForTargeting(
+      sellerId,
+      campaign.sellerNotificationTargeting,
+      { storeId: product.storeId, categoryId: product.categoryId },
+    ))) throw new AppError('Seller is not eligible for this flash sale', 403);
 
     let originalPrice = product.price;
     if (data.variantId) {

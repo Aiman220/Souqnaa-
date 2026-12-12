@@ -4,6 +4,7 @@
  */
 
 import {
+  Prisma,
   TaxCalculationMethod,
   TaxTargetType,
   TaxExemptionEntityType,
@@ -114,13 +115,17 @@ export interface RefundTaxItemInput {
 
 export interface RefundTaxCalculationInput {
   orderId: string;
+  sellerOrderId?: string;
   items: RefundTaxItemInput[];
   refundShipping?: boolean;
   shippingRefundAmount?: number;
+  refundRequestId?: string;
+  tx?: Prisma.TransactionClient;
 }
 
 export interface RefundTaxItemResult {
   orderItemId: string;
+  sellerOrderId?: string | null;
   productId: string;
   sellerId: string;
   originalTax: number;
@@ -134,6 +139,7 @@ export interface RefundTaxCalculationResult {
   totalRefundableTax: number;
   totalRefundableAmount: number;
   shippingTaxRefund: number;
+  shippingSellerOrderId?: string | null;
   items: RefundTaxItemResult[];
   calculationReference: string;
   currency: string;

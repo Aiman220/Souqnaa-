@@ -25,7 +25,6 @@ import { SocketService } from '../../../services/websocket/socket.service';
 import { RewardsReversalService } from '../../rewards/services/rewards-reversal.service';
 import { NotificationEventFactory } from '../../notifications/events/domain-events';
 import { notificationDispatcher } from '../../notifications/services/notification-dispatcher';
-import { TaxEngine } from '../../tax/tax.service';
 import { MembershipEligibilityService } from '../../membership/membership-eligibility.service';
 import { SellerFinancialRiskService } from '../../commission/seller-financial-risk.service';
 import { RefundAmountCalculator } from './refund-amount-calculator.service';
@@ -34,6 +33,8 @@ import { RefundFundingWaterfallService } from './refund-funding-waterfall.servic
 import { RefundFraudDetectionService } from './refund-fraud-detector.service';
 import { RemoteConfigService } from '../../remote-config/remote-config.service';
 import { TaxMath } from '../../tax/tax.math';
+import { FinancialAdjustmentService } from '../../financial-adjustments/financial-adjustment.service';
+import { AnalyticsCacheService } from '../../analytics/services/analytics-cache.service';
 
 export interface CreateRefundInput {
   orderId: string;
@@ -391,34 +392,51 @@ export class RefundService {
       throw createErr;
     }
 
-      // Save immutable policy audit snapshot (§2D, Requirement 3)
-      if (calculatedRefund.auditSnapshot) {
-        const existingSnapshot = await tx.refundSnapshot.findUnique({
-          where: { refundRequestId: req.id },
-        });
-        if (!existingSnapshot) {
-          try {
-            await tx.refundSnapshot.create({
-              data: {
-                refundRequestId: req.id,
-                originalOrderAmount: calculatedRefund.originalOrderTotal,
-                originalPaidAmount: calculatedRefund.actualCollectedAmount,
-                requestedAmount: totalAuthoritativeAmount,
-                approvedAmount: 0,
-                commissionAmount: 0,
-                commissionReversal: 0,
-                sellerAdjustment: 0,
-                refundMethod: 'AUTHORITATIVE_POLICY',
-                currency: order.currency || 'YER',
-                pricingVersion: calculatedRefund.auditSnapshot.policyVersion || 'SOUQNA_REFUND_POLICY_2026_V1',
-                metadata: JSON.stringify(calculatedRefund.auditSnapshot),
-              },
-            });
-          } catch (snapErr: any) {
-            // Prisma P2002: unique constraint on refundRequestId ensures snapshot immutability under concurrency
-            if (snapErr.code !== 'P2002') {
-              throw snapErr;
-            }
+      // Preserve the approved component allocation inputs with the policy snapshot.
+      const refundCalculationMetadata = {
+        ...(calculatedRefund.auditSnapshot || {}),
+        refundCalculation: {
+          version: '2.1.0',
+          requestedAmountExact: TaxMath.toDecimal(totalAuthoritativeAmount).toFixed(2),
+          taxAmountExact: TaxMath.toDecimal(calculatedRefund.totalTaxAmount).toFixed(2),
+          deliveryRefundExact: TaxMath.toDecimal(calculatedRefund.shippingRefundAmount).toFixed(2),
+          lineItems: calculatedRefund.lineItems.map((line) => ({
+            orderItemId: line.orderItemId,
+            quantity: line.requestedQuantity,
+            merchandiseRefundExact: TaxMath.toDecimal(line.authoritativeRefundAmount).toFixed(2),
+            discountShareExact: TaxMath.toDecimal(line.itemVoucherDiscount + line.orderDiscountShare).toFixed(2),
+          })),
+          deliveryRecalculationReason: calculatedRefund.deliveryRecalculationReason || null,
+          faultCategory: calculatedRefund.faultCategory || null,
+          committedCancellationFeeExact: TaxMath.toDecimal(calculatedRefund.committedCancellationFee || 0).toFixed(2),
+          nonRefundableTransportExpenseExact: TaxMath.toDecimal(calculatedRefund.nonRefundableTransportExpense || 0).toFixed(2),
+        },
+      };
+      const existingSnapshot = await tx.refundSnapshot.findUnique({
+        where: { refundRequestId: req.id },
+      });
+      if (!existingSnapshot) {
+        try {
+          await tx.refundSnapshot.create({
+            data: {
+              refundRequestId: req.id,
+              originalOrderAmount: calculatedRefund.originalOrderTotal,
+              originalPaidAmount: calculatedRefund.actualCollectedAmount,
+              requestedAmount: totalAuthoritativeAmount,
+              approvedAmount: 0,
+              commissionAmount: 0,
+              commissionReversal: 0,
+              sellerAdjustment: 0,
+              refundMethod: 'AUTHORITATIVE_POLICY',
+              currency: order.currency || 'YER',
+              pricingVersion: calculatedRefund.auditSnapshot?.policyVersion || 'SOUQNA_REFUND_POLICY_2026_V1',
+              metadata: JSON.stringify(refundCalculationMetadata),
+            },
+          });
+        } catch (snapErr: any) {
+          // Prisma P2002: unique constraint on refundRequestId ensures snapshot immutability under concurrency
+          if (snapErr.code !== 'P2002') {
+            throw snapErr;
           }
         }
       }
@@ -729,6 +747,7 @@ export class RefundService {
       return updated;
     }, { maxWait: 10000, timeout: 25000 });
 
+    AnalyticsCacheService.invalidateFinancialReports();
     await RefundService.dispatchPendingNotifications(updated);
 
     notificationDispatcher.dispatch(
@@ -746,6 +765,7 @@ export class RefundService {
     });
 
     await RefundService.emitAdjustedProductSales((updated as any)?.__adjustedProducts);
+    AnalyticsCacheService.invalidateFinancialReports();
     await RefundService.dispatchPendingNotifications(updated);
 
     try {
@@ -980,6 +1000,7 @@ export class RefundService {
     });
 
     await RefundService.emitAdjustedProductSales((updated as any)?.__adjustedProducts);
+    AnalyticsCacheService.invalidateFinancialReports();
     await RefundService.dispatchPendingNotifications(updated);
 
     try {
@@ -1394,6 +1415,7 @@ export class RefundService {
     });
 
     await RefundService.emitAdjustedProductSales((updated as any)?.__adjustedProducts);
+    AnalyticsCacheService.invalidateFinancialReports();
     await RefundService.dispatchPendingNotifications(updated);
 
     try {
@@ -1488,7 +1510,7 @@ export class RefundService {
   /**
    * Synchronizes Payment, SellerOrder, Order, and COD eligibility statuses after refund completion.
    */
-  private static async syncPostRefundCompletionStatuses(params: {
+  public static async syncPostRefundCompletionStatuses(params: {
     tx: any;
     refund: any;
     payment: any;
@@ -1685,6 +1707,7 @@ export class RefundService {
   private static async executeFinancialRefundInternal(refund: any, tx: any, adminUserId?: string) {
     const destination = refund.destination || RefundDestination.CUSTOMER_WALLET;
     const approvedAmount = TaxMath.toNumber(refund.approvedAmount ?? refund.requestedAmount);
+    let sourceTransactionId: string | null = null;
 
     // 0. Strict Database Transaction Row-Level Locking (§3)
     // Acquired on both RefundRequest and RefundExecutionLock to serialize concurrent executions.
@@ -1710,6 +1733,33 @@ export class RefundService {
         currentRefund.status === RefundStatus.CLOSED)
     ) {
       return; // Already executed and settled. Early exit idempotently without duplicate disbursements.
+    }
+
+    // Never record an external refund as complete unless a provider refund or a
+    // verified manual transfer actually moved the money. This backend has no
+    // payment-provider refund operation yet; wallet and COD refunds are handled
+    // below through the customer's internal wallet.
+    if (destination === RefundDestination.BANK_TRANSFER) {
+      throw new AppError(
+        'لم يتم تفعيل تنفيذ التحويل البنكي الخارجي بعد. استخدم التحويل اليدوي الموثق لإكمال الاسترداد.',
+        409,
+        'EXTERNAL_REFUND_EXECUTION_UNAVAILABLE'
+      );
+    }
+    if (destination === RefundDestination.ORIGINAL_PAYMENT_METHOD) {
+      const originalPayment = refund.orderId
+        ? await tx.payment.findUnique({ where: { orderId: refund.orderId }, select: { method: true } })
+        : null;
+      if (!originalPayment || (
+        originalPayment.method !== PaymentMethodType.WALLET &&
+        originalPayment.method !== PaymentMethodType.CASH_ON_DELIVERY
+      )) {
+        throw new AppError(
+          'لم يتم تفعيل استرداد بوابة الدفع الأصلية بعد. لا يمكن تسجيل الاسترداد كمكتمل قبل تأكيد مزود الدفع.',
+          409,
+          'PAYMENT_PROVIDER_REFUND_UNAVAILABLE'
+        );
+      }
     }
 
     // 2. Execution Lock with Ownership Fencing and Transaction Verification
@@ -1800,20 +1850,22 @@ export class RefundService {
     }
 
     // 1. Authoritative Refund Funding Waterfall Allocation (Priority 1-6)
-    const waterfallResult = await RefundFundingWaterfallService.allocateRefundFunding(tx, {
-      refundId: refund.id,
-      orderId: refund.orderId,
-      sellerId: refund.sellerId,
-      approvedAmount,
-      currency: refund.currency || 'YER',
-      orderNumber: refund.order?.orderNumber || refund.refundNumber,
-      sellerOrderNumber: refund.sellerOrder?.sellerOrderNumber,
-      bypassExposureLimit: !!adminUserId,
-      adminUserId,
-    });
+    const waterfallResult = destination === RefundDestination.MANUAL_WALLET_TRANSFER
+      ? null
+      : await RefundFundingWaterfallService.allocateRefundFunding(tx, {
+          refundId: refund.id,
+          orderId: refund.orderId,
+          sellerId: refund.sellerId,
+          approvedAmount,
+          currency: refund.currency || 'YER',
+          orderNumber: refund.order?.orderNumber || refund.refundNumber,
+          sellerOrderNumber: refund.sellerOrder?.sellerOrderNumber,
+          bypassExposureLimit: !!adminUserId,
+          adminUserId,
+        });
 
     // If funding requires marketplace escalation (e.g. seller insolvent & exposure cap breached without admin override)
-    if (waterfallResult.requiresMarketplaceEscalation && !adminUserId) {
+    if (waterfallResult?.requiresMarketplaceEscalation && !adminUserId) {
       await tx.refundRequest.update({
         where: { id: refund.id },
         data: { status: RefundStatus.REFUND_PENDING },
@@ -1834,7 +1886,7 @@ export class RefundService {
     // Destination 1: Internal Customer Wallet
     if (destination === RefundDestination.CUSTOMER_WALLET) {
       // 1. Credit Customer Wallet via Ledger
-      await CustomerWalletService.creditRefund(
+      const walletCredit = await CustomerWalletService.creditRefund(
         {
           refundId: refund.id,
           customerId: refund.customerId,
@@ -1846,31 +1898,7 @@ export class RefundService {
         },
         tx
       );
-
-      // 2.05 Tax-Aware Refund Calculation & Immutable Recording (Section 13)
-      try {
-        const refundItems = await tx.refundRequestItem.findMany({
-          where: { refundRequestId: refund.id },
-        });
-
-        const refundTaxInputItems = (refundItems || []).map((ri: any) => ({
-          orderItemId: ri.orderItemId,
-          quantity: ri.quantity || 1,
-          refundAmount: ri.refundAmount || ri.totalPrice || approvedAmount,
-        }));
-
-        const refundTaxResult = await TaxEngine.calculateRefundTax({
-          orderId: refund.orderId,
-          items: refundTaxInputItems,
-          refundShipping: false,
-        });
-
-        if (refundTaxResult.totalRefundableTax > 0) {
-          await TaxEngine.recordRefundTax(tx, refund.id, refundTaxResult);
-        }
-      } catch (taxErr) {
-        console.error('[TaxEngine] Error calculating refund tax:', taxErr);
-      }
+      sourceTransactionId = walletCredit.ledgerEntry?.id || walletCredit.transaction?.id || null;
 
       // 2.1 SOUQNAA Coins Proportionate Reversal (§22, §23, §83)
       if (refund.orderId) {
@@ -1983,7 +2011,7 @@ export class RefundService {
         },
       });
 
-      // Funding was already allocated and reserved via RefundFundingWaterfallService above
+      // Seller and marketplace funding is posted after transfer proof is verified.
     } else {
       // Destination 3: ORIGINAL_PAYMENT_METHOD, BANK_TRANSFER, etc.
       const orderPayment = refund.orderId ? await tx.payment.findUnique({ where: { orderId: refund.orderId } }) : null;
@@ -1999,7 +2027,7 @@ export class RefundService {
         destination === RefundDestination.ORIGINAL_PAYMENT_METHOD && (isOriginalWallet || isCod);
 
       if (shouldCreditCustomerWallet) {
-        await CustomerWalletService.creditRefund(
+        const walletCredit = await CustomerWalletService.creditRefund(
           {
             refundId: refund.id,
             customerId: refund.customerId,
@@ -2011,6 +2039,7 @@ export class RefundService {
           },
           tx
         );
+        sourceTransactionId = walletCredit.ledgerEntry?.id || walletCredit.transaction?.id || null;
 
         // Durable outbox notification created inside transaction (§4)
         const notifKey2 = `REFUND_NOTIF_${refund.id}_${refund.customerId}`;
@@ -2091,6 +2120,21 @@ export class RefundService {
           logOrderRefundHistory: false,
         });
       }
+    }
+
+    const completedRefund = await tx.refundRequest.findUnique({
+      where: { id: refund.id },
+    });
+    if (
+      completedRefund &&
+      (completedRefund.status === RefundStatus.REFUND_COMPLETED ||
+        completedRefund.status === RefundStatus.REFUNDED)
+    ) {
+      await FinancialAdjustmentService.recordCompletedRefund(tx, completedRefund, {
+        amount: approvedAmount,
+        sourceTransactionId,
+        actorId: adminUserId || refund.customerId,
+      });
     }
 
     // Revert Product Sold Count for Refunded Items across ALL destinations (§4)

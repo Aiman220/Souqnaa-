@@ -23,6 +23,8 @@ export interface RouteAdminAlertOptions {
   isResolved?: boolean;
   requiredPermission?: string;
   requiredRole?: string;
+  idempotencyKey?: string;
+  deepLink?: string;
   data?: Record<string, any>;
 }
 
@@ -155,6 +157,8 @@ export class AdminNotificationRouterService {
         referenceId: options.referenceId,
         incidentId: options.incidentId,
         isResolved: options.isResolved,
+        idempotencyKey: options.idempotencyKey,
+        deepLink: options.deepLink,
         requiredPermission,
         data: {
           ...(options.data || {}),

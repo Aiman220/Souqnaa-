@@ -356,7 +356,8 @@ export class NotificationDispatcher {
    */
   async enqueueInTransaction(
     tx: any,
-    event: DomainNotificationEvent
+    event: DomainNotificationEvent,
+    channelAllowlist?: NotificationChannel[]
   ): Promise<{
     notificationId?: string;
     deduplicated: boolean;
@@ -385,11 +386,14 @@ export class NotificationDispatcher {
     }
 
     const content = await notificationTemplateService.render(event);
-    const { allowedChannels } = await notificationPreferenceService.evaluateAllowedChannels(event);
-    const effectiveChannels =
-      allowedChannels.length > 0
-        ? allowedChannels
-        : [NotificationChannel.IN_APP, NotificationChannel.PUSH];
+    const preferenceResult = await notificationPreferenceService.evaluateAllowedChannels(event);
+    const allowedChannels = channelAllowlist
+      ? preferenceResult.allowedChannels.filter((channel) => channelAllowlist.includes(channel))
+      : preferenceResult.allowedChannels;
+    const fallbackChannels = channelAllowlist
+      ? channelAllowlist.filter((channel) => channel === NotificationChannel.IN_APP)
+      : [NotificationChannel.IN_APP, NotificationChannel.PUSH];
+    const effectiveChannels = allowedChannels.length > 0 ? allowedChannels : fallbackChannels;
 
     const hasInApp = effectiveChannels.includes(NotificationChannel.IN_APP);
     const hasExternalChannels = effectiveChannels.some(

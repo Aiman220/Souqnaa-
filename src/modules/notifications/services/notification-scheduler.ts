@@ -10,6 +10,7 @@ import { randomUUID } from 'crypto';
 
 import { notificationDigestService } from './notification-digest.service';
 import { resolveEmailConfig } from '../../../config';
+import { campaignNotificationService } from '../../promotions/services/campaign-notification.service';
 
 export class NotificationScheduler {
   private static instance: NotificationScheduler;
@@ -36,6 +37,9 @@ export class NotificationScheduler {
       // Durable transactional outbox processor for queued notifications (§4)
       this.processOutboxQueue().catch((err) => {
         console.error('[NotificationScheduler] Outbox queue processing error:', err);
+      });
+      campaignNotificationService.processDueEvents().catch((err) => {
+        console.error('[NotificationScheduler] Campaign notification outbox processing error:', err);
       });
       // Routine P2 admin digest aggregation (§3, §5, §6)
       notificationDigestService.processRoutineDigests().catch((err) => {

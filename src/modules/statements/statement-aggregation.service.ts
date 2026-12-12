@@ -75,13 +75,17 @@ export class StatementAggregationService {
     const refunds = await prisma.refundRequest.findMany({
       where: {
         sellerId: params.sellerId,
-        status: 'REFUND_COMPLETED',
-        createdAt: { gte: params.periodStart, lte: params.periodEnd },
+        status: { in: ['REFUND_COMPLETED', 'REFUNDED'] },
+        OR: [
+          { resolvedAt: { gte: params.periodStart, lte: params.periodEnd } },
+          { resolvedAt: null, createdAt: { gte: params.periodStart, lte: params.periodEnd } },
+        ],
       },
       include: {
         order: { select: { id: true, orderNumber: true } },
+        snapshot: true,
       },
-      orderBy: { createdAt: 'asc' },
+      orderBy: { resolvedAt: 'asc' },
     });
 
     // 4. Query Withdrawals within the period
@@ -220,15 +224,16 @@ export class StatementAggregationService {
 
     // Convert Refunds into statement lines
     let totalRefundsDec = new Prisma.Decimal(0);
+    let commissionReversalsDec = new Prisma.Decimal(0);
     const refundIds: string[] = [];
     for (const r of refunds) {
-      const refundAmtDec = TaxMath.toDecimal(r.approvedAmount || 0);
+      const refundAmtDec = TaxMath.toDecimal(r.approvedAmount ?? r.requestedAmount ?? 0);
       totalRefundsDec = TaxMath.addExact(totalRefundsDec, refundAmtDec);
       refundIds.push(r.id);
 
       lineItems.push({
         lineIndex: lineIndex++,
-        transactionDate: r.createdAt,
+        transactionDate: r.resolvedAt || r.updatedAt,
         reference: `REF-${r.id.slice(0, 8).toUpperCase()}`,
         orderId: r.orderId,
         sellerOrderId: r.sellerOrderId || undefined,
@@ -246,7 +251,45 @@ export class StatementAggregationService {
         sourceType: 'REFUND_REQUEST',
         sourceId: r.id,
       });
+
+      let commissionReversal = TaxMath.toDecimal(r.snapshot?.commissionReversal ?? 0);
+      if (commissionReversal.isZero() && r.snapshot?.metadata) {
+        try {
+          const metadata = JSON.parse(r.snapshot.metadata);
+          commissionReversal = TaxMath.toDecimal(
+            metadata.waterfall?.commissionReversalAmount ?? metadata.commissionReversalAmount ?? 0
+          );
+        } catch (_) {}
+      }
+      if (commissionReversal.isNegative()) commissionReversal = commissionReversal.negated();
+      if (commissionReversal.gt(0)) {
+        commissionReversalsDec = TaxMath.addExact(commissionReversalsDec, commissionReversal);
+        const adjustment = TaxMath.toNumber(commissionReversal);
+        lineItems.push({
+          lineIndex: lineIndex++,
+          transactionDate: r.resolvedAt || r.updatedAt,
+          reference: `COMM-REV-${r.refundNumber}`,
+          orderId: r.orderId,
+          sellerOrderId: r.sellerOrderId || undefined,
+          type: StatementLineType.ADJUSTMENT,
+          description: `عكس عمولة بسبب استرداد ${r.refundNumber}`,
+          grossAmount: 0,
+          discountAmount: 0,
+          taxAmount: 0,
+          commissionAmount: 0,
+          adjustmentAmount: adjustment,
+          feeAmount: 0,
+          netAmount: adjustment,
+          currency,
+          status: 'COMPLETED',
+          sourceType: 'REFUND_COMMISSION_REVERSAL',
+          sourceId: r.id,
+          metadata: { commissionReversalExact: commissionReversal.toFixed(2) },
+        });
+      }
     }
+
+    platformCommissionDec = TaxMath.subtractExact(platformCommissionDec, commissionReversalsDec);
 
     // Convert Withdrawals into statement lines
     let totalWithdrawalsDec = new Prisma.Decimal(0);
@@ -453,10 +496,27 @@ export class StatementAggregationService {
       orderBy: { createdAt: 'asc' },
     });
 
+    const completedRefunds = await prisma.refundRequest.findMany({
+      where: {
+        sellerId: params.sellerId,
+        status: { in: ['REFUND_COMPLETED', 'REFUNDED'] },
+        OR: [
+          { resolvedAt: { gte: params.periodStart, lte: params.periodEnd } },
+          { resolvedAt: null, createdAt: { gte: params.periodStart, lte: params.periodEnd } },
+        ],
+      },
+      include: {
+        order: { select: { id: true, orderNumber: true } },
+        snapshot: true,
+      },
+      orderBy: { resolvedAt: 'asc' },
+    });
+
     let grossSalesDec = new Prisma.Decimal(0);
     let eligibleSalesDec = new Prisma.Decimal(0);
     let totalCommissionBaseDec = new Prisma.Decimal(0);
     let totalCommissionAmountDec = new Prisma.Decimal(0);
+    let commissionAdjustmentsDec = new Prisma.Decimal(0);
     const lineItems: StatementLineItemDto[] = [];
     let lineIndex = 1;
 
@@ -501,6 +561,45 @@ export class StatementAggregationService {
       });
     }
 
+    const refundIds: string[] = [];
+    for (const refund of completedRefunds) {
+      refundIds.push(refund.id);
+      let reversal = TaxMath.toDecimal(refund.snapshot?.commissionReversal ?? 0);
+      if (reversal.isZero() && refund.snapshot?.metadata) {
+        try {
+          const metadata = JSON.parse(refund.snapshot.metadata);
+          reversal = TaxMath.toDecimal(
+            metadata.waterfall?.commissionReversalAmount ?? metadata.commissionReversalAmount ?? 0
+          );
+        } catch (_) {}
+      }
+      if (reversal.isNegative()) reversal = reversal.negated();
+      if (reversal.isZero()) continue;
+      commissionAdjustmentsDec = TaxMath.addExact(commissionAdjustmentsDec, reversal);
+      const signedAdjustment = TaxMath.toNumber(reversal.negated());
+      lineItems.push({
+        lineIndex: lineIndex++,
+        transactionDate: refund.resolvedAt || refund.updatedAt,
+        reference: refund.order?.orderNumber || refund.refundNumber,
+        orderId: refund.orderId,
+        sellerOrderId: refund.sellerOrderId || undefined,
+        type: StatementLineType.ADJUSTMENT,
+        description: `عكس عمولة عن استرداد ${refund.refundNumber}`,
+        grossAmount: 0,
+        discountAmount: 0,
+        taxAmount: 0,
+        commissionAmount: 0,
+        adjustmentAmount: signedAdjustment,
+        feeAmount: 0,
+        netAmount: signedAdjustment,
+        currency,
+        status: 'COMPLETED',
+        sourceType: 'REFUND_COMMISSION_REVERSAL',
+        sourceId: refund.id,
+        metadata: { commissionReversalExact: reversal.toFixed(2) },
+      });
+    }
+
     const effectiveCommissionRate = totalCommissionBaseDec.gt(0)
       ? TaxMath.divide(totalCommissionAmountDec, totalCommissionBaseDec)
       : (config.marketplace.defaultCommissionRate || 0.10);
@@ -512,9 +611,9 @@ export class StatementAggregationService {
       commissionBase: TaxMath.toNumber(totalCommissionBaseDec),
       effectiveCommissionRate,
       commissionAmount: totalCommissionNum,
-      commissionAdjustments: 0,
+      commissionAdjustments: TaxMath.toNumber(commissionAdjustmentsDec),
       taxOnCommission: 0,
-      totalCommission: totalCommissionNum,
+      totalCommission: TaxMath.toNumber(TaxMath.subtractExact(totalCommissionAmountDec, commissionAdjustmentsDec)),
       totalOrdersCount: sellerOrders.length,
     };
 
@@ -526,7 +625,7 @@ export class StatementAggregationService {
         sellerOrderIds: sellerOrders.map((so) => so.id),
         transactionIds: [],
         taxSnapshotIds: [],
-        refundIds: [],
+        refundIds,
         settlementId: null,
       },
     };
