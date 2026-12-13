@@ -6,6 +6,7 @@ import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { parseNonNegativeMoney } from '../../utils/non-negative-money.util';
 import { flashSaleService } from './flash-sale.service';
+import { campaignNotificationService } from '../promotions/services/campaign-notification.service';
 import { SocketService } from '../../services/websocket/socket.service';
 import { FlashSaleStatus, FlashSaleSubmissionStatus } from '@prisma/client';
 
@@ -31,7 +32,11 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
 
     const campaigns = await prisma.flashSaleCampaign.findMany({
       where: {
-        status: { in: [FlashSaleStatus.DRAFT, FlashSaleStatus.SCHEDULED, FlashSaleStatus.ACTIVE] },
+        OR: [
+          { status: { in: [FlashSaleStatus.SCHEDULED, FlashSaleStatus.ACTIVE] }, endAt: { gt: new Date() } },
+          { notificationEvents: { some: { recipients: { some: { sellerId } } } } },
+          { submissions: { some: { sellerId } } },
+        ],
       },
       orderBy: [{ priority: 'desc' }, { startAt: 'asc' }],
       include: {
@@ -40,12 +45,29 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
           include: { product: { select: { id: true, nameAr: true, nameEn: true, price: true } } },
         },
         _count: { select: { items: true } },
+        notificationEvents: {
+          where: { recipients: { some: { sellerId } } },
+          select: { id: true },
+        },
       },
     });
 
+    const visibleCampaigns = await Promise.all(campaigns.map(async (campaign) => {
+      if (campaign.notificationEvents.length > 0 || campaign.submissions.length > 0) return campaign;
+      const isOpen = campaign.endAt > new Date() &&
+        (campaign.status === FlashSaleStatus.SCHEDULED || campaign.status === FlashSaleStatus.ACTIVE);
+      if (!isOpen) return null;
+      return await campaignNotificationService.isSellerEligibleForTargeting(
+        sellerId,
+        campaign.sellerNotificationTargeting,
+      ) ? campaign : null;
+    }));
+
     ResponseUtil.success(res, {
       serverTime: new Date().toISOString(),
-      campaigns,
+      campaigns: visibleCampaigns
+        .filter((campaign) => campaign !== null)
+        .map(({ sellerNotificationTargeting: _targeting, notificationEvents: _events, ...campaign }) => campaign),
     });
   } catch (error) {
     next(error);
@@ -118,7 +140,22 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
       throw new AppError('Campaign not found', 404, 'FLASH_SALE_NOT_FOUND');
     }
 
-    ResponseUtil.success(res, campaign);
+    const [hasNotification, isEligible] = await Promise.all([
+      prisma.campaignNotificationRecipient.findFirst({
+        where: { sellerId, event: { flashSaleCampaignId: campaignId } },
+        select: { id: true },
+      }).then(Boolean),
+      campaign.endAt > new Date() &&
+        (campaign.status === FlashSaleStatus.SCHEDULED || campaign.status === FlashSaleStatus.ACTIVE)
+        ? campaignNotificationService.isSellerEligibleForTargeting(sellerId, campaign.sellerNotificationTargeting)
+        : Promise.resolve(false),
+    ]);
+    if (!hasNotification && campaign.submissions.length === 0 && !isEligible) {
+      throw new AppError('Campaign not found', 404, 'FLASH_SALE_NOT_FOUND');
+    }
+
+    const { sellerNotificationTargeting: _targeting, ...sellerCampaign } = campaign;
+    ResponseUtil.success(res, sellerCampaign);
   } catch (error) {
     next(error);
   }

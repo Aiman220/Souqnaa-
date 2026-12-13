@@ -1,10 +1,15 @@
 import { prisma } from '../../../database/prisma';
+import { resolveEmailConfig, resolveSmsConfig } from '../../../config';
+import { SocketService } from '../../../services/websocket/socket.service';
+import { fcmPushProvider } from '../providers/push.provider';
 import { notificationDispatcher } from './notification-dispatcher';
+import { notificationPreferenceService } from './notification-preference.service';
 import { emailTrackingService } from './email-tracking.service';
 import { smsTrackingService } from './sms-tracking.service';
 
 export class NotificationAnalyticsService {
   private static instance: NotificationAnalyticsService;
+  public static readonly WEB_PUSH_VAPID_SETTING_KEY = 'notification.web_push_vapid_key';
 
   static get(): NotificationAnalyticsService {
     if (!NotificationAnalyticsService.instance) {
@@ -13,28 +18,91 @@ export class NotificationAnalyticsService {
     return NotificationAnalyticsService.instance;
   }
 
+  public async getPublicWebPushVapidKey(): Promise<string | null> {
+    const envKey = (process.env.FCM_VAPID_KEY || process.env.WEB_PUSH_VAPID_KEY || '').trim();
+    if (envKey) return envKey;
+    try {
+      const setting = await prisma.systemSetting.findUnique({
+        where: { key: NotificationAnalyticsService.WEB_PUSH_VAPID_SETTING_KEY },
+      });
+      const val = (setting?.value || '').trim();
+      return val || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  public async getChannelCapabilities() {
+    const emailCfg = resolveEmailConfig();
+    const smsCfg = resolveSmsConfig();
+    const fcmCreds = fcmPushProvider.getGoogleCredentials();
+    const vapidKey = await this.getPublicWebPushVapidKey();
+
+    const emailConfigured =
+      emailCfg.sandboxEnabled ||
+      (emailCfg.primaryProvider === 'RESEND' && Boolean(emailCfg.resend.apiKey)) ||
+      (emailCfg.primaryProvider === 'SES' && Boolean(emailCfg.ses.region)) ||
+      (emailCfg.primaryProvider === 'SMTP' && Boolean(emailCfg.smtp.host && emailCfg.smtp.user && emailCfg.smtp.pass)) ||
+      (emailCfg.fallbackProvider === 'RESEND' && Boolean(emailCfg.resend.apiKey)) ||
+      (emailCfg.fallbackProvider === 'SES' && Boolean(emailCfg.ses.region));
+
+    const smsConfigured =
+      smsCfg.sandboxEnabled ||
+      smsCfg.mode === 'LOG' ||
+      (smsCfg.alawaelEnabled && Boolean(smsCfg.alawael.apiUrl)) ||
+      (smsCfg.twilioEnabled && Boolean(smsCfg.twilio.accountSid && smsCfg.twilio.authToken));
+
+    const socketSvc = SocketService.get();
+    const onlineSocketsCount = socketSvc ? socketSvc.getOnlineUsersCount() : 0;
+
+    return {
+      pushConfigured: Boolean(fcmCreds || process.env.FCM_SERVER_KEY),
+      webPushConfigured: Boolean(fcmCreds || process.env.FCM_SERVER_KEY),
+      webPushVapidConfigured: Boolean(vapidKey),
+      emailConfigured,
+      emailMode: emailCfg.mode,
+      emailSandbox: emailCfg.sandboxEnabled,
+      smsConfigured,
+      smsMode: smsCfg.mode,
+      smsOtpOnly: smsCfg.otpOnly,
+      smsMarketingAllowed: !smsCfg.otpOnly,
+      onlineSocketsCount,
+    };
+  }
+
   /**
    * High-level overview statistics for Admin Notification Dashboard.
    */
   async getOverviewStats() {
+    await notificationDispatcher.syncEmergencyKillSwitchFromStore();
+    const inAppWhere = { OR: [{ channels: null }, { channels: { contains: 'IN_APP' } }] };
+
     const [
       totalNotifications,
       totalUnread,
       readInApp,
       totalDeliveries,
+      successfulDeliveries,
       failedDeliveries,
+      permanentlyFailedOutbox,
       activeDevices,
       totalCampaigns,
       totalTemplates,
+      channelCapabilities,
     ] = await Promise.all([
-      prisma.notification.count(),
-      prisma.notification.count({ where: { isRead: false } }),
-      prisma.notification.count({ where: { isRead: true } }),
+      prisma.notification.count({ where: inAppWhere }),
+      prisma.notification.count({ where: { ...inAppWhere, isRead: false } }),
+      prisma.notification.count({ where: { ...inAppWhere, isRead: true } }),
       prisma.notificationDelivery.count(),
+      prisma.notificationDelivery.count({
+        where: { status: { in: ['SENT', 'DELIVERED', 'OPENED', 'CLICKED'] } },
+      }),
       prisma.notificationDelivery.count({ where: { status: 'FAILED' } }),
+      prisma.notification.count({ where: { status: 'PERMANENT_FAILED' } }),
       prisma.notificationDevice.count({ where: { isActive: true } }),
       prisma.broadcastCampaign.count(),
       prisma.notificationTemplate.count(),
+      this.getChannelCapabilities(),
     ]);
 
     // Active devices by platform breakdown
@@ -50,6 +118,7 @@ export class NotificationAnalyticsService {
       WEB: 0,
       WINDOWS: 0,
       MACOS: 0,
+      LINUX: 0,
     };
 
     for (const d of devicesByPlatform) {
@@ -63,8 +132,6 @@ export class NotificationAnalyticsService {
       _count: { id: true },
     });
 
-    const successfulDeliveries = Math.max(0, totalDeliveries - failedDeliveries);
-
     const deliverySuccessRate =
       totalDeliveries > 0
         ? Math.round((successfulDeliveries / totalDeliveries) * 100)
@@ -77,6 +144,7 @@ export class NotificationAnalyticsService {
       totalDeliveries,
       successfulDeliveries,
       failedDeliveries,
+      permanentlyFailedOutbox,
       deliverySuccessRate,
       activeDevices,
       totalCampaigns,
@@ -92,39 +160,134 @@ export class NotificationAnalyticsService {
         channel: c.channel,
         count: c._count.id,
       })),
+      channelCapabilities,
       emailEngine: emailTrackingService.getMetricsSnapshot(),
       smsEngine: smsTrackingService.getMetricsSnapshot(),
     };
   }
 
   /**
-   * Audience Preview before sending broadcast:
-   * Shows estimated recipients, Push, Email, SMS enabled counts.
+   * Live DB-derived audience preview before sending broadcast (zero mock values).
    */
-  async getAudiencePreview(target: string) {
-    let roleFilter: any = {};
-    if (target === 'CUSTOMERS') roleFilter = { role: 'CUSTOMER' };
-    if (target === 'SELLERS') roleFilter = { role: 'SELLER' };
+  async getAudiencePreview(target: string, options?: { respectQuietHours?: boolean }) {
+    let roleFilter: any = { role: { in: ['CUSTOMER', 'SELLER'] }, isActive: true };
+    if (target === 'CUSTOMERS') roleFilter = { role: 'CUSTOMER', isActive: true };
+    if (target === 'SELLERS') roleFilter = { role: 'SELLER', isActive: true };
 
-    const [totalUsers, pushDevices, activeSellers, activeCustomers] = await Promise.all([
-      prisma.user.count({ where: roleFilter }),
-      prisma.notificationDevice.count({
+    const [
+      targetUsers,
+      activeCustomers,
+      activeSellers,
+      activeDevices,
+      promotionPrefs,
+      channelCapabilities,
+    ] = await Promise.all([
+      prisma.user.findMany({
+        where: roleFilter,
+        select: { id: true, email: true, phone: true },
+      }),
+      prisma.user.count({ where: { role: 'CUSTOMER', isActive: true } }),
+      prisma.user.count({ where: { role: 'SELLER', isActive: true } }),
+      prisma.notificationDevice.findMany({
         where: {
           isActive: true,
           user: roleFilter,
         },
+        select: {
+          userId: true,
+          platform: true,
+          pushProvider: true,
+          deviceToken: true,
+        },
       }),
-      prisma.user.count({ where: { role: 'SELLER' } }),
-      prisma.user.count({ where: { role: 'CUSTOMER' } }),
+      prisma.notificationPreference.findMany({
+        where: {
+          category: 'PROMOTION',
+          user: roleFilter,
+        },
+        select: {
+          userId: true,
+          pushEnabled: true,
+          emailEnabled: true,
+          smsEnabled: true,
+          inAppEnabled: true,
+          quietHoursEnabled: true,
+          quietHoursStart: true,
+          quietHoursEnd: true,
+          timezone: true,
+        },
+      }),
+      this.getChannelCapabilities(),
     ]);
 
+    const prefByUser = new Map(promotionPrefs.map((p) => [p.userId, p]));
+
+    let mobilePushDevices = 0;
+    let webPushDevices = 0;
+    let desktopDevices = 0;
+    const pushUserIds = new Set<string>();
+    const webPushUserIds = new Set<string>();
+
+    for (const dev of activeDevices) {
+      const plat = (dev.platform || '').toUpperCase();
+      const token = dev.deviceToken || '';
+      const isRealFcm = Boolean(token && !token.startsWith('local_') && !token.startsWith('desktop_ws_') && dev.pushProvider !== 'DESKTOP_SOCKET');
+
+      if (plat === 'ANDROID' || plat === 'IOS') {
+        if (isRealFcm) {
+          mobilePushDevices++;
+          if (prefByUser.get(dev.userId)?.pushEnabled !== false) {
+            pushUserIds.add(dev.userId);
+          }
+        }
+      } else if (plat === 'WEB') {
+        if (isRealFcm) {
+          webPushDevices++;
+          if (prefByUser.get(dev.userId)?.pushEnabled !== false) {
+            webPushUserIds.add(dev.userId);
+          }
+        }
+      } else if (plat === 'WINDOWS' || plat === 'MACOS' || plat === 'LINUX') {
+        desktopDevices++;
+      }
+    }
+
+    let inAppEnabledUsers = 0;
+    let emailEnabledUsers = 0;
+    let smsEnabledUsers = 0;
+    let usersInQuietHoursNow = 0;
+
+    for (const u of targetUsers) {
+      const pref = prefByUser.get(u.id);
+      if (pref?.inAppEnabled !== false) inAppEnabledUsers++;
+      if (u.email && !u.email.endsWith('@social.souqna.ye') && pref?.emailEnabled !== false) {
+        emailEnabledUsers++;
+      }
+      if (u.phone && u.phone.trim().length >= 6 && pref?.smsEnabled !== false) {
+        smsEnabledUsers++;
+      }
+      if (pref?.quietHoursEnabled && notificationPreferenceService.isQuietHoursActive(pref)) {
+        usersInQuietHoursNow++;
+      }
+    }
+
+    const respectQuietHours = Boolean(options?.respectQuietHours);
+    const totalPushDevices = mobilePushDevices + webPushDevices;
+
     return {
-      estimatedRecipients: totalUsers,
-      pushEnabledUsers: pushDevices,
-      activePushDevices: pushDevices,
-      quietHoursDelayedCount: 0,
-      emailEnabledUsers: totalUsers,
-      smsEnabledUsers: Math.min(totalUsers, 100), // SMS policy cap
+      estimatedRecipients: targetUsers.length,
+      pushEnabledUsers: pushUserIds.size,
+      webPushEnabledUsers: webPushUserIds.size,
+      activePushDevices: mobilePushDevices,
+      activeWebPushDevices: webPushDevices,
+      activeTotalPushDevices: totalPushDevices,
+      activeDesktopDevices: desktopDevices,
+      inAppEnabledUsers,
+      emailEnabledUsers,
+      smsEnabledUsers,
+      usersInQuietHoursNow,
+      quietHoursDelayedCount: respectQuietHours ? usersInQuietHoursNow : 0,
+      channelCapabilities,
       breakdown: {
         customers: activeCustomers,
         sellers: activeSellers,

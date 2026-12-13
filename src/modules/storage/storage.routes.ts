@@ -67,7 +67,30 @@ async function canReadPrivateObject(key: string, user: { userId: string; role: s
   if (user.role === 'SUPER_ADMIN') return true;
   if (user.role === 'ADMIN') {
     const { AdminRbacService } = await import('../admin/admin-rbac.service');
-    return hasAdminPrivateStoragePermission(await AdminRbacService.getUserPermissions(user.userId), key);
+    if (hasAdminPrivateStoragePermission(await AdminRbacService.getUserPermissions(user.userId), key)) {
+      return true;
+    }
+    // Legacy checkout transfer receipts were uploaded under refund-evidence/;
+    // allow finance/orders admins only when the object matches an actual Payment.walletReceiptUrl.
+    if (key.startsWith('refund-evidence/')) {
+      const permissions = await AdminRbacService.getUserPermissions(user.userId);
+      if (
+        permissions.has('finance:view') ||
+        permissions.has('finance:payments') ||
+        permissions.has('orders:view')
+      ) {
+        const fileName = key.split('/').pop() || key;
+        const candidatePayments = await prisma.payment.findMany({
+          where: {
+            walletReceiptUrl: { contains: fileName },
+          },
+          select: { walletReceiptUrl: true },
+          take: 20,
+        });
+        return candidatePayments.some((p) => isStoredObjectMatch(p.walletReceiptUrl, key));
+      }
+    }
+    return false;
   }
 
   if (key.startsWith('reports/')) {

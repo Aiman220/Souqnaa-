@@ -47,9 +47,13 @@ export class RealtimeWebSocketProvider implements NotificationProvider {
       // 1. Emit notification event to user room
       socketSvc.emitToUser(params.recipientId, 'notification:received', payload);
 
-      // 2. Refresh unread count for user in real-time
+      // 2. Refresh unread count for user in real-time (IN_APP items only)
       const unreadCount = await prisma.notification.count({
-        where: { userId: params.recipientId, isRead: false },
+        where: {
+          userId: params.recipientId,
+          isRead: false,
+          OR: [{ channels: null }, { channels: { contains: 'IN_APP' } }],
+        },
       });
 
       socketSvc.emitToUser(params.recipientId, 'notification:unread_count', {

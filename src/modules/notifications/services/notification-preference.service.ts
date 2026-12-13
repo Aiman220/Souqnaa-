@@ -188,27 +188,147 @@ export class NotificationPreferenceService {
     ],
   };
 
+  private static readonly ADMIN_PREF_SETTING_PREFIX = 'admin.notif_prefs.';
+
   /**
-   * Fetch admin notification preferences (cached in Redis, backed by database).
+   * Normalizes category aliases so UI/backend subscriptions match consistently
+   * (e.g. ORDERS <-> ORDER, SELLERS <-> SELLER, DISPUTE <-> REFUND, FINANCE <-> PAYMENT/WALLET).
+   */
+  public isAdminSubscribedToCategory(subscribedCategories: string[] | undefined, category: string): boolean {
+    if (!subscribedCategories || subscribedCategories.length === 0) return true;
+    const set = new Set(subscribedCategories.map((c) => c.toString().toUpperCase().trim()));
+    if (set.has('ALL') || set.has(NotificationCategory.ADMIN)) return true;
+
+    const cat = category.toString().toUpperCase().trim();
+    if (set.has(cat)) return true;
+
+    if ((cat === 'ORDER' || cat === 'ORDERS' || cat === 'DELIVERY') && (set.has('ORDER') || set.has('ORDERS'))) {
+      return true;
+    }
+    if ((cat === 'SELLER' || cat === 'SELLERS') && (set.has('SELLER') || set.has('SELLERS'))) {
+      return true;
+    }
+    if ((cat === 'DISPUTE' || cat === 'REFUND') && (set.has('DISPUTE') || set.has('REFUND'))) {
+      return true;
+    }
+    if ((cat === 'FINANCE' || cat === 'PAYMENT' || cat === 'WALLET') &&
+        (set.has('FINANCE') || set.has('PAYMENT') || set.has('WALLET'))) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Normalizes either canonical flat AdminNotificationPreferences or legacy nested payload shapes.
+   */
+  private normalizeAdminPreferencesPatch(data: any): Partial<AdminNotificationPreferences> {
+    if (!data || typeof data !== 'object') return {};
+    const out: Partial<AdminNotificationPreferences> = {};
+
+    const directKeys: Array<keyof AdminNotificationPreferences> = [
+      'p0PushEnabled', 'p0SoundEnabled', 'p0VibrationEnabled',
+      'p1PushEnabled', 'p1SoundEnabled',
+      'p2DigestEnabled', 'p2DigestIntervalMinutes', 'p2InstantPush',
+      'p3NotificationCenterOnly', 'p3PushEnabled',
+      'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'timezone',
+      'mutedUntil', 'emailEnabled', 'subscribedCategories',
+    ];
+    for (const k of directKeys) {
+      if (data[k] !== undefined) {
+        (out as any)[k] = data[k];
+      }
+    }
+
+    // Legacy nested shape compatibility
+    if (data.priorities && typeof data.priorities === 'object') {
+      const p0 = data.priorities.P0;
+      const p1 = data.priorities.P1;
+      const p2 = data.priorities.P2;
+      const p3 = data.priorities.P3;
+      if (p0) {
+        if (p0.sound !== undefined && out.p0SoundEnabled === undefined) out.p0SoundEnabled = Boolean(p0.sound);
+        if (p0.vibration !== undefined && out.p0VibrationEnabled === undefined) out.p0VibrationEnabled = Boolean(p0.vibration);
+      }
+      if (p1) {
+        if (p1.push !== undefined && out.p1PushEnabled === undefined) out.p1PushEnabled = Boolean(p1.push);
+        if (p1.sound !== undefined && out.p1SoundEnabled === undefined) out.p1SoundEnabled = Boolean(p1.sound);
+      }
+      if (p2) {
+        if (p2.digest !== undefined && out.p2DigestEnabled === undefined) out.p2DigestEnabled = Boolean(p2.digest);
+        if (p2.push !== undefined && out.p2InstantPush === undefined) out.p2InstantPush = Boolean(p2.push);
+      }
+      if (p3) {
+        if (p3.push !== undefined && out.p3PushEnabled === undefined) {
+          out.p3PushEnabled = Boolean(p3.push);
+          if (out.p3NotificationCenterOnly === undefined) {
+            out.p3NotificationCenterOnly = !Boolean(p3.push);
+          }
+        }
+      }
+    }
+    if (data.quietHours && typeof data.quietHours === 'object') {
+      if (data.quietHours.enabled !== undefined && out.quietHoursEnabled === undefined) {
+        out.quietHoursEnabled = Boolean(data.quietHours.enabled);
+      }
+      if (data.quietHours.startTime && out.quietHoursStart === undefined) {
+        out.quietHoursStart = String(data.quietHours.startTime);
+      }
+      if (data.quietHours.endTime && out.quietHoursEnd === undefined) {
+        out.quietHoursEnd = String(data.quietHours.endTime);
+      }
+      if (data.quietHours.timezone && out.timezone === undefined) {
+        out.timezone = String(data.quietHours.timezone);
+      }
+    }
+    if (data.routineDigestIntervalMinutes !== undefined && out.p2DigestIntervalMinutes === undefined) {
+      out.p2DigestIntervalMinutes = Number(data.routineDigestIntervalMinutes) || 30;
+    }
+    if (Array.isArray(out.subscribedCategories)) {
+      out.subscribedCategories = out.subscribedCategories.map((c) => String(c).toUpperCase().trim());
+    }
+
+    return out;
+  }
+
+  /**
+   * Fetch admin notification preferences (Redis cache -> SystemSetting durable JSON -> NotificationPreference row).
    */
   async getAdminPreferences(userId: string): Promise<AdminNotificationPreferences> {
     const redisKey = `admin:pref:${userId}`;
     try {
       const cached = await redis.get(redisKey);
       if (cached) {
-        return JSON.parse(cached);
+        return {
+          ...NotificationPreferenceService.DEFAULT_ADMIN_PREFERENCES,
+          ...JSON.parse(cached),
+          p0PushEnabled: true,
+        };
+      }
+    } catch (_) {}
+
+    // Durable PostgreSQL SystemSetting store (survives server restarts & Redis unavailability)
+    let storedJson: Partial<AdminNotificationPreferences> = {};
+    try {
+      const setting = await prisma.systemSetting.findUnique({
+        where: { key: `${NotificationPreferenceService.ADMIN_PREF_SETTING_PREFIX}${userId}` },
+      });
+      if (setting?.value) {
+        storedJson = JSON.parse(setting.value);
       }
     } catch (_) {}
 
     // Fallback to database record for category ADMIN
-    const dbRecord = await prisma.notificationPreference.findUnique({
-      where: {
-        userId_category: {
-          userId,
-          category: NotificationCategory.ADMIN,
+    let dbRecord: any = null;
+    try {
+      dbRecord = await prisma.notificationPreference.findUnique({
+        where: {
+          userId_category: {
+            userId,
+            category: NotificationCategory.ADMIN,
+          },
         },
-      },
-    });
+      });
+    } catch (_) {}
 
     const prefs: AdminNotificationPreferences = {
       ...NotificationPreferenceService.DEFAULT_ADMIN_PREFERENCES,
@@ -221,6 +341,8 @@ export class NotificationPreferenceService {
             p1PushEnabled: dbRecord.pushEnabled,
           }
         : {}),
+      ...storedJson,
+      p0PushEnabled: true,
     };
 
     // Cache in Redis for fast repeated access (1 hour TTL)
@@ -232,16 +354,17 @@ export class NotificationPreferenceService {
   }
 
   /**
-   * Update admin notification preferences with multi-device sync and audit logging.
+   * Update admin notification preferences with durable PostgreSQL persistence, cache sync, and audit logging.
    */
   async updateAdminPreferences(
     userId: string,
-    data: Partial<AdminNotificationPreferences>
+    data: Partial<AdminNotificationPreferences> | Record<string, any>
   ): Promise<AdminNotificationPreferences> {
     const current = await this.getAdminPreferences(userId);
+    const normalizedPatch = this.normalizeAdminPreferencesPatch(data);
     const updated: AdminNotificationPreferences = {
       ...current,
-      ...data,
+      ...normalizedPatch,
       // P0 critical alerts push cannot be disabled by policy
       p0PushEnabled: true,
     };
@@ -252,7 +375,25 @@ export class NotificationPreferenceService {
       await redis.set(redisKey, JSON.stringify(updated), 3600);
     } catch (_) {}
 
-    // 2. Persist in database
+    // 2. Persist full preferences JSON durably in SystemSetting
+    try {
+      await prisma.systemSetting.upsert({
+        where: { key: `${NotificationPreferenceService.ADMIN_PREF_SETTING_PREFIX}${userId}` },
+        update: {
+          value: JSON.stringify(updated),
+          type: 'json',
+          group: 'notifications',
+        },
+        create: {
+          key: `${NotificationPreferenceService.ADMIN_PREF_SETTING_PREFIX}${userId}`,
+          value: JSON.stringify(updated),
+          type: 'json',
+          group: 'notifications',
+        },
+      });
+    } catch (_) {}
+
+    // 3. Persist core fields in NotificationPreference
     try {
       await prisma.notificationPreference.upsert({
         where: {
@@ -283,7 +424,7 @@ export class NotificationPreferenceService {
       });
     } catch (_) {}
 
-    // 3. Write immutable audit log
+    // 4. Write immutable audit log
     try {
       await prisma.notificationAuditLog.create({
         data: {
@@ -291,7 +432,7 @@ export class NotificationPreferenceService {
           action: 'PREFERENCE_CHANGED',
           targetType: 'USER',
           targetId: userId,
-          details: JSON.stringify(data),
+          details: JSON.stringify(normalizedPatch),
         },
       });
     } catch (_) {}
@@ -486,11 +627,11 @@ export class NotificationPreferenceService {
   /**
    * Check if current time falls within user's quiet hours.
    */
-  private isQuietHoursActive(pref: {
+  public isQuietHoursActive(pref: {
     quietHoursEnabled: boolean;
-    quietHoursStart?: string;
-    quietHoursEnd?: string;
-    timezone?: string;
+    quietHoursStart?: string | null;
+    quietHoursEnd?: string | null;
+    timezone?: string | null;
   }): boolean {
     if (!pref.quietHoursEnabled) return false;
 

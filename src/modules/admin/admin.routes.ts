@@ -55,6 +55,7 @@ import { CustomerCodEligibilityService } from '../payments/customer-cod-eligibil
 import { broadcastCategoryUpdate } from '../categories/category.routes';
 import { parseNonNegativeMoney, parseYERAmount } from '../../utils/non-negative-money.util';
 import { TaxMath } from '../tax/tax.math';
+import { buildShortLivedBackendStorageUrl } from '../../utils/storage-signer.util';
 
 const router = Router();
 router.use(authenticate, requireAdmin);
@@ -91,6 +92,78 @@ async function logAdminAction(
   } catch (e) {
     console.error('Failed to create audit log:', e);
   }
+}
+
+function isSouqnaManagedStorageUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+    return true;
+  }
+  return (
+    trimmed.includes('/storage/file/') ||
+    trimmed.includes('r2.cloudflarestorage.com/') ||
+    trimmed.includes('assets.souqnaa.com') ||
+    trimmed.includes('dev-assets.souqnaa.com') ||
+    trimmed.includes('staging-assets.souqnaa.com') ||
+    trimmed.includes('souqnaa.onrender.com')
+  );
+}
+
+function signAdminStorageUrl(req: Request, rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || !rawUrl.trim()) return null;
+  const trimmed = rawUrl.trim();
+  if (!isSouqnaManagedStorageUrl(trimmed)) {
+    return trimmed;
+  }
+  const cleanKey = storageService.cleanKey(trimmed);
+  if (!cleanKey) return trimmed;
+  if (!storageService.isPrivatePrefix(cleanKey)) {
+    return storageService.normalizeUrl(trimmed);
+  }
+  const adminUserId = (req as any).user?.userId ? String((req as any).user.userId) : '';
+  if (!adminUserId) return storageService.normalizeUrl(trimmed);
+  return buildShortLivedBackendStorageUrl({
+    key: cleanKey,
+    uid: adminUserId,
+    expiresInSeconds: 900,
+    baseUrl: resolveAdminRequestBaseUrl(req),
+  }).signedUrl;
+}
+
+function extractEffectivePaymentReceiptUrl(payment: {
+  walletReceiptUrl?: string | null;
+  transactions?: Array<{ rawResponse?: string | null }>;
+}): string | null {
+  if (payment.walletReceiptUrl && payment.walletReceiptUrl.trim()) {
+    return payment.walletReceiptUrl.trim();
+  }
+  for (const tx of payment.transactions || []) {
+    if (!tx.rawResponse) continue;
+    try {
+      const parsed = JSON.parse(tx.rawResponse);
+      const candidate =
+        parsed?.walletReceiptUrl || parsed?.receiptUrl || parsed?.proofImageUrl;
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return candidate.trim();
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+function attachSignedOrderPaymentReceipt<T extends { payment?: { walletReceiptUrl?: string | null } | null }>(
+  req: Request,
+  order: T
+): T {
+  if (!order?.payment?.walletReceiptUrl) return order;
+  return {
+    ...order,
+    payment: {
+      ...order.payment,
+      walletReceiptUrl: signAdminStorageUrl(req, order.payment.walletReceiptUrl),
+    },
+  };
 }
 
 // ==============================================================================
@@ -796,8 +869,10 @@ function resolveAdminRequestBaseUrl(req: Request): string | undefined {
   if (process.env.RENDER_EXTERNAL_URL || process.env.BACKEND_PUBLIC_URL) {
     return undefined;
   }
-  const host = req.get('host');
-  return host ? `${req.protocol}://${host}` : undefined;
+  const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
+  const proto = forwardedProto || req.protocol;
+  const host = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('host');
+  return host ? `${proto}://${host}` : undefined;
 }
 
 // ==============================================================================
@@ -1483,6 +1558,7 @@ router.get('/products', async (req: Request, res: Response, next: NextFunction) 
 
     if (search) {
       where.OR = [
+        { id: search },
         { nameAr: { contains: search, mode: 'insensitive' } },
         { nameEn: { contains: search, mode: 'insensitive' } },
         { sku: { contains: search, mode: 'insensitive' } },
@@ -2110,7 +2186,7 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
     ]);
 
     ResponseUtil.success(res, {
-      orders,
+      orders: orders.map((order) => attachSignedOrderPaymentReceipt(req, order)),
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
     });
   } catch (error) {
@@ -2155,7 +2231,7 @@ router.get('/orders/:id', async (req: Request, res: Response, next: NextFunction
       },
     });
     if (!order) throw new AppError('الطلب غير موجود', 404);
-    ResponseUtil.success(res, order);
+    ResponseUtil.success(res, attachSignedOrderPaymentReceipt(req, order));
   } catch (error) {
     next(error);
   }
@@ -2346,26 +2422,33 @@ const handleGetWalletTransfers = async (req: Request, res: Response, next: NextF
     ]);
 
     ResponseUtil.success(res, {
-      transfers: payments.map((p) => ({
-        id: p.id,
-        orderId: p.orderId,
-        orderNumber: p.order?.orderNumber || '#ORD',
-        orderStatus: p.order?.status || 'PENDING',
-        amount: p.amount,
-        currency: p.currency,
-        status: p.status,
-        paidAt: p.paidAt,
-        walletProvider: p.walletProvider,
-        walletSenderNumber: p.walletSenderNumber,
-        walletTransactionRef: p.walletTransactionRef,
-        walletReceiptUrl: p.walletReceiptUrl,
-        createdAt: p.createdAt,
-        updatedAt: p.updatedAt,
-        user: p.order?.user || null,
-        address: p.order?.addressSnapshot || null,
-        sellerOrders: p.order?.sellerOrders || [],
-        transactions: p.transactions || [],
-      })),
+      transfers: payments.map((p) => {
+        const rawReceiptUrl = extractEffectivePaymentReceiptUrl(p);
+        const signedReceiptUrl = signAdminStorageUrl(req, rawReceiptUrl);
+        return {
+          id: p.id,
+          type: 'ORDER_PAYMENT',
+          paymentMethod: p.method,
+          orderId: p.orderId,
+          orderNumber: p.order?.orderNumber || '#ORD',
+          orderStatus: p.order?.status || 'PENDING',
+          amount: p.amount,
+          currency: p.currency,
+          status: p.status,
+          paidAt: p.paidAt,
+          walletProvider: p.walletProvider,
+          walletSenderNumber: p.walletSenderNumber,
+          walletTransactionRef: p.walletTransactionRef,
+          walletReceiptUrl: signedReceiptUrl,
+          proofImageUrl: signedReceiptUrl,
+          createdAt: p.createdAt,
+          updatedAt: p.updatedAt,
+          user: p.order?.user || null,
+          address: p.order?.addressSnapshot || null,
+          sellerOrders: p.order?.sellerOrders || [],
+          transactions: p.transactions || [],
+        };
+      }),
       summary: {
         pendingCount,
         pendingAmount: pendingAmountResult._sum.amount || 0,
@@ -2985,7 +3068,7 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
     ]);
 
     ResponseUtil.success(res, {
-      orders,
+      orders: orders.map((order) => attachSignedOrderPaymentReceipt(req, order)),
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
     });
   } catch (error) {
@@ -3026,7 +3109,7 @@ router.get('/orders/:id', async (req: Request, res: Response, next: NextFunction
     });
 
     if (!order) throw new AppError('الطلب غير موجود', 404);
-    ResponseUtil.success(res, order);
+    ResponseUtil.success(res, attachSignedOrderPaymentReceipt(req, order));
   } catch (error) {
     next(error);
   }
@@ -4399,7 +4482,7 @@ router.get('/finance/transactions/:id', requirePermission('finance:view'), async
         bankName: withdrawal.bankName,
         adminNote: withdrawal.adminNote,
         rejectionReason: withdrawal.rejectionReason,
-        proofImageUrl: withdrawal.proofImageUrl,
+        proofImageUrl: signAdminStorageUrl(req, withdrawal.proofImageUrl),
         createdAt: withdrawal.createdAt,
         completedAt: withdrawal.completedAt,
       });
@@ -4430,7 +4513,7 @@ router.get('/finance/transactions/:id', requirePermission('finance:view'), async
         holderName: custWithdrawal.holderName,
         adminNote: custWithdrawal.adminNote,
         rejectionReason: custWithdrawal.rejectionReason,
-        proofImageUrl: custWithdrawal.proofImageUrl,
+        proofImageUrl: signAdminStorageUrl(req, custWithdrawal.proofImageUrl),
         createdAt: custWithdrawal.createdAt,
         completedAt: custWithdrawal.completedAt,
       });
@@ -4439,12 +4522,18 @@ router.get('/finance/transactions/:id', requirePermission('finance:view'), async
     // 5. Check WalletDeposit
     const deposit = await prisma.walletDeposit.findUnique({
       where: { id },
+      include: {
+        user: { select: { id: true, firstName: true, lastName: true, phone: true, email: true } },
+      },
     });
     if (deposit) {
+      const signedProof = signAdminStorageUrl(req, deposit.proofImageUrl);
+      const userFullName = `${deposit.user?.firstName || ''} ${deposit.user?.lastName || ''}`.trim();
       return ResponseUtil.success(res, {
         category: 'WALLET_DEPOSIT',
         id: deposit.id,
         referenceNumber: deposit.transferReference,
+        externalReference: deposit.transferReference,
         amount: deposit.amount,
         type: 'DEPOSIT',
         status: deposit.status,
@@ -4455,10 +4544,114 @@ router.get('/finance/transactions/:id', requirePermission('finance:view'), async
         walletProvider: deposit.walletProvider,
         senderName: deposit.senderName,
         senderPhone: deposit.senderPhone,
+        holderName: deposit.senderName || (userFullName || null),
+        userOrStoreName: userFullName || deposit.senderName || null,
+        userOrStorePhone: deposit.senderPhone || deposit.user?.phone || null,
+        user: deposit.user,
         adminNote: deposit.adminNote,
         rejectionReason: deposit.rejectionReason,
-        proofImageUrl: deposit.proofImageUrl,
+        proofImageUrl: signedProof,
         createdAt: deposit.createdAt,
+        completedAt: deposit.completedAt,
+      });
+    }
+
+    // 6. Check Payment (Checkout wallet transfer / order payment)
+    const payment = await prisma.payment.findUnique({
+      where: { id },
+      include: {
+        order: {
+          include: {
+            user: { select: { id: true, firstName: true, lastName: true, phone: true, email: true } },
+          },
+        },
+        transactions: {
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+        },
+      },
+    });
+    if (payment) {
+      const signedReceipt = signAdminStorageUrl(req, extractEffectivePaymentReceiptUrl(payment));
+      const customerName = `${payment.order?.user?.firstName || ''} ${payment.order?.user?.lastName || ''}`.trim();
+      const ref = payment.walletTransactionRef || payment.transactionId || payment.id;
+      return ResponseUtil.success(res, {
+        category: 'CHECKOUT_PAYMENT',
+        id: payment.id,
+        referenceNumber: ref,
+        externalReference: payment.walletTransactionRef || payment.transactionId,
+        walletTransactionRef: payment.walletTransactionRef,
+        type: 'ORDER_PAYMENT',
+        status: payment.status,
+        amount: payment.amount,
+        currency: payment.currency,
+        isCredit: true,
+        direction: 'CREDIT',
+        description: `سداد طلب شراء ${payment.order?.orderNumber || '#ORD'} عبر ${payment.walletProvider || payment.method}`,
+        paymentMethod: payment.method,
+        walletProvider: payment.walletProvider,
+        walletSenderNumber: payment.walletSenderNumber,
+        walletNumberMasked: payment.walletSenderNumber,
+        holderName: customerName || null,
+        userOrStoreName: customerName || null,
+        userOrStorePhone: payment.order?.user?.phone || null,
+        user: payment.order?.user || null,
+        orderId: payment.orderId,
+        orderNumber: payment.order?.orderNumber || null,
+        orderStatus: payment.order?.status || null,
+        walletReceiptUrl: signedReceipt,
+        proofImageUrl: signedReceipt,
+        createdAt: payment.createdAt,
+        completedAt: payment.paidAt,
+      });
+    }
+
+    // 7. Check PaymentTransaction
+    const paymentTx = await prisma.paymentTransaction.findUnique({
+      where: { id },
+      include: {
+        payment: {
+          include: {
+            order: {
+              include: {
+                user: { select: { id: true, firstName: true, lastName: true, phone: true, email: true } },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (paymentTx) {
+      const p = paymentTx.payment;
+      const signedReceipt = signAdminStorageUrl(req, p.walletReceiptUrl);
+      const customerName = `${p.order?.user?.firstName || ''} ${p.order?.user?.lastName || ''}`.trim();
+      return ResponseUtil.success(res, {
+        category: 'CHECKOUT_PAYMENT_TRANSACTION',
+        id: paymentTx.id,
+        referenceNumber: paymentTx.referenceId || p.walletTransactionRef || p.transactionId || paymentTx.id,
+        externalReference: p.walletTransactionRef || paymentTx.referenceId,
+        type: 'ORDER_PAYMENT',
+        status: paymentTx.status,
+        amount: paymentTx.amount,
+        currency: p.currency,
+        isCredit: true,
+        direction: 'CREDIT',
+        description: `سداد طلب شراء ${p.order?.orderNumber || '#ORD'} عبر ${p.walletProvider || paymentTx.gateway}`,
+        paymentMethod: p.method,
+        walletProvider: p.walletProvider || paymentTx.gateway,
+        walletSenderNumber: p.walletSenderNumber,
+        walletNumberMasked: p.walletSenderNumber,
+        holderName: customerName || null,
+        userOrStoreName: customerName || null,
+        userOrStorePhone: p.order?.user?.phone || null,
+        user: p.order?.user || null,
+        orderId: p.orderId,
+        orderNumber: p.order?.orderNumber || null,
+        orderStatus: p.order?.status || null,
+        walletReceiptUrl: signedReceipt,
+        proofImageUrl: signedReceipt,
+        createdAt: paymentTx.createdAt,
+        completedAt: p.paidAt,
       });
     }
 
@@ -4496,7 +4689,10 @@ router.get('/withdrawals', requirePermission('finance:view'), async (req: Reques
     ]);
 
     ResponseUtil.success(res, {
-      withdrawals,
+      withdrawals: withdrawals.map((w) => ({
+        ...w,
+        proofImageUrl: signAdminStorageUrl(req, w.proofImageUrl),
+      })),
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
     });
   } catch (error) {
@@ -4767,7 +4963,16 @@ router.get('/customer-withdrawals', requirePermission('finance:view'), async (re
       }),
     ]);
 
-    ResponseUtil.success(res, { withdrawals, total, page, limit, totalPages: Math.ceil(total / limit) });
+    ResponseUtil.success(res, {
+      withdrawals: withdrawals.map((w) => ({
+        ...w,
+        proofImageUrl: signAdminStorageUrl(req, w.proofImageUrl),
+      })),
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    });
   } catch (error) {
     next(error);
   }
@@ -4966,7 +5171,10 @@ router.get('/deposits', requirePermission('finance:view'), async (req: Request, 
     ]);
 
     ResponseUtil.success(res, {
-      deposits,
+      deposits: deposits.map((d) => ({
+        ...d,
+        proofImageUrl: signAdminStorageUrl(req, d.proofImageUrl),
+      })),
       pagination: {
         total,
         page,
@@ -5805,7 +6013,30 @@ router.get('/notifications/campaigns', async (req: Request, res: Response, next:
       orderBy: { createdAt: 'desc' },
       take: 50,
     });
-    ResponseUtil.success(res, campaigns);
+    const keys = campaigns.map((c) => `${notificationScheduler.constructor ? 'broadcast.meta.' : 'broadcast.meta.'}${c.id}`);
+    const settings = keys.length > 0
+      ? await prisma.systemSetting.findMany({ where: { key: { in: keys } } })
+      : [];
+    const metaById = new Map<string, Record<string, any>>();
+    for (const s of settings) {
+      const id = s.key.replace('broadcast.meta.', '');
+      try {
+        metaById.set(id, JSON.parse(s.value));
+      } catch (_) {}
+    }
+
+    const enriched = campaigns.map((c) => {
+      const meta = metaById.get(c.id) || {};
+      return {
+        ...c,
+        channels: meta.channels || ['PUSH', 'WEB_PUSH', 'IN_APP'],
+        deepLink: meta.deepLink || null,
+        respectQuietHours: Boolean(meta.respectQuietHours),
+        deliverySummary: meta.deliverySummary || null,
+      };
+    });
+
+    ResponseUtil.success(res, enriched);
   } catch (error) {
     next(error);
   }
@@ -5813,11 +6044,47 @@ router.get('/notifications/campaigns', async (req: Request, res: Response, next:
 
 router.post('/notifications/broadcast', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { titleAr, titleEn, bodyAr, bodyEn, target, scheduledAt } = req.body;
+    const {
+      titleAr,
+      titleEn,
+      bodyAr,
+      bodyEn,
+      target,
+      scheduledAt,
+      channels,
+      deepLink,
+      respectQuietHours,
+    } = req.body;
     if (!titleAr || !bodyAr) throw new AppError('عنوان ونص الإشعار بالعربية مطلوبان', 400);
 
-    const targetAudience = target || 'CUSTOMERS';
+    const targetAudience = ['ALL', 'CUSTOMERS', 'SELLERS'].includes(String(target || '').toUpperCase())
+      ? String(target).toUpperCase()
+      : 'CUSTOMERS';
+
+    const allowedChannelSet = new Set(['PUSH', 'IN_APP', 'WEB_PUSH', 'DESKTOP', 'EMAIL', 'SMS']);
+    const normalizedChannels: string[] = Array.isArray(channels)
+      ? Array.from(
+          new Set(
+            channels
+              .map((c: any) => String(c || '').toUpperCase().trim())
+              .filter((c: string) => allowedChannelSet.has(c))
+          )
+        )
+      : ['PUSH', 'WEB_PUSH', 'IN_APP'];
+
+    if (Array.isArray(channels) && normalizedChannels.length === 0) {
+      throw new AppError('يرجى اختيار قناة توصيل صالحة واحدة على الأقل', 400);
+    }
+
+    const cleanDeepLink = typeof deepLink === 'string' && deepLink.trim().length > 0 ? deepLink.trim() : null;
     const isScheduled = scheduledAt && new Date(scheduledAt).getTime() > Date.now();
+
+    if (!isScheduled) {
+      await notificationDispatcher.syncEmergencyKillSwitchFromStore();
+      if (notificationDispatcher.getEmergencyKillSwitch()) {
+        throw new AppError('مفتاح الطوارئ قيد التفعيل حالياً: الإشعارات التسويقية متوقفة مؤقتاً', 409);
+      }
+    }
 
     if (isScheduled) {
       const campaign = await prisma.broadcastCampaign.create({
@@ -5833,8 +6100,30 @@ router.post('/notifications/broadcast', async (req: Request, res: Response, next
         },
       });
 
-      await logAdminAction(req.user?.userId, 'BROADCAST_SCHEDULED', 'notifications', { id: campaign.id, scheduledAt, target: targetAudience }, req);
-      return ResponseUtil.created(res, campaign, 'تمت جدولة الحملة الإعلانية بنجاح');
+      await notificationScheduler.saveBroadcastMetadata(campaign.id, {
+        channels: normalizedChannels,
+        deepLink: cleanDeepLink,
+        respectQuietHours: Boolean(respectQuietHours),
+        createdBy: req.user?.userId || null,
+      });
+
+      await logAdminAction(
+        req.user?.userId,
+        'BROADCAST_SCHEDULED',
+        'notifications',
+        { id: campaign.id, scheduledAt, target: targetAudience, channels: normalizedChannels, deepLink: cleanDeepLink },
+        req
+      );
+      return ResponseUtil.created(
+        res,
+        {
+          ...campaign,
+          channels: normalizedChannels,
+          deepLink: cleanDeepLink,
+          respectQuietHours: Boolean(respectQuietHours),
+        },
+        'تمت جدولة الحملة الإعلانية بنجاح'
+      );
     }
 
     const campaign = await prisma.broadcastCampaign.create({
@@ -5849,15 +6138,42 @@ router.post('/notifications/broadcast', async (req: Request, res: Response, next
       },
     });
 
+    await notificationScheduler.saveBroadcastMetadata(campaign.id, {
+      channels: normalizedChannels,
+      deepLink: cleanDeepLink,
+      respectQuietHours: Boolean(respectQuietHours),
+      createdBy: req.user?.userId || null,
+    });
+
     // Run asynchronously via centralized notification scheduler & dispatcher with multi-channel support
     setImmediate(() => {
-      notificationScheduler.executeBroadcastCampaign(campaign).catch((err) => {
+      notificationScheduler.executeBroadcastCampaign({
+        ...campaign,
+        channels: normalizedChannels,
+        deepLink: cleanDeepLink,
+        respectQuietHours: Boolean(respectQuietHours),
+      }).catch((err) => {
         console.error(`[AdminBroadcast] Error executing broadcast campaign ${campaign.id}:`, err);
       });
     });
 
-    await logAdminAction(req.user?.userId, 'BROADCAST_SENT', 'notifications', { target: targetAudience, campaignId: campaign.id }, req);
-    ResponseUtil.success(res, campaign, 'تم إرسال الحملة الإعلانية وتوزيعها عبر منصة الإشعارات الموحدة');
+    await logAdminAction(
+      req.user?.userId,
+      'BROADCAST_SENT',
+      'notifications',
+      { target: targetAudience, campaignId: campaign.id, channels: normalizedChannels, deepLink: cleanDeepLink },
+      req
+    );
+    ResponseUtil.success(
+      res,
+      {
+        ...campaign,
+        channels: normalizedChannels,
+        deepLink: cleanDeepLink,
+        respectQuietHours: Boolean(respectQuietHours),
+      },
+      'تم إرسال الحملة الإعلانية وتوزيعها عبر منصة الإشعارات الموحدة'
+    );
   } catch (error) {
     next(error);
   }
@@ -5866,9 +6182,25 @@ router.post('/notifications/broadcast', async (req: Request, res: Response, next
 router.delete('/notifications/campaigns/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
+    const existing = await prisma.broadcastCampaign.findUnique({ where: { id } });
+    if (!existing) {
+      return ResponseUtil.notFound(res, 'حملة الإشعار غير موجودة');
+    }
+
+    const hardDelete = req.query.hard === 'true';
+    if (existing.status === 'SCHEDULED' && !hardDelete) {
+      const updated = await prisma.broadcastCampaign.update({
+        where: { id },
+        data: { status: 'CANCELLED', updatedAt: new Date() },
+      });
+      await logAdminAction(req.user?.userId, 'BROADCAST_CANCELLED', 'notifications', { id }, req);
+      return ResponseUtil.success(res, updated, 'تم إلغاء جدولة الحملة بنجاح');
+    }
+
     await prisma.broadcastCampaign.delete({ where: { id } });
+    await prisma.systemSetting.deleteMany({ where: { key: `broadcast.meta.${id}` } }).catch(() => {});
     await logAdminAction(req.user?.userId, 'BROADCAST_DELETED', 'notifications', { id }, req);
-    ResponseUtil.success(res, null, 'تم إلغاء وحذف حملة الإشعار بنجاح');
+    ResponseUtil.success(res, null, 'تم حذف حملة الإشعار بنجاح');
   } catch (error) {
     next(error);
   }

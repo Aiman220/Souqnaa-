@@ -130,11 +130,10 @@ export class AdminNotificationRouterService {
         // Check category subscription (if event has a specific category)
         const eventCategory = options.category || NotificationCategory.ADMIN;
         if (
-          adminPrefs.subscribedCategories &&
-          adminPrefs.subscribedCategories.length > 0 &&
-          !adminPrefs.subscribedCategories.includes(eventCategory) &&
-          !adminPrefs.subscribedCategories.includes('ALL') &&
-          !adminPrefs.subscribedCategories.includes(NotificationCategory.ADMIN)
+          !notificationPreferenceService.isAdminSubscribedToCategory(
+            adminPrefs.subscribedCategories,
+            eventCategory
+          )
         ) {
           console.log(`[AdminNotificationRouter] Admin ${adminId} not subscribed to category ${eventCategory}`);
           continue;

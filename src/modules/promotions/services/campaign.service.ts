@@ -1382,7 +1382,15 @@ class CampaignService {
       orderBy: [{ priority: 'desc' }, { startAt: 'asc' }],
     });
 
-    return campaigns.map((c) => ({
+    const visibleCampaigns = await Promise.all(campaigns.map(async (campaign) => {
+      if (campaign.notificationEvents.length > 0 || campaign.campaignSellers.length > 0) return campaign;
+      return await campaignNotificationService.isSellerEligibleForTargeting(
+        sellerId,
+        campaign.sellerNotificationTargeting,
+      ) ? campaign : null;
+    }));
+
+    return visibleCampaigns.filter((campaign): campaign is NonNullable<typeof campaign> => campaign !== null).map((c) => ({
       id: c.id,
       name: c.name,
       slug: c.slug,

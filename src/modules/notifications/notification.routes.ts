@@ -1,4 +1,5 @@
 import { SocketService } from '../../services/websocket/socket.service';
+import { randomUUID } from 'crypto';
 import express, { Router, Request, Response, NextFunction } from 'express';
 import { prisma } from '../../database/prisma';
 import { authenticate } from '../../middleware/auth.middleware';
@@ -6,7 +7,7 @@ import { ResponseUtil } from '../../utils/response.util';
 import { notificationPreferenceService } from './services/notification-preference.service';
 import { notificationTokenService } from './services/notification-token.service';
 import { notificationTemplateService } from './services/notification-template.service';
-import { notificationAnalyticsService } from './services/notification-analytics.service';
+import { notificationAnalyticsService, NotificationAnalyticsService } from './services/notification-analytics.service';
 import { notificationDispatcher } from './services/notification-dispatcher';
 import { NotificationEventFactory } from './events/domain-events';
 import { NotificationCategory, NotificationPriority, NotificationChannel, AppType, normalizePriority } from './notification.types';
@@ -141,9 +142,36 @@ router.post('/webhooks/sms/alawael', async (req: Request, res: Response, next: N
 
 router.use(authenticate);
 
+const IN_APP_VISIBILITY_FILTER = {
+  OR: [{ channels: null }, { channels: { contains: 'IN_APP' } }],
+};
+
+function expandCategoryFilter(raw?: string): string[] | undefined {
+  if (!raw || raw === 'ALL') return undefined;
+  const parts = raw.split(',').map((p) => p.trim().toUpperCase()).filter(Boolean);
+  const expanded = new Set<string>();
+  for (const cat of parts) {
+    expanded.add(cat);
+    if (cat === 'FINANCE') {
+      expanded.add('PAYMENT');
+      expanded.add('WALLET');
+    } else if (cat === 'DISPUTE') {
+      expanded.add('REFUND');
+    } else if (cat === 'ORDER') {
+      expanded.add('ORDERS');
+      expanded.add('DELIVERY');
+    } else if (cat === 'SELLER') {
+      expanded.add('SELLERS');
+    } else if (cat === 'SYSTEM') {
+      expanded.add('ADMIN');
+    }
+  }
+  return Array.from(expanded);
+}
+
 async function getAdminWorkflowUnreadCounts(userId: string) {
   const rows = await prisma.notification.findMany({
-    where: { userId, recipientType: 'ADMIN', isRead: false },
+    where: { userId, recipientType: 'ADMIN', isRead: false, ...IN_APP_VISIBILITY_FILTER },
     select: { data: true },
   });
   return summarizeAdminWorkflowNotifications(rows);
@@ -154,7 +182,7 @@ router.get('/admin/workflow-unread-counts', async (req: Request, res: Response, 
   try {
     if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin privileges required');
     const [unreadCount, workflowUnreadCounts] = await Promise.all([
-      prisma.notification.count({ where: { userId: req.user!.userId, isRead: false } }),
+      prisma.notification.count({ where: { userId: req.user!.userId, isRead: false, ...IN_APP_VISIBILITY_FILTER } }),
       getAdminWorkflowUnreadCounts(req.user!.userId),
     ]);
     ResponseUtil.success(res, { unreadCount, workflowUnreadCounts });
@@ -186,7 +214,7 @@ router.patch('/admin/workflow-notifications/read', async (req: Request, res: Res
       data: { isRead: true, readAt: new Date() },
     });
     const [unreadCount, workflowUnreadCounts] = await Promise.all([
-      prisma.notification.count({ where: { userId, isRead: false } }),
+      prisma.notification.count({ where: { userId, isRead: false, ...IN_APP_VISIBILITY_FILTER } }),
       getAdminWorkflowUnreadCounts(userId),
     ]);
     SocketService.get()?.emitNotificationBadge(userId, unreadCount);
@@ -221,12 +249,13 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
     // Notifications are per recipient, including admin alerts. Never expose another admin's rows.
     const userFilter: any = { userId: req.user!.userId };
 
-    const where: any = { ...userFilter };
+    const where: any = { ...userFilter, AND: [IN_APP_VISIBILITY_FILTER] };
     if (recipientType && recipientType !== 'ALL') {
       where.recipientType = recipientType;
     }
-    if (category && category !== 'ALL') {
-      where.category = category;
+    const expandedCategories = expandCategoryFilter(category);
+    if (expandedCategories && expandedCategories.length > 0) {
+      where.category = expandedCategories.length === 1 ? expandedCategories[0] : { in: expandedCategories };
     }
     if (unreadOnly) {
       where.isRead = false;
@@ -302,7 +331,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
     }
 
     const unreadCount = await prisma.notification.count({
-      where: { ...userFilter, isRead: false },
+      where: { ...userFilter, isRead: false, ...IN_APP_VISIBILITY_FILTER },
     });
 
     const parsedItems = items.map((item) => {
@@ -405,7 +434,7 @@ router.get('/unread-count', async (req: Request, res: Response, next: NextFuncti
   try {
     const userFilter: any = { userId: req.user!.userId };
     const unreadCount = await prisma.notification.count({
-      where: { ...userFilter, isRead: false },
+      where: { ...userFilter, isRead: false, ...IN_APP_VISIBILITY_FILTER },
     });
     ResponseUtil.success(res, { unreadCount });
   } catch (error) {
@@ -419,7 +448,7 @@ router.all('/read-all', async (req: Request, res: Response, next: NextFunction) 
   try {
     const userFilter: any = { userId: req.user!.userId };
     await prisma.notification.updateMany({
-      where: { ...userFilter, isRead: false },
+      where: { ...userFilter, isRead: false, ...IN_APP_VISIBILITY_FILTER },
       data: { isRead: true, readAt: new Date() },
     });
     try {
@@ -449,7 +478,7 @@ router.all('/:id/read', async (req: Request, res: Response, next: NextFunction) 
 
     try {
       const remainingUnread = await prisma.notification.count({
-        where: { ...userFilter, isRead: false },
+        where: { ...userFilter, isRead: false, ...IN_APP_VISIBILITY_FILTER },
       });
       SocketService.get()?.emitNotificationBadge(req.user!.userId, remainingUnread);
       SocketService.get()?.emitToUser(req.user!.userId, 'notification:read', { id, unreadCount: remainingUnread });
@@ -610,6 +639,74 @@ router.post('/token', async (req: Request, res: Response, next: NextFunction) =>
 // 4. ADMIN NOTIFICATION PLATFORM MANAGEMENT
 // ==============================================================================
 
+// GET /api/v1/notifications/push-config — Public Web Push VAPID key for authenticated client registration
+router.get('/push-config', async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const vapidKey = await notificationAnalyticsService.getPublicWebPushVapidKey();
+    ResponseUtil.success(res, {
+      vapidKey,
+      webPushEnabled: Boolean(vapidKey),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// GET /api/v1/notifications/admin/device-status — Current admin's registered devices & live push readiness
+router.get('/admin/device-status', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin access required');
+    const [devices, capabilities, vapidKey] = await Promise.all([
+      prisma.notificationDevice.findMany({
+        where: { userId: req.user!.userId, isActive: true },
+        orderBy: { lastSeenAt: 'desc' },
+        select: {
+          id: true,
+          deviceId: true,
+          platform: true,
+          appType: true,
+          pushProvider: true,
+          permissionStatus: true,
+          lastSeenAt: true,
+          lastTokenRefreshAt: true,
+        },
+      }),
+      notificationAnalyticsService.getChannelCapabilities(),
+      notificationAnalyticsService.getPublicWebPushVapidKey(),
+    ]);
+    const socketSvc = SocketService.get();
+    ResponseUtil.success(res, {
+      devices,
+      capabilities,
+      vapidKeyConfigured: Boolean(vapidKey),
+      socketOnline: Boolean(socketSvc && socketSvc.isUserOnline(req.user!.userId)),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// PUT /api/v1/notifications/admin/web-push-config — Save public Web Push VAPID key for browser registration
+router.put('/admin/web-push-config', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin access required');
+    const vapidKey = String(req.body?.vapidKey || '').trim();
+    await prisma.systemSetting.upsert({
+      where: { key: NotificationAnalyticsService.WEB_PUSH_VAPID_SETTING_KEY },
+      update: { value: vapidKey, type: 'string', group: 'notifications' },
+      create: {
+        key: NotificationAnalyticsService.WEB_PUSH_VAPID_SETTING_KEY,
+        value: vapidKey,
+        type: 'string',
+        group: 'notifications',
+      },
+    });
+    ResponseUtil.success(res, { vapidKey: vapidKey || null, webPushEnabled: Boolean(vapidKey) });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // GET /api/v1/notifications/admin/overview
 router.get('/admin/overview', async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -626,7 +723,8 @@ router.get('/admin/audience-preview', async (req: Request, res: Response, next: 
   try {
     if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin access required');
     const target = (req.query.target as string) || 'ALL';
-    const preview = await notificationAnalyticsService.getAudiencePreview(target);
+    const respectQuietHours = req.query.respectQuietHours === 'true';
+    const preview = await notificationAnalyticsService.getAudiencePreview(target, { respectQuietHours });
     ResponseUtil.success(res, preview);
   } catch (error) {
     next(error);
@@ -650,6 +748,48 @@ router.get('/admin/failures', async (req: Request, res: Response, next: NextFunc
     if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin access required');
     const failures = await notificationAnalyticsService.getFailedDeliveries();
     ResponseUtil.success(res, failures);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /api/v1/notifications/admin/failures/:id/retry — Retry a specific failed delivery record
+router.post('/admin/failures/:id/retry', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin access required');
+    const result = await notificationDispatcher.retryFailedDelivery(String(req.params.id));
+    if (result.status === 'NOT_FOUND') {
+      return ResponseUtil.notFound(res, 'Delivery failure record not found');
+    }
+    ResponseUtil.success(res, result, result.success ? 'Delivery retried successfully' : (result.error || 'Retry failed'));
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /api/v1/notifications/admin/failures/retry-all — Retry eligible failed deliveries
+router.post('/admin/failures/retry-all', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin access required');
+    const outboxResult = await notificationDispatcher.recoverFailedNotifications({ includePermanentFailed: true, limit: 50 });
+    const recentFailed = await prisma.notificationDelivery.findMany({
+      where: { status: 'FAILED' },
+      orderBy: { createdAt: 'desc' },
+      take: 25,
+      select: { id: true },
+    });
+    let retriedDeliveries = 0;
+    let succeededDeliveries = 0;
+    for (const row of recentFailed) {
+      const r = await notificationDispatcher.retryFailedDelivery(row.id);
+      retriedDeliveries++;
+      if (r.success) succeededDeliveries++;
+    }
+    ResponseUtil.success(res, {
+      ...outboxResult,
+      retriedDeliveries,
+      succeededDeliveries,
+    }, 'Failed notifications recovery executed');
   } catch (error) {
     next(error);
   }
@@ -682,8 +822,8 @@ router.post('/admin/kill-switch', async (req: Request, res: Response, next: Next
   try {
     if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin access required');
     const { active } = req.body;
-    notificationDispatcher.setEmergencyKillSwitch(!!active);
-    ResponseUtil.success(res, { active: notificationDispatcher.getEmergencyKillSwitch() }, `Emergency kill switch ${active ? 'activated' : 'deactivated'}`);
+    const newState = await notificationDispatcher.setEmergencyKillSwitch(!!active, req.user!.userId);
+    ResponseUtil.success(res, { active: newState }, `Emergency kill switch ${newState ? 'activated' : 'deactivated'}`);
   } catch (error) {
     next(error);
   }
@@ -693,29 +833,95 @@ router.post('/admin/kill-switch', async (req: Request, res: Response, next: Next
 router.post('/admin/test-send', async (req: Request, res: Response, next: NextFunction) => {
   try {
     if (req.user!.role !== 'ADMIN') return ResponseUtil.forbidden(res, 'Admin access required');
-    const { titleAr, titleEn, bodyAr, bodyEn, category = 'ADMIN', priority = 'HIGH', channels } = req.body;
+    const { titleAr, titleEn, bodyAr, bodyEn, deepLink, category = 'ADMIN', priority = 'HIGH', channels } = req.body;
+
+    const validChannels = new Set<string>(Object.values(NotificationChannel));
+    const requestedChannels: NotificationChannel[] = Array.isArray(channels) && channels.length > 0
+      ? Array.from(
+          new Set(
+            channels
+              .map((c: any) => String(c || '').toUpperCase().trim())
+              .filter((c: string) => validChannels.has(c))
+          )
+        ) as NotificationChannel[]
+      : [NotificationChannel.PUSH, NotificationChannel.IN_APP];
+
+    if (requestedChannels.length === 0) {
+      return ResponseUtil.badRequest(res, 'Please select at least one valid notification channel');
+    }
+
+    const effectiveChannels: NotificationChannel[] = [...requestedChannels];
+    if (
+      effectiveChannels.includes(NotificationChannel.IN_APP) &&
+      !effectiveChannels.includes(NotificationChannel.REAL_TIME)
+    ) {
+      effectiveChannels.push(NotificationChannel.REAL_TIME);
+    }
+
+    const resolvedDeepLink = (typeof deepLink === 'string' && deepLink.trim().length > 0)
+      ? deepLink.trim()
+      : 'souqnaa://admin/notifications';
+
+    const user = await prisma.user.findUnique({
+      where: { id: req.user!.userId },
+      select: { email: true, phone: true },
+    });
 
     const event = NotificationEventFactory.adminAlertEvent({
       eventType: 'ADMIN_ALERT',
       recipientId: req.user!.userId,
       titleAr: titleAr || 'إشعار تجريبي من منصة سوقناا',
-      titleEn: titleEn || 'Test notification from SOUQNAA platform',
+      titleEn: titleEn || titleAr || 'Test notification from SOUQNAA platform',
       messageAr: bodyAr || 'هذا إشعار تجريبي للتحقق من سلامة قنوات التوصيل.',
-      messageEn: bodyEn || 'This is a test notification verifying delivery channels.',
+      messageEn: bodyEn || bodyAr || 'This is a test notification verifying delivery channels.',
       priority: priority || 'HIGH',
+      deepLink: resolvedDeepLink,
+      idempotencyKey: `admin_test_${req.user!.userId}_${randomUUID()}`,
       data: {
         category,
-        deepLink: 'souqnaa://admin/notifications',
+        deepLink: resolvedDeepLink,
+        isTestSend: true,
+        explicitChannelSelection: true,
+        soundEnabled: true,
+        recipientEmail: user?.email,
+        recipientPhone: user?.phone || undefined,
       },
     });
-
-    const resolvedChannels = channels && Array.isArray(channels) && channels.length > 0
-      ? channels
-      : [NotificationChannel.PUSH, NotificationChannel.IN_APP, NotificationChannel.REAL_TIME];
-    event.channelsOverride = resolvedChannels;
+    event.recipientEmail = user?.email;
+    event.recipientPhone = user?.phone || undefined;
+    event.channelsOverride = effectiveChannels;
 
     const result = await notificationDispatcher.dispatch(event);
-    ResponseUtil.success(res, result, 'Test notification dispatched');
+    const deliveries = result.deliveries || [];
+    const requestedResults = deliveries.filter((d) => requestedChannels.includes(d.channel));
+    const failedDeliveries = requestedResults.filter((d) => !d.success);
+    const succeededDeliveries = requestedResults.filter((d) => d.success);
+
+    const overallStatus =
+      succeededDeliveries.length === 0
+        ? 'FAILED'
+        : failedDeliveries.length > 0
+          ? 'PARTIAL'
+          : 'DELIVERED';
+
+    ResponseUtil.success(
+      res,
+      {
+        ...result,
+        status: overallStatus,
+        channelsRequested: requestedChannels,
+        channelsFailed: failedDeliveries.map((d) => ({
+          channel: d.channel,
+          provider: d.provider,
+          error: d.error,
+        })),
+      },
+      overallStatus === 'DELIVERED'
+        ? 'Test notification delivered across selected channels'
+        : overallStatus === 'PARTIAL'
+          ? 'Test notification partially delivered'
+          : 'Test notification failed across selected channels'
+    );
   } catch (error) {
     next(error);
   }

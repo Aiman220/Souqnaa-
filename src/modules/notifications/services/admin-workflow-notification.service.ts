@@ -107,10 +107,10 @@ export async function enqueueAdminWorkflowEventInTransaction(
     const mutedUntil = preferences.mutedUntil ? new Date(preferences.mutedUntil) : null;
     if (mutedUntil && mutedUntil > new Date()) continue;
     if (
-      preferences.subscribedCategories?.length &&
-      !preferences.subscribedCategories.includes(input.category) &&
-      !preferences.subscribedCategories.includes('ALL') &&
-      !preferences.subscribedCategories.includes(NotificationCategory.ADMIN)
+      !notificationPreferenceService.isAdminSubscribedToCategory(
+        preferences.subscribedCategories,
+        input.category
+      )
     ) {
       continue;
     }

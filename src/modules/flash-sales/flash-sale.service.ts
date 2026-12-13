@@ -17,6 +17,7 @@ import { NotificationEventFactory } from '../notifications/events/domain-events'
 import { AppType } from '../notifications/notification.types';
 import { TaxMath } from '../tax/tax.math';
 import { campaignNotificationService, SellerNotificationTargeting } from '../promotions/services/campaign-notification.service';
+import { invalidateHomeFeedCache } from '../home/home.routes';
 
 export interface PriceCalculationResult {
   originalPrice: number;
@@ -166,9 +167,13 @@ export class FlashSaleService {
       throw new AppError('Campaign start time must be before end time', 400);
     }
 
+    const baseSlug = data.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
     const slug =
       data.slug ||
-      `${data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36)}`;
+      `${baseSlug || 'flash-sale'}-${Date.now().toString(36)}`;
 
     const sellerNotificationTargeting = await campaignNotificationService.validateTargeting(
       prisma,
@@ -223,12 +228,18 @@ export class FlashSaleService {
       campaignBadge: string;
       startAt: Date;
       endAt: Date;
+      timezone: string;
       priority: number;
       displayOrder: number;
       maxProducts: number;
       isFeatured: boolean;
+      customerEligibility: string;
+      minimumAppVersion: string;
       termsAndConditions: string;
       couponPolicy: FlashSaleCouponPolicy;
+      allowedCustomerSegments: string;
+      allowedCountries: string;
+      allowedCities: string;
       minimumOrderAmount: number;
       maximumOrders: number;
       sellerNotificationTargeting: SellerNotificationTargeting;
@@ -236,17 +247,70 @@ export class FlashSaleService {
     adminId?: string
   ) {
     const existing = await prisma.flashSaleCampaign.findUnique({ where: { id } });
-    if (!existing) throw new AppError('Campaign not found', 404, 'FLASH_SALE_NOT_FOUND');
-
-    if (existing.status === FlashSaleStatus.ENDED || existing.status === FlashSaleStatus.CANCELLED) {
-      throw new AppError('Cannot update an ended or cancelled campaign', 400);
+    if (!existing) {
+      throw new AppError('Campaign not found', 404, 'FLASH_SALE_NOT_FOUND', undefined, {
+        ar: 'حملة العرض الخاطف غير موجودة',
+        en: 'Campaign not found',
+      });
     }
 
-    const updateData: any = {
-      ...data,
-      startAt: data.startAt ? new Date(data.startAt) : undefined,
-      endAt: data.endAt ? new Date(data.endAt) : undefined,
-    };
+    if (existing.status === FlashSaleStatus.ENDED || existing.status === FlashSaleStatus.CANCELLED) {
+      throw new AppError('Cannot update an ended or cancelled campaign', 400, 'FLASH_SALE_IMMUTABLE', undefined, {
+        ar: 'لا يمكن تعديل حملة منتهية أو ملغاة',
+        en: 'Cannot update an ended or cancelled campaign',
+      });
+    }
+
+    const nextStart = data.startAt ? new Date(data.startAt) : undefined;
+    const nextEnd = data.endAt ? new Date(data.endAt) : undefined;
+    if ((nextStart && Number.isNaN(nextStart.getTime())) || (nextEnd && Number.isNaN(nextEnd.getTime()))) {
+      throw new AppError('Invalid campaign dates', 400, 'FLASH_SALE_INVALID_DATES', undefined, {
+        ar: 'تواريخ الحملة غير صالحة',
+        en: 'Invalid campaign dates',
+      });
+    }
+    const effectiveStart = nextStart ?? existing.startAt;
+    const effectiveEnd = nextEnd ?? existing.endAt;
+    if (effectiveStart >= effectiveEnd) {
+      throw new AppError('Campaign start time must be before end time', 400, 'FLASH_SALE_INVALID_DATES', undefined, {
+        ar: 'وقت بداية الحملة يجب أن يكون قبل وقت الانتهاء',
+        en: 'Campaign start time must be before end time',
+      });
+    }
+
+    const allowedKeys = [
+      'name',
+      'description',
+      'bannerImage',
+      'mobileBanner',
+      'desktopBanner',
+      'campaignColor',
+      'campaignBadge',
+      'timezone',
+      'priority',
+      'displayOrder',
+      'maxProducts',
+      'isFeatured',
+      'customerEligibility',
+      'minimumAppVersion',
+      'termsAndConditions',
+      'couponPolicy',
+      'allowedCustomerSegments',
+      'allowedCountries',
+      'allowedCities',
+      'minimumOrderAmount',
+      'maximumOrders',
+    ] as const;
+
+    const updateData: Record<string, any> = {};
+    for (const key of allowedKeys) {
+      if ((data as any)[key] !== undefined) {
+        updateData[key] = (data as any)[key];
+      }
+    }
+    if (nextStart) updateData.startAt = nextStart;
+    if (nextEnd) updateData.endAt = nextEnd;
+
     if (data.sellerNotificationTargeting !== undefined) {
       updateData.sellerNotificationTargeting = await campaignNotificationService.validateTargeting(
         prisma,
@@ -281,23 +345,88 @@ export class FlashSaleService {
     });
 
     await this.logAudit(adminId, 'UPDATE_CAMPAIGN', 'FlashSaleCampaign', id, existing, updated);
-    await this.invalidateCampaignCache();
+    await this.invalidateCampaignCache(id);
     return updated;
   }
 
-  async setCampaignStatus(id: string, nextStatus: FlashSaleStatus, adminId?: string) {
+  async setCampaignStatus(
+    id: string,
+    nextStatus: FlashSaleStatus,
+    adminId?: string,
+    options: { activateNow?: boolean } = {}
+  ) {
     const campaign = await prisma.flashSaleCampaign.findUnique({ where: { id } });
-    if (!campaign) throw new AppError('Campaign not found', 404, 'FLASH_SALE_NOT_FOUND');
-    if (campaign.status === nextStatus) return campaign;
+    if (!campaign) {
+      throw new AppError('Campaign not found', 404, 'FLASH_SALE_NOT_FOUND', undefined, {
+        ar: 'حملة العرض الخاطف غير موجودة',
+        en: 'Campaign not found',
+      });
+    }
 
     const now = new Date();
-    const effectiveStatus = nextStatus === FlashSaleStatus.ACTIVE && campaign.startAt > now
-      ? FlashSaleStatus.SCHEDULED
-      : nextStatus;
+    if (
+      (nextStatus === FlashSaleStatus.ACTIVE || nextStatus === FlashSaleStatus.SCHEDULED) &&
+      campaign.endAt <= now
+    ) {
+      throw new AppError(
+        'Cannot publish or schedule an expired campaign. Please extend its end time first.',
+        400,
+        'FLASH_SALE_EXPIRED',
+        undefined,
+        {
+          ar: 'لا يمكن نشر أو جدولة حملة منتهية الصلاحية. يرجى تمديد وقت انتهاء الحملة أولاً.',
+          en: 'Cannot publish or schedule an expired campaign. Please extend its end time first.',
+        }
+      );
+    }
+
+    if (campaign.status === nextStatus) {
+      if (nextStatus === FlashSaleStatus.ACTIVE && campaign.startAt > now && options.activateNow) {
+        const current = await prisma.flashSaleCampaign.update({
+          where: { id },
+          data: { startAt: now },
+        });
+        await this.invalidateCampaignCache(id);
+        return current;
+      }
+      return campaign;
+    }
+
+    let effectiveStatus: FlashSaleStatus = nextStatus;
+    let adjustedStartAt: Date | undefined;
+
+    if (nextStatus === FlashSaleStatus.ACTIVE) {
+      if (campaign.status === FlashSaleStatus.PAUSED) {
+        effectiveStatus = FlashSaleStatus.ACTIVE;
+      } else if (campaign.status === FlashSaleStatus.SCHEDULED) {
+        effectiveStatus = FlashSaleStatus.ACTIVE;
+        if (campaign.startAt > now) {
+          adjustedStartAt = now;
+        }
+      } else if (campaign.status === FlashSaleStatus.DRAFT) {
+        const withinClockSkewMs = 5 * 60 * 1000;
+        const isImmediateOrSkewed =
+          campaign.startAt <= now ||
+          Boolean(options.activateNow) ||
+          campaign.startAt.getTime() - now.getTime() <= withinClockSkewMs;
+        if (isImmediateOrSkewed) {
+          effectiveStatus = FlashSaleStatus.ACTIVE;
+          if (campaign.startAt > now) {
+            adjustedStartAt = now;
+          }
+        } else {
+          effectiveStatus = FlashSaleStatus.SCHEDULED;
+        }
+      }
+    }
+
     this.validateStatusTransition(campaign.status, effectiveStatus);
 
     const updated = await prisma.$transaction(async (tx) => {
       const data: any = { status: effectiveStatus };
+      if (adjustedStartAt) {
+        data.startAt = adjustedStartAt;
+      }
       if ((effectiveStatus === FlashSaleStatus.SCHEDULED || effectiveStatus === FlashSaleStatus.ACTIVE) && !campaign.publishedAt) {
         data.publishedAt = now;
       }
@@ -310,6 +439,19 @@ export class FlashSaleService {
       if (isFirstPublish) {
         await campaignNotificationService.recordFlashSaleEvent(tx, current, 'PUBLISHED', adminId, {
           scheduledAt: effectiveStatus === FlashSaleStatus.SCHEDULED ? current.startAt : now,
+        });
+      } else if (
+        campaign.status === FlashSaleStatus.SCHEDULED &&
+        effectiveStatus === FlashSaleStatus.ACTIVE
+      ) {
+        await tx.campaignNotificationEvent.updateMany({
+          where: {
+            flashSaleCampaignId: id,
+            eventType: 'PUBLISHED',
+            status: 'QUEUED',
+            scheduledAt: { gt: now },
+          },
+          data: { scheduledAt: now },
         });
       }
       if (effectiveStatus === FlashSaleStatus.CANCELLED && campaign.publishedAt) {
@@ -328,8 +470,50 @@ export class FlashSaleService {
     this.broadcastCampaignEvent(effectiveStatus, updated);
 
     await this.logAudit(adminId, `CAMPAIGN_STATUS_${effectiveStatus}`, 'FlashSaleCampaign', id, campaign.status, effectiveStatus);
-    await this.invalidateCampaignCache();
+    await this.invalidateCampaignCache(id);
     return updated;
+  }
+
+  async deleteCampaign(id: string, adminId?: string) {
+    const existing = await prisma.flashSaleCampaign.findUnique({
+      where: { id },
+      include: { _count: { select: { items: true, reservations: true, submissions: true } } },
+    });
+    if (!existing) {
+      throw new AppError('Flash Sale campaign not found', 404, 'FLASH_SALE_NOT_FOUND', undefined, {
+        ar: 'حملة العرض الخاطف غير موجودة',
+        en: 'Flash Sale campaign not found',
+      });
+    }
+
+    await this.logAudit(adminId, 'DELETE_CAMPAIGN', 'FlashSaleCampaign', id, existing, null);
+
+    await prisma.$transaction(async (tx) => {
+      await campaignNotificationService.cancelPendingPublishEvents(tx, 'FLASH_SALE', id);
+      if (existing.publishedAt) {
+        await tx.notificationAuditLog.create({
+          data: {
+            adminId: adminId || null,
+            action: 'BROADCAST_CANCELLED',
+            targetType: 'FLASH_SALE',
+            targetId: id,
+            details: JSON.stringify({
+              eventType: 'CAMPAIGN_DELETED',
+              campaignName: existing.name,
+              previousStatus: existing.status,
+            }),
+          },
+        });
+      }
+      await tx.campaignNotificationEvent.deleteMany({ where: { flashSaleCampaignId: id } });
+      await tx.flashSaleReservation.deleteMany({ where: { campaignId: id } });
+      await tx.flashSaleItem.deleteMany({ where: { campaignId: id } });
+      await tx.flashSaleSellerSubmission.deleteMany({ where: { campaignId: id } });
+      await tx.flashSaleCampaign.delete({ where: { id } });
+    });
+
+    this.broadcastCampaignEvent(FlashSaleStatus.CANCELLED, existing);
+    await this.invalidateCampaignCache(id);
   }
 
   // ============================================================================
@@ -554,49 +738,54 @@ export class FlashSaleService {
         },
       });
 
-      // 2. Create or update authoritative FlashSaleItem
-      const item = await tx.flashSaleItem.upsert({
+      // 2. Create or update authoritative FlashSaleItem (handles nullable variantId cleanly)
+      const existingItem = await tx.flashSaleItem.findFirst({
         where: {
-          campaignId_productId_variantId: {
-            campaignId: submission.campaignId,
-            productId: submission.productId,
-            variantId: submission.variantId || '',
-          },
-        },
-        create: {
           campaignId: submission.campaignId,
-          sellerId: submission.sellerId,
           productId: submission.productId,
           variantId: submission.variantId || null,
-          skuId: submission.variant?.sku || submission.product.sku || null,
-          originalPrice,
-          flashSalePrice: finalPrice,
-          discountType,
-          discountValue,
-          allocatedStock: finalStock,
-          reservedStock: 0,
-          soldStock: 0,
-          remainingStock: finalStock,
-          perCustomerLimit: finalLimit,
-          sellerProposedPrice: submission.proposedPrice,
-          sellerProposedStock: submission.proposedStock,
-          submittedAt: submission.createdAt,
-          reviewedAt: new Date(),
-          approvedAt: new Date(),
-          status: FlashSaleItemStatus.ACTIVE,
-        },
-        update: {
-          originalPrice,
-          flashSalePrice: finalPrice,
-          discountType,
-          discountValue,
-          allocatedStock: finalStock,
-          remainingStock: finalStock,
-          perCustomerLimit: finalLimit,
-          approvedAt: new Date(),
-          status: FlashSaleItemStatus.ACTIVE,
         },
       });
+
+      const item = existingItem
+        ? await tx.flashSaleItem.update({
+            where: { id: existingItem.id },
+            data: {
+              originalPrice,
+              flashSalePrice: finalPrice,
+              discountType,
+              discountValue,
+              allocatedStock: finalStock,
+              remainingStock: Math.max(0, finalStock - existingItem.reservedStock - existingItem.soldStock),
+              perCustomerLimit: finalLimit,
+              approvedAt: new Date(),
+              status: FlashSaleItemStatus.ACTIVE,
+            },
+          })
+        : await tx.flashSaleItem.create({
+            data: {
+              campaignId: submission.campaignId,
+              sellerId: submission.sellerId,
+              productId: submission.productId,
+              variantId: submission.variantId || null,
+              skuId: submission.variant?.sku || submission.product.sku || null,
+              originalPrice,
+              flashSalePrice: finalPrice,
+              discountType,
+              discountValue,
+              allocatedStock: finalStock,
+              reservedStock: 0,
+              soldStock: 0,
+              remainingStock: finalStock,
+              perCustomerLimit: finalLimit,
+              sellerProposedPrice: submission.proposedPrice,
+              sellerProposedStock: submission.proposedStock,
+              submittedAt: submission.createdAt,
+              reviewedAt: new Date(),
+              approvedAt: new Date(),
+              status: FlashSaleItemStatus.ACTIVE,
+            },
+          });
 
       return { subUpdated, item };
     });
@@ -1125,6 +1314,7 @@ export class FlashSaleService {
     if (campaignId) {
       await redis.del(`flash_sales:campaign:${campaignId}`);
     }
+    await invalidateHomeFeedCache();
   }
 
   private broadcastCampaignEvent(status: FlashSaleStatus, campaign: any) {

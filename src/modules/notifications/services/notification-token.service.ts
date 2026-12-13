@@ -98,34 +98,52 @@ export class NotificationTokenService {
       } catch (_) {}
     }
 
-    // 3. Synchronize legacy NotificationToken table for backward compatibility
-    try {
-      await prisma.notificationToken.upsert({
-        where: { fcmToken: deviceToken },
-        update: {
-          userId,
-          device: platform.toLowerCase(),
-        },
-        create: {
-          userId,
-          fcmToken: deviceToken,
-          device: platform.toLowerCase(),
-        },
-      });
-    } catch (_) {}
+    // 3. Synchronize legacy NotificationToken table for real push tokens only
+    if (pushProvider !== 'DESKTOP_SOCKET' && deviceToken && !deviceToken.startsWith('local_') && !deviceToken.startsWith('desktop_ws_')) {
+      try {
+        await prisma.notificationToken.upsert({
+          where: { fcmToken: deviceToken },
+          update: {
+            userId,
+            device: platform.toLowerCase(),
+          },
+          create: {
+            userId,
+            fcmToken: deviceToken,
+            device: platform.toLowerCase(),
+          },
+        });
+      } catch (_) {}
+    }
 
     return device;
   }
 
   /**
-   * Get all active devices for a user.
+   * Get all active devices for a user, optionally filtered by platform or push provider.
    * Guarantees each physical device token is returned at most once.
    */
-  async getActiveDevices(userId: string, appType?: AppType | string) {
-    const where: any = {
+  async getActiveDevices(
+    userId: string,
+    appType?: AppType | string,
+    options?: {
+      platforms?: string[];
+      excludePushProviders?: string[];
+      allowAnyAppTypeFallback?: boolean;
+    }
+  ) {
+    const baseFilter: any = {
       userId,
       isActive: true,
     };
+    if (options?.platforms && options.platforms.length > 0) {
+      baseFilter.platform = { in: options.platforms.map((p) => p.toUpperCase()) };
+    }
+    if (options?.excludePushProviders && options.excludePushProviders.length > 0) {
+      baseFilter.pushProvider = { notIn: options.excludePushProviders };
+    }
+
+    const where: any = { ...baseFilter };
     if (appType) {
       where.appType = appType;
     }
@@ -136,11 +154,10 @@ export class NotificationTokenService {
     });
 
     // Fallback: If querying with a specific appType yielded no devices,
-    // look for any active device registered for this user (guarantees delivery
-    // to Admin users receiving generic system/broadcast notifications)
-    if (devices.length === 0 && appType) {
+    // look for any active device matching the platform filter for this user.
+    if (devices.length === 0 && appType && options?.allowAnyAppTypeFallback !== false) {
       devices = await prisma.notificationDevice.findMany({
-        where: { userId, isActive: true },
+        where: baseFilter,
         orderBy: { lastSeenAt: 'desc' },
       });
     }

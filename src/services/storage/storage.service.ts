@@ -77,6 +77,7 @@ export interface IStorageService {
   getVariantUrl(key: string, variant: ImageVariantName): string;
   normalizeUrl(rawUrl: string | null | undefined): string;
   cleanKey(key: string): string;
+  isPrivatePrefix(key: string): boolean;
 }
 
 function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {

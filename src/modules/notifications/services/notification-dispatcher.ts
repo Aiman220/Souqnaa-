@@ -47,7 +47,10 @@ export class NotificationDispatcher {
   public static readonly DEFAULT_MAX_BACKOFF_MS = 30 * 60 * 1000; // 30 minutes
 
   private static instance: NotificationDispatcher;
+  private static readonly KILL_SWITCH_SETTING_KEY = 'notification.emergency_kill_switch';
+  private static readonly KILL_SWITCH_REDIS_KEY = 'notification:emergency_kill_switch';
   private isEmergencyKillSwitchActive = false;
+  private killSwitchLoaded = false;
 
   private constructor() {
     // Automatically wire dispatcher to event bus
@@ -66,15 +69,85 @@ export class NotificationDispatcher {
   }
 
   /**
-   * Emergency Kill Switch controls (Admin RBAC only)
+   * Emergency Kill Switch controls (Admin RBAC only, persisted durably in SystemSetting + Redis)
    */
-  setEmergencyKillSwitch(active: boolean) {
-    this.isEmergencyKillSwitchActive = active;
-    console.warn(`[NotificationDispatcher] Emergency kill switch set to: ${active}`);
+  async syncEmergencyKillSwitchFromStore(): Promise<boolean> {
+    try {
+      const { redis } = await import('../../../database/redis');
+      const cached = await redis.get(NotificationDispatcher.KILL_SWITCH_REDIS_KEY);
+      if (cached === 'true' || cached === 'false') {
+        this.isEmergencyKillSwitchActive = cached === 'true';
+        this.killSwitchLoaded = true;
+        return this.isEmergencyKillSwitchActive;
+      }
+    } catch (_) {}
+
+    try {
+      const row = await prisma.systemSetting.findUnique({
+        where: { key: NotificationDispatcher.KILL_SWITCH_SETTING_KEY },
+      });
+      if (row) {
+        this.isEmergencyKillSwitchActive = row.value === 'true';
+        this.killSwitchLoaded = true;
+        return this.isEmergencyKillSwitchActive;
+      }
+    } catch (_) {}
+
+    this.killSwitchLoaded = true;
+    return this.isEmergencyKillSwitchActive;
+  }
+
+  async setEmergencyKillSwitch(active: boolean, adminId?: string): Promise<boolean> {
+    this.isEmergencyKillSwitchActive = Boolean(active);
+    this.killSwitchLoaded = true;
+    console.warn(`[NotificationDispatcher] Emergency kill switch set to: ${this.isEmergencyKillSwitchActive}`);
+
+    try {
+      const { redis } = await import('../../../database/redis');
+      await redis.set(NotificationDispatcher.KILL_SWITCH_REDIS_KEY, String(this.isEmergencyKillSwitchActive), 86400);
+    } catch (_) {}
+
+    try {
+      await prisma.systemSetting.upsert({
+        where: { key: NotificationDispatcher.KILL_SWITCH_SETTING_KEY },
+        update: { value: String(this.isEmergencyKillSwitchActive), type: 'boolean', group: 'notifications' },
+        create: { key: NotificationDispatcher.KILL_SWITCH_SETTING_KEY, value: String(this.isEmergencyKillSwitchActive), type: 'boolean', group: 'notifications' },
+      });
+    } catch (_) {}
+
+    try {
+      await prisma.notificationAuditLog.create({
+        data: {
+          adminId: adminId || null,
+          action: 'KILL_SWITCH_TOGGLED',
+          targetType: 'SYSTEM',
+          details: JSON.stringify({ active: this.isEmergencyKillSwitchActive }),
+        },
+      });
+    } catch (_) {}
+
+    return this.isEmergencyKillSwitchActive;
   }
 
   getEmergencyKillSwitch(): boolean {
     return this.isEmergencyKillSwitchActive;
+  }
+
+  private isMarketingOrNonCritical(event: DomainNotificationEvent): boolean {
+    if (event.data?.isTestSend === true) return false;
+    const cat = String(event.category || '').toUpperCase();
+    const evt = String(event.eventType || '').toUpperCase();
+    if (evt === 'BROADCAST_CAMPAIGN') return true;
+    return [
+      'PROMOTION',
+      'FLASH_SALE',
+      'MEGA_CAMPAIGN',
+      'COUPON',
+      'CART_ABANDONMENT',
+      'PRICE_ALERT',
+      'STOCK_ALERT',
+      'REWARDS',
+    ].includes(cat);
   }
 
   /**
@@ -85,8 +158,12 @@ export class NotificationDispatcher {
       `[NotificationDispatcher] [notification_dispatch_started] eventId=${event.eventId} eventType=${event.eventType} category=${event.category} recipientId=${event.recipientId} priority=${event.priority}`
     );
 
-    // 1. Emergency Kill Switch check (Critical security notifications always bypass)
-    if (this.isEmergencyKillSwitchActive && event.category !== 'SECURITY') {
+    if (!this.killSwitchLoaded) {
+      await this.syncEmergencyKillSwitchFromStore();
+    }
+
+    // 1. Emergency Kill Switch check (Stops marketing & promotional broadcasts while keeping security, orders, and vital ops active)
+    if (this.isEmergencyKillSwitchActive && this.isMarketingOrNonCritical(event)) {
       return {
         status: 'SUPPRESSED',
         channelsSent: [],
@@ -1091,6 +1168,87 @@ export class NotificationDispatcher {
         permanentlyFailedAt: outbox.permanentlyFailedAt || null,
       };
     });
+  }
+
+  /**
+   * Retries a single failed NotificationDelivery record from the DLQ inspector.
+   */
+  async retryFailedDelivery(deliveryId: string): Promise<{
+    success: boolean;
+    deliveryId: string;
+    channel?: string;
+    status: string;
+    error?: string;
+  }> {
+    const delivery = await prisma.notificationDelivery.findUnique({
+      where: { id: deliveryId },
+      include: { notification: true },
+    });
+
+    if (!delivery) {
+      return { success: false, deliveryId, status: 'NOT_FOUND', error: 'Delivery record not found' };
+    }
+
+    const notif = delivery.notification;
+    if (!notif) {
+      return {
+        success: false,
+        deliveryId,
+        channel: delivery.channel,
+        status: 'FAILED',
+        error: 'Parent notification record no longer exists',
+      };
+    }
+
+    let parsedData: Record<string, any> = {};
+    if (notif.data) {
+      try {
+        parsedData = JSON.parse(notif.data);
+      } catch (_) {}
+    }
+
+    const channel = delivery.channel as NotificationChannel;
+    const outcomes = await notificationDeliveryService.deliverChannels({
+      notificationId: notif.id,
+      recipientId: delivery.recipientId,
+      recipientType: notif.recipientType || 'CUSTOMER',
+      idempotencyKey: `${notif.idempotencyKey || notif.id}_retry_${Date.now()}`,
+      correlationId: notif.eventId || notif.id,
+      channels: [channel],
+      content: {
+        titleAr: notif.titleAr,
+        titleEn: notif.titleEn,
+        bodyAr: notif.bodyAr,
+        bodyEn: notif.bodyEn,
+        deepLink: notif.deepLink || undefined,
+        imageUrl: notif.imageUrl || undefined,
+      },
+      category: notif.category || 'SYSTEM',
+      priority: notif.priority || 'HIGH',
+      entityType: notif.entityType || undefined,
+      entityId: notif.entityId || undefined,
+      data: parsedData,
+    });
+
+    const outcome = outcomes[0];
+    const succeeded = Boolean(outcome?.success);
+    await prisma.notificationDelivery.update({
+      where: { id: delivery.id },
+      data: {
+        attemptCount: (delivery.attemptCount || 1) + 1,
+        status: succeeded ? 'SENT' : 'FAILED',
+        sentAt: succeeded ? new Date() : delivery.sentAt,
+        lastError: succeeded ? null : (outcome?.error || delivery.lastError),
+      },
+    });
+
+    return {
+      success: succeeded,
+      deliveryId: delivery.id,
+      channel: delivery.channel,
+      status: succeeded ? 'SENT' : 'FAILED',
+      error: outcome?.error,
+    };
   }
 }
 

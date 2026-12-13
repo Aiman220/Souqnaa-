@@ -2,10 +2,12 @@ import { prisma } from '../../../database/prisma';
 import {
   DomainNotificationEvent,
   NotificationCategory,
+  NotificationChannel,
   NotificationPriority,
   AppType,
 } from '../notification.types';
 import { notificationDispatcher, OutboxProcessingOptions } from './notification-dispatcher';
+import { notificationPreferenceService } from './notification-preference.service';
 import { randomUUID } from 'crypto';
 
 import { notificationDigestService } from './notification-digest.service';
@@ -109,8 +111,62 @@ export class NotificationScheduler {
     }
   }
 
+  public static readonly BROADCAST_META_PREFIX = 'broadcast.meta.';
+
+  public async getBroadcastMetadata(campaignId: string): Promise<{
+    channels?: NotificationChannel[];
+    deepLink?: string | null;
+    respectQuietHours?: boolean;
+    deliverySummary?: Record<string, any>;
+  }> {
+    try {
+      const setting = await prisma.systemSetting.findUnique({
+        where: { key: `${NotificationScheduler.BROADCAST_META_PREFIX}${campaignId}` },
+      });
+      if (setting?.value) {
+        return JSON.parse(setting.value);
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  public async saveBroadcastMetadata(campaignId: string, meta: Record<string, any>): Promise<void> {
+    try {
+      const existing = await this.getBroadcastMetadata(campaignId);
+      const merged = { ...existing, ...meta };
+      await prisma.systemSetting.upsert({
+        where: { key: `${NotificationScheduler.BROADCAST_META_PREFIX}${campaignId}` },
+        update: { value: JSON.stringify(merged), type: 'json', group: 'notifications' },
+        create: {
+          key: `${NotificationScheduler.BROADCAST_META_PREFIX}${campaignId}`,
+          value: JSON.stringify(merged),
+          type: 'json',
+          group: 'notifications',
+        },
+      });
+    } catch (_) {}
+  }
+
+  private normalizeBroadcastChannels(rawChannels?: string[] | null): NotificationChannel[] {
+    const validSet = new Set<string>(Object.values(NotificationChannel));
+    const list = Array.isArray(rawChannels)
+      ? rawChannels
+          .map((c) => String(c || '').toUpperCase().trim())
+          .filter((c) => validSet.has(c)) as NotificationChannel[]
+      : [];
+
+    if (list.length === 0) {
+      return [
+        NotificationChannel.PUSH,
+        NotificationChannel.WEB_PUSH,
+        NotificationChannel.IN_APP,
+      ];
+    }
+    return Array.from(new Set(list));
+  }
+
   /**
-   * Executes audience broadcast in manageable chunks.
+   * Executes audience broadcast in manageable chunks with full multi-channel and deep-link support.
    */
   async executeBroadcastCampaign(campaign: {
     id: string;
@@ -119,86 +175,251 @@ export class NotificationScheduler {
     bodyAr: string;
     bodyEn?: string | null;
     target: string;
+    channels?: string[] | null;
+    deepLink?: string | null;
+    respectQuietHours?: boolean;
   }): Promise<number> {
     console.log(`[NotificationScheduler] Executing broadcast campaign: ${campaign.id} (${campaign.titleAr})`);
 
-    let roleFilter: any = {};
-    if (campaign.target === 'CUSTOMERS') {
-      roleFilter = { role: 'CUSTOMER' };
-    } else if (campaign.target === 'SELLERS') {
-      roleFilter = { role: 'SELLER' };
-    } else {
-      // 'ALL' broadcast targets customers and sellers. Admins are excluded from consumer/store promotions.
-      roleFilter = { role: { in: ['CUSTOMER', 'SELLER'] } };
-    }
-
-    const users = await prisma.user.findMany({
-      where: roleFilter,
-      select: { id: true, role: true },
-    });
-
-    let sentCount = 0;
-    const emailCfg = resolveEmailConfig();
-    if (emailCfg.queue.nonessentialPaused) {
-      console.log(`[NotificationScheduler] Nonessential email/campaign processing is PAUSED; deferring campaign ${campaign.id}.`);
-      return 0;
-    }
-    const BATCH_SIZE = Math.max(10, Math.min(200, emailCfg.queue.campaignBatchSize || 50));
-    const BATCH_DELAY_MS = Math.max(0, emailCfg.queue.campaignDelayMs || 0);
-
-    const customerDeepLink = 'souqnaa://home';
-    const sellerDeepLink = 'souqnaa://seller/marketing';
-
-    for (let i = 0; i < users.length; i += BATCH_SIZE) {
-      const batch = users.slice(i, i + BATCH_SIZE);
-      await Promise.allSettled(
-        batch.map((u) => {
-          const isSellerUser = u.role === 'SELLER';
-          const targetDeepLink = isSellerUser ? sellerDeepLink : customerDeepLink;
-          const event: DomainNotificationEvent = {
-            eventId: randomUUID(),
-            idempotencyKey: `broadcast_${campaign.id}_${u.id}`,
-            eventType: 'BROADCAST_CAMPAIGN',
-            category: NotificationCategory.PROMOTION,
-            priority: NotificationPriority.P3_INFO,
-            recipientId: u.id,
-            recipientType: isSellerUser ? AppType.SELLER : AppType.CUSTOMER,
-            entityType: 'BROADCAST_CAMPAIGN',
-            entityId: campaign.id,
-            data: {
-              titleAr: campaign.titleAr,
-              titleEn: campaign.titleEn || campaign.titleAr,
-              bodyAr: campaign.bodyAr,
-              bodyEn: campaign.bodyEn || campaign.bodyAr,
-              campaignId: campaign.id,
-              deepLink: targetDeepLink,
-            },
-            bypassQuietHours: false,
-            bypassRateLimit: true, // Admin mass broadcasts bypass individual rate limit
-            createdAt: new Date(),
-          };
-          return notificationDispatcher.dispatch(event);
-        })
-      );
-      sentCount += batch.length;
-      if (BATCH_DELAY_MS > 0 && i + BATCH_SIZE < users.length) {
-        await new Promise((r) => setTimeout(r, BATCH_DELAY_MS));
-      }
-    }
+    const storedMeta = await this.getBroadcastMetadata(campaign.id);
+    const requestedChannels = this.normalizeBroadcastChannels(
+      campaign.channels && campaign.channels.length > 0 ? campaign.channels : storedMeta.channels
+    );
+    const customDeepLink = (campaign.deepLink ?? storedMeta.deepLink ?? '').toString().trim();
+    const respectQuietHours = Boolean(
+      campaign.respectQuietHours !== undefined ? campaign.respectQuietHours : storedMeta.respectQuietHours
+    );
 
     try {
+      await notificationDispatcher.syncEmergencyKillSwitchFromStore();
+      if (notificationDispatcher.getEmergencyKillSwitch()) {
+        console.warn(`[NotificationScheduler] Kill switch is active; cancelling marketing broadcast ${campaign.id}.`);
+        await prisma.broadcastCampaign.update({
+          where: { id: campaign.id },
+          data: { status: 'CANCELLED', sentCount: 0, updatedAt: new Date() },
+        });
+        await this.saveBroadcastMetadata(campaign.id, {
+          channels: requestedChannels,
+          deepLink: customDeepLink || null,
+          respectQuietHours,
+          deliverySummary: {
+            totalTargets: 0,
+            deliveredCount: 0,
+            failedCount: 0,
+            suppressedCount: 0,
+            reason: 'Emergency kill switch active',
+            completedAt: new Date().toISOString(),
+          },
+        });
+        return 0;
+      }
+
+      const emailCfg = resolveEmailConfig();
+      if (
+        emailCfg.queue.nonessentialPaused &&
+        requestedChannels.length === 1 &&
+        requestedChannels[0] === NotificationChannel.EMAIL
+      ) {
+        console.log(`[NotificationScheduler] Nonessential email/campaign processing is PAUSED; deferring campaign ${campaign.id}.`);
+        await prisma.broadcastCampaign.update({
+          where: { id: campaign.id },
+          data: { status: 'SCHEDULED', updatedAt: new Date() },
+        });
+        return 0;
+      }
+
+      let roleFilter: any = {};
+      if (campaign.target === 'CUSTOMERS') {
+        roleFilter = { role: 'CUSTOMER', isActive: true };
+      } else if (campaign.target === 'SELLERS') {
+        roleFilter = { role: 'SELLER', isActive: true };
+      } else {
+        // 'ALL' broadcast targets active customers and sellers. Admins are excluded from consumer/store promotions.
+        roleFilter = { role: { in: ['CUSTOMER', 'SELLER'] }, isActive: true };
+      }
+
+      const users = await prisma.user.findMany({
+        where: roleFilter,
+        select: { id: true, role: true, email: true, phone: true },
+      });
+
+      // Load explicit PROMOTION preferences in bulk so we honor user opt-outs & quiet hours without N+1 queries
+      const userIds = users.map((u) => u.id);
+      const prefRows = userIds.length > 0
+        ? await prisma.notificationPreference.findMany({
+            where: {
+              userId: { in: userIds },
+              category: NotificationCategory.PROMOTION,
+            },
+          })
+        : [];
+      const prefByUser = new Map(prefRows.map((p) => [p.userId, p]));
+
+      const BATCH_SIZE = Math.max(10, Math.min(200, emailCfg.queue.campaignBatchSize || 50));
+      const BATCH_DELAY_MS = Math.max(0, emailCfg.queue.campaignDelayMs || 0);
+
+      const customerDeepLink = customDeepLink || 'souqnaa://home';
+      const sellerDeepLink = customDeepLink || 'souqnaa://seller/marketing';
+
+      let deliveredCount = 0;
+      let failedCount = 0;
+      let suppressedCount = 0;
+      const channelStats: Record<string, { sent: number; failed: number }> = {};
+
+      for (let i = 0; i < users.length; i += BATCH_SIZE) {
+        const batch = users.slice(i, i + BATCH_SIZE);
+        const batchResults = await Promise.allSettled(
+          batch.map((u) => {
+            const isSellerUser = u.role === 'SELLER';
+            const targetDeepLink = isSellerUser ? sellerDeepLink : customerDeepLink;
+            const userPref = prefByUser.get(u.id);
+            const inQuietHours = Boolean(
+              respectQuietHours &&
+              userPref?.quietHoursEnabled &&
+              notificationPreferenceService.isQuietHoursActive(userPref)
+            );
+
+            const effectiveChannels: NotificationChannel[] = [];
+            for (const ch of requestedChannels) {
+              if (ch === NotificationChannel.IN_APP) {
+                if (userPref?.inAppEnabled === false) continue;
+                effectiveChannels.push(NotificationChannel.IN_APP);
+                if (!effectiveChannels.includes(NotificationChannel.REAL_TIME)) {
+                  effectiveChannels.push(NotificationChannel.REAL_TIME);
+                }
+                continue;
+              }
+              if (inQuietHours) {
+                continue;
+              }
+              if (ch === NotificationChannel.PUSH || ch === NotificationChannel.WEB_PUSH) {
+                if (userPref?.pushEnabled === false) continue;
+                effectiveChannels.push(ch);
+              } else if (ch === NotificationChannel.EMAIL) {
+                if (userPref?.emailEnabled === false) continue;
+                effectiveChannels.push(ch);
+              } else if (ch === NotificationChannel.SMS) {
+                if (userPref?.smsEnabled === false) continue;
+                effectiveChannels.push(ch);
+              } else if (ch === NotificationChannel.DESKTOP) {
+                effectiveChannels.push(ch);
+              }
+            }
+
+            if (effectiveChannels.length === 0) {
+              return Promise.resolve({
+                status: 'SUPPRESSED' as const,
+                channelsSent: [],
+                channelsSuppressed: requestedChannels,
+                reason: inQuietHours ? 'Quiet hours active' : 'User opted out',
+                deliveries: [],
+              });
+            }
+
+            const event: DomainNotificationEvent = {
+              eventId: randomUUID(),
+              idempotencyKey: `broadcast_${campaign.id}_${u.id}`,
+              eventType: 'BROADCAST_CAMPAIGN',
+              category: NotificationCategory.PROMOTION,
+              priority: NotificationPriority.P3_INFO,
+              recipientId: u.id,
+              recipientEmail: u.email,
+              recipientPhone: u.phone || undefined,
+              recipientType: isSellerUser ? AppType.SELLER : AppType.CUSTOMER,
+              entityType: 'BROADCAST_CAMPAIGN',
+              entityId: campaign.id,
+              deepLink: targetDeepLink,
+              channelsOverride: effectiveChannels,
+              data: {
+                titleAr: campaign.titleAr,
+                titleEn: campaign.titleEn || campaign.titleAr,
+                bodyAr: campaign.bodyAr,
+                bodyEn: campaign.bodyEn || campaign.bodyAr,
+                campaignId: campaign.id,
+                deepLink: targetDeepLink,
+                explicitChannelSelection: true,
+                soundEnabled: true,
+              },
+              bypassQuietHours: true,
+              bypassRateLimit: true, // Admin mass broadcasts bypass individual rate limit
+              createdAt: new Date(),
+            };
+            return notificationDispatcher.dispatch(event);
+          })
+        );
+
+        for (const r of batchResults) {
+          if (r.status === 'fulfilled') {
+            const res = r.value;
+            if (res.status === 'DELIVERED') deliveredCount++;
+            else if (res.status === 'SUPPRESSED') suppressedCount++;
+            else failedCount++;
+
+            for (const d of res.deliveries || []) {
+              const bucket = channelStats[d.channel] || { sent: 0, failed: 0 };
+              if (d.success) bucket.sent++;
+              else bucket.failed++;
+              channelStats[d.channel] = bucket;
+            }
+          } else {
+            failedCount++;
+          }
+        }
+
+        if (BATCH_DELAY_MS > 0 && i + BATCH_SIZE < users.length) {
+          await new Promise((r) => setTimeout(r, BATCH_DELAY_MS));
+        }
+      }
+
+      const finalStatus =
+        users.length === 0 || deliveredCount > 0 || suppressedCount > 0 ? 'SENT' : 'FAILED';
+
       await prisma.broadcastCampaign.update({
         where: { id: campaign.id },
         data: {
-          status: 'SENT',
-          sentCount,
+          status: finalStatus,
+          sentCount: deliveredCount,
           updatedAt: new Date(),
         },
       });
-    } catch (_) {}
 
-    console.log(`[NotificationScheduler] Broadcast campaign ${campaign.id} completed. Sent to ${sentCount} users.`);
-    return sentCount;
+      await this.saveBroadcastMetadata(campaign.id, {
+        channels: requestedChannels,
+        deepLink: customDeepLink || null,
+        respectQuietHours,
+        deliverySummary: {
+          totalTargets: users.length,
+          deliveredCount,
+          failedCount,
+          suppressedCount,
+          channelStats,
+          completedAt: new Date().toISOString(),
+        },
+      });
+
+      console.log(
+        `[NotificationScheduler] Broadcast campaign ${campaign.id} completed. Targets=${users.length}, Delivered=${deliveredCount}, Suppressed=${suppressedCount}, Failed=${failedCount}`
+      );
+      return deliveredCount;
+    } catch (err: any) {
+      console.error(`[NotificationScheduler] Fatal broadcast failure for ${campaign.id}:`, err);
+      try {
+        await prisma.broadcastCampaign.update({
+          where: { id: campaign.id },
+          data: { status: 'FAILED', updatedAt: new Date() },
+        });
+        await this.saveBroadcastMetadata(campaign.id, {
+          channels: requestedChannels,
+          deepLink: customDeepLink || null,
+          respectQuietHours,
+          deliverySummary: {
+            error: err?.message || 'Unknown broadcast execution error',
+            completedAt: new Date().toISOString(),
+          },
+        });
+      } catch (_) {}
+      return 0;
+    }
   }
 
   /**

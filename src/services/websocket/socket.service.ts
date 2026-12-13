@@ -167,6 +167,14 @@ export class SocketService {
     return !!(sockets && sockets.length > 0);
   }
 
+  getOnlineUsersCount(): number {
+    let count = 0;
+    for (const sockets of this.userSockets.values()) {
+      if (sockets && sockets.length > 0) count++;
+    }
+    return count;
+  }
+
   isUserInConversation(userId: string, conversationId: string): boolean {
     if (!this.io) return false;
     const sockets = this.userSockets.get(userId);

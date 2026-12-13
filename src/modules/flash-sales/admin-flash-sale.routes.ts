@@ -8,7 +8,77 @@ import { parseNonNegativeMoney } from '../../utils/non-negative-money.util';
 import { TaxMath } from '../tax/tax.math';
 import { flashSaleService } from './flash-sale.service';
 import { campaignNotificationService } from '../promotions/services/campaign-notification.service';
-import { FlashSaleStatus, FlashSaleDiscountType, FlashSaleItemStatus } from '@prisma/client';
+import { FlashSaleStatus, FlashSaleDiscountType, FlashSaleItemStatus, FlashSaleCouponPolicy } from '@prisma/client';
+
+function parseOptionalInt(value: unknown, field: string): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const parsed = Number.parseInt(String(value), 10);
+  if (!Number.isFinite(parsed) || Number.isNaN(parsed)) {
+    throw new AppError(`${field} must be a valid integer`, 400, 'VALIDATION_ERROR', undefined, {
+      ar: `يجب أن يكون حقل ${field} رقماً صحيحاً`,
+      en: `${field} must be a valid integer`,
+    });
+  }
+  return parsed;
+}
+
+function parseOptionalDate(value: unknown, field: string): Date | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const parsed = new Date(String(value));
+  if (Number.isNaN(parsed.getTime())) {
+    throw new AppError(`${field} must be a valid ISO date`, 400, 'VALIDATION_ERROR', undefined, {
+      ar: `تاريخ ${field} غير صالح`,
+      en: `${field} must be a valid ISO date`,
+    });
+  }
+  return parsed;
+}
+
+function resolveCouponPolicy(body: Record<string, any>): FlashSaleCouponPolicy | undefined {
+  if (body.couponPolicy) {
+    return body.couponPolicy as FlashSaleCouponPolicy;
+  }
+  if (typeof body.allowCoupons === 'boolean') {
+    return body.allowCoupons
+      ? FlashSaleCouponPolicy.ALLOW_COUPONS
+      : FlashSaleCouponPolicy.DISALLOW_COUPONS;
+  }
+  return undefined;
+}
+
+function buildCampaignUpdatePayload(body: Record<string, any>) {
+  const name = body.name ?? body.titleAr ?? body.title;
+  const campaignBadge = body.campaignBadge ?? body.badgeTextAr;
+  const startAt = parseOptionalDate(body.startAt ?? body.startsAt, 'startAt');
+  const endAt = parseOptionalDate(body.endAt ?? body.endsAt, 'endAt');
+  const couponPolicy = resolveCouponPolicy(body);
+
+  return {
+    ...(name !== undefined && String(name).trim() ? { name: String(name).trim() } : {}),
+    ...(body.description !== undefined ? { description: body.description ? String(body.description) : undefined } : {}),
+    ...(body.bannerImage !== undefined ? { bannerImage: body.bannerImage ? String(body.bannerImage) : undefined } : {}),
+    ...(body.mobileBanner !== undefined ? { mobileBanner: body.mobileBanner ? String(body.mobileBanner) : undefined } : {}),
+    ...(body.desktopBanner !== undefined ? { desktopBanner: body.desktopBanner ? String(body.desktopBanner) : undefined } : {}),
+    ...(body.campaignColor !== undefined ? { campaignColor: body.campaignColor ? String(body.campaignColor) : undefined } : {}),
+    ...(campaignBadge !== undefined ? { campaignBadge: campaignBadge ? String(campaignBadge) : undefined } : {}),
+    ...(startAt !== undefined ? { startAt } : {}),
+    ...(endAt !== undefined ? { endAt } : {}),
+    ...(body.timezone !== undefined ? { timezone: body.timezone ? String(body.timezone) : 'UTC' } : {}),
+    ...(body.priority !== undefined ? { priority: parseOptionalInt(body.priority, 'priority') } : {}),
+    ...(body.displayOrder !== undefined ? { displayOrder: parseOptionalInt(body.displayOrder, 'displayOrder') } : {}),
+    ...(body.maxProducts !== undefined ? { maxProducts: parseOptionalInt(body.maxProducts, 'maxProducts') } : {}),
+    ...(body.isFeatured !== undefined ? { isFeatured: Boolean(body.isFeatured) } : {}),
+    ...(body.customerEligibility !== undefined ? { customerEligibility: body.customerEligibility ? String(body.customerEligibility) : 'ALL' } : {}),
+    ...(body.minimumAppVersion !== undefined ? { minimumAppVersion: body.minimumAppVersion ? String(body.minimumAppVersion) : undefined } : {}),
+    ...(body.termsAndConditions !== undefined ? { termsAndConditions: body.termsAndConditions ? String(body.termsAndConditions) : undefined } : {}),
+    ...(couponPolicy !== undefined ? { couponPolicy } : {}),
+    ...(body.minimumOrderAmount !== undefined && body.minimumOrderAmount !== null && body.minimumOrderAmount !== ''
+      ? { minimumOrderAmount: parseNonNegativeMoney(body.minimumOrderAmount, 'Minimum order amount') }
+      : {}),
+    ...(body.maximumOrders !== undefined ? { maximumOrders: parseOptionalInt(body.maximumOrders, 'maximumOrders') } : {}),
+    ...(body.sellerNotificationTargeting !== undefined ? { sellerNotificationTargeting: body.sellerNotificationTargeting } : {}),
+  };
+}
 
 const router = Router();
 router.use(authenticate, requireAdmin);
@@ -106,6 +176,7 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       desktopBanner,
       campaignColor,
       campaignBadge,
+      badgeTextAr,
       startAt,
       startsAt,
       endAt,
@@ -118,42 +189,44 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       customerEligibility,
       minimumAppVersion,
       termsAndConditions,
-      couponPolicy,
       minimumOrderAmount,
       maximumOrders,
       sellerNotificationTargeting,
     } = req.body;
 
-    const campaignName = name || titleAr || title;
-    const campaignStart = startAt || startsAt;
-    const campaignEnd = endAt || endsAt;
+    const campaignName = String(name || titleAr || title || '').trim();
+    const parsedStart = parseOptionalDate(startAt || startsAt, 'startAt');
+    const parsedEnd = parseOptionalDate(endAt || endsAt, 'endAt');
 
-    if (!campaignName || !campaignStart || !campaignEnd) {
-      throw new AppError('Campaign name, startAt, and endAt are required', 400);
+    if (!campaignName || !parsedStart || !parsedEnd) {
+      throw new AppError('Campaign name, startAt, and endAt are required', 400, 'VALIDATION_ERROR', undefined, {
+        ar: 'اسم الحملة وتاريخي البداية والنهاية مطلوبة',
+        en: 'Campaign name, startAt, and endAt are required',
+      });
     }
 
     const campaign = await flashSaleService.createCampaign({
-      name: String(campaignName),
+      name: campaignName,
       slug: slug ? String(slug) : undefined,
       description: description ? String(description) : undefined,
       bannerImage: bannerImage ? String(bannerImage) : undefined,
       mobileBanner: mobileBanner ? String(mobileBanner) : undefined,
       desktopBanner: desktopBanner ? String(desktopBanner) : undefined,
       campaignColor: campaignColor ? String(campaignColor) : undefined,
-      campaignBadge: campaignBadge ? String(campaignBadge) : undefined,
-      startAt: new Date(campaignStart),
-      endAt: new Date(campaignEnd),
+      campaignBadge: campaignBadge ? String(campaignBadge) : (badgeTextAr ? String(badgeTextAr) : undefined),
+      startAt: parsedStart,
+      endAt: parsedEnd,
       timezone: timezone ? String(timezone) : 'UTC',
-      priority: priority !== undefined ? parseInt(String(priority), 10) : 0,
-      displayOrder: displayOrder !== undefined ? parseInt(String(displayOrder), 10) : 0,
-      maxProducts: maxProducts !== undefined ? parseInt(String(maxProducts), 10) : undefined,
+      priority: parseOptionalInt(priority, 'priority') ?? 0,
+      displayOrder: parseOptionalInt(displayOrder, 'displayOrder') ?? 0,
+      maxProducts: parseOptionalInt(maxProducts, 'maxProducts'),
       isFeatured: Boolean(isFeatured),
       customerEligibility: customerEligibility ? String(customerEligibility) : 'ALL',
       minimumAppVersion: minimumAppVersion ? String(minimumAppVersion) : undefined,
       termsAndConditions: termsAndConditions ? String(termsAndConditions) : undefined,
-      couponPolicy: couponPolicy || undefined,
+      couponPolicy: resolveCouponPolicy(req.body),
       minimumOrderAmount: minimumOrderAmount !== undefined && minimumOrderAmount !== null && minimumOrderAmount !== '' ? parseNonNegativeMoney(minimumOrderAmount, 'Minimum order amount') : undefined,
-      maximumOrders: maximumOrders ? parseInt(String(maximumOrders), 10) : undefined,
+      maximumOrders: parseOptionalInt(maximumOrders, 'maximumOrders'),
       sellerNotificationTargeting,
       createdBy: req.user!.userId,
     });
@@ -174,7 +247,13 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
         items: {
           include: {
             product: { select: { id: true, nameAr: true, nameEn: true, price: true, sku: true } },
-            seller: { select: { id: true, user: { select: { firstName: true, lastName: true, email: true } } } },
+            seller: {
+          select: {
+            id: true,
+            stores: { select: { name: true }, take: 1 },
+            user: { select: { firstName: true, lastName: true, email: true } },
+          },
+        },
             variant: true,
           },
         },
@@ -198,7 +277,8 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
 const handleUpdateCampaign = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
-    const updated = await flashSaleService.updateCampaign(id, req.body, req.user!.userId);
+    const payload = buildCampaignUpdatePayload(req.body || {});
+    const updated = await flashSaleService.updateCampaign(id, payload, req.user!.userId);
     ResponseUtil.success(res, updated, 'Campaign updated successfully');
   } catch (error) {
     next(error);
@@ -211,30 +291,7 @@ router.patch('/:id', handleUpdateCampaign);
 router.delete('/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
-    const existing = await prisma.flashSaleCampaign.findUnique({ where: { id } });
-    if (!existing) throw new AppError('Flash Sale campaign not found', 404);
-    if (existing.publishedAt || existing.status !== FlashSaleStatus.DRAFT) {
-      const cancellableStatuses: FlashSaleStatus[] = [
-        FlashSaleStatus.ACTIVE,
-        FlashSaleStatus.SCHEDULED,
-        FlashSaleStatus.PAUSED,
-      ];
-      if (cancellableStatuses.includes(existing.status)) {
-        await flashSaleService.setCampaignStatus(
-          id,
-          FlashSaleStatus.CANCELLED as Parameters<typeof flashSaleService.setCampaignStatus>[1],
-          req.user!.userId,
-        );
-        return ResponseUtil.success(res, null, 'Published campaign cancelled; notification history was retained');
-      }
-      throw new AppError('Published campaign history is retained. Use the cancellation action before archiving.', 409);
-    }
-    await prisma.$transaction(async (tx) => {
-      await tx.flashSaleReservation.deleteMany({ where: { campaignId: id } });
-      await tx.flashSaleItem.deleteMany({ where: { campaignId: id } });
-      await tx.flashSaleSellerSubmission.deleteMany({ where: { campaignId: id } });
-      await tx.flashSaleCampaign.delete({ where: { id } });
-    });
+    await flashSaleService.deleteCampaign(id, req.user!.userId);
     ResponseUtil.success(res, null, 'Campaign deleted successfully');
   } catch (error) {
     next(error);
@@ -258,51 +315,189 @@ router.post('/:id/items', async (req: Request, res: Response, next: NextFunction
       maximumPurchaseQuantity,
     } = req.body;
 
-    if (!productId) throw new AppError('productId is required', 400);
+    const rawProductRef = String(productId || '').trim();
+    if (!rawProductRef) {
+      throw new AppError('productId is required', 400, 'VALIDATION_ERROR', undefined, {
+        ar: 'يرجى تحديد المنتج المطلوب إضافته',
+        en: 'productId is required',
+      });
+    }
 
     const campaign = await prisma.flashSaleCampaign.findUnique({ where: { id: campaignId } });
-    if (!campaign) throw new AppError('Campaign not found', 404);
+    if (!campaign) {
+      throw new AppError('Campaign not found', 404, 'FLASH_SALE_NOT_FOUND', undefined, {
+        ar: 'حملة العرض الخاطف غير موجودة',
+        en: 'Campaign not found',
+      });
+    }
+    if (campaign.status === FlashSaleStatus.ENDED || campaign.status === FlashSaleStatus.CANCELLED) {
+      throw new AppError('Cannot add products to an ended or cancelled campaign', 400, 'FLASH_SALE_IMMUTABLE', undefined, {
+        ar: 'لا يمكن إضافة منتجات إلى حملة منتهية أو ملغاة',
+        en: 'Cannot add products to an ended or cancelled campaign',
+      });
+    }
 
-    const product = await prisma.product.findUnique({
-      where: { id: String(productId).trim() },
-      include: { store: true },
+    let product = await prisma.product.findUnique({
+      where: { id: rawProductRef },
+      include: { store: true, variants: true },
     });
-    if (!product) throw new AppError('Product not found with id: ' + productId, 404);
+    if (!product) {
+      product = await prisma.product.findFirst({
+        where: {
+          OR: [
+            { sku: { equals: rawProductRef, mode: 'insensitive' } },
+            { slug: { equals: rawProductRef, mode: 'insensitive' } },
+          ],
+        },
+        include: { store: true, variants: true },
+      });
+    }
+    if (!product) {
+      throw new AppError('Product not found with id: ' + rawProductRef, 404, 'PRODUCT_NOT_FOUND', undefined, {
+        ar: 'المنتج غير موجود. يرجى اختيار منتج صحيح من القائمة أو التحقق من المعرف.',
+        en: 'Product not found with id: ' + rawProductRef,
+      });
+    }
 
-    let seller = await prisma.seller.findFirst({
-      where: { stores: { some: { id: product.storeId } } },
-    });
+    const resolvedVariantId = variantId ? String(variantId).trim() : null;
+    const selectedVariant = resolvedVariantId
+      ? product.variants.find((v) => v.id === resolvedVariantId)
+      : undefined;
+    if (resolvedVariantId && !selectedVariant) {
+      throw new AppError('Product variant not found', 404, 'VARIANT_NOT_FOUND', undefined, {
+        ar: 'المتغير المحدد غير موجود لهذا المنتج',
+        en: 'Product variant not found',
+      });
+    }
+
+    let seller = product.store?.sellerId
+      ? await prisma.seller.findUnique({ where: { id: product.store.sellerId } })
+      : null;
+    if (!seller) {
+      seller = await prisma.seller.findFirst({
+        where: { stores: { some: { id: product.storeId } } },
+      });
+    }
     if (!seller) {
       seller = await prisma.seller.findFirst();
     }
-    if (!seller) throw new AppError('Seller not found', 404);
+    if (!seller) {
+      throw new AppError('Seller not found', 404, 'SELLER_NOT_FOUND', undefined, {
+        ar: 'تعذر العثور على ملف التاجر المرتبط بالمنتج',
+        en: 'Seller not found',
+      });
+    }
 
-    const price = flashPrice !== undefined
-      ? parseNonNegativeMoney(flashPrice, 'Flash-sale price')
-      : (discountPrice !== undefined ? parseNonNegativeMoney(discountPrice, 'Discount price') : TaxMath.multiply(product.price, 0.8));
-    const parsedDiscountValue = discountValue !== undefined ? parseNonNegativeMoney(discountValue, 'Discount value') : undefined;
-    const stock = allocatedStock !== undefined ? parseInt(String(allocatedStock), 10) : 10;
-    const limit = perCustomerLimit !== undefined ? parseInt(String(perCustomerLimit), 10) : 2;
+    const basePrice = selectedVariant?.price ?? product.price;
+    const rawExplicitPrice = flashPrice !== undefined && flashPrice !== null && flashPrice !== ''
+      ? flashPrice
+      : (discountPrice !== undefined && discountPrice !== null && discountPrice !== '' ? discountPrice : undefined);
+
+    const normalizedDiscountType =
+      discountType === 'PERCENTAGE'
+        ? FlashSaleDiscountType.PERCENTAGE
+        : discountType === 'FIXED'
+          ? FlashSaleDiscountType.FIXED
+          : FlashSaleDiscountType.SPECIAL_PRICE;
+
+    const parsedDiscountValue =
+      discountValue !== undefined && discountValue !== null && discountValue !== ''
+        ? parseNonNegativeMoney(discountValue, 'Discount value')
+        : undefined;
+
+    let price: number;
+    if (rawExplicitPrice !== undefined) {
+      price = parseNonNegativeMoney(rawExplicitPrice, 'Flash-sale price');
+    } else if (parsedDiscountValue !== undefined) {
+      price = flashSaleService.calculateFinalPrice(
+        TaxMath.toNumber(basePrice),
+        normalizedDiscountType,
+        parsedDiscountValue
+      ).flashSalePrice;
+    } else {
+      price = TaxMath.multiply(basePrice, 0.8);
+    }
+
+    if (price <= 0) {
+      throw new AppError('Flash-sale price must be greater than 0', 400, 'INVALID_FLASH_PRICE', undefined, {
+        ar: 'يجب أن يكون سعر العرض أكبر من صفر',
+        en: 'Flash-sale price must be greater than 0',
+      });
+    }
+    if (TaxMath.toDecimal(price).gt(basePrice)) {
+      throw new AppError('Flash-sale price cannot exceed the product original price', 400, 'INVALID_FLASH_PRICE', undefined, {
+        ar: 'سعر العرض لا يمكن أن يكون أكبر من السعر الأصلي للمنتج',
+        en: 'Flash-sale price cannot exceed the product original price',
+      });
+    }
+
+    const stock = allocatedStock !== undefined && allocatedStock !== null && allocatedStock !== ''
+      ? parseOptionalInt(allocatedStock, 'allocatedStock')!
+      : 10;
+    if (stock <= 0) {
+      throw new AppError('Allocated stock must be at least 1', 400, 'INVALID_ALLOCATED_STOCK', undefined, {
+        ar: 'يجب أن تكون الكمية المخصصة 1 على الأقل',
+        en: 'Allocated stock must be at least 1',
+      });
+    }
+
+    const limit = perCustomerLimit !== undefined && perCustomerLimit !== null && perCustomerLimit !== ''
+      ? parseOptionalInt(perCustomerLimit, 'perCustomerLimit')!
+      : 2;
+    if (limit <= 0) {
+      throw new AppError('Per-customer limit must be at least 1', 400, 'INVALID_CUSTOMER_LIMIT', undefined, {
+        ar: 'الحد الأقصى للعميل يجب أن يكون 1 على الأقل',
+        en: 'Per-customer limit must be at least 1',
+      });
+    }
+
+    const existingItem = await prisma.flashSaleItem.findFirst({
+      where: {
+        campaignId,
+        productId: product.id,
+        variantId: resolvedVariantId,
+      },
+    });
+    if (existingItem) {
+      throw new AppError('Product is already added to this flash sale campaign', 409, 'FLASH_SALE_ITEM_EXISTS', undefined, {
+        ar: 'هذا المنتج مضاف بالفعل إلى هذه الحملة',
+        en: 'Product is already added to this flash sale campaign',
+      });
+    }
+
+    const minQty = minimumPurchaseQuantity !== undefined && minimumPurchaseQuantity !== null && minimumPurchaseQuantity !== ''
+      ? Math.max(1, parseOptionalInt(minimumPurchaseQuantity, 'minimumPurchaseQuantity')!)
+      : 1;
+    const maxQty = maximumPurchaseQuantity !== undefined && maximumPurchaseQuantity !== null && maximumPurchaseQuantity !== ''
+      ? Math.max(minQty, parseOptionalInt(maximumPurchaseQuantity, 'maximumPurchaseQuantity')!)
+      : Math.max(minQty, limit);
+
+    const effectiveDiscountValue = parsedDiscountValue !== undefined
+      ? parsedDiscountValue
+      : normalizedDiscountType === FlashSaleDiscountType.PERCENTAGE
+        ? (TaxMath.toDecimal(basePrice).gt(0)
+            ? TaxMath.toNumber(TaxMath.subtractExact(basePrice, price).div(basePrice).mul(100), 2)
+            : 0)
+        : price;
 
     const item = await prisma.flashSaleItem.create({
       data: {
         campaignId,
         sellerId: seller.id,
         productId: product.id,
-        variantId: variantId || null,
-        originalPrice: product.price,
+        variantId: resolvedVariantId,
+        skuId: selectedVariant?.sku || product.sku || null,
+        originalPrice: basePrice,
         flashSalePrice: price,
-        discountType: discountType === 'PERCENTAGE'
-          ? FlashSaleDiscountType.PERCENTAGE
-          : (discountType === 'SPECIAL_PRICE' ? FlashSaleDiscountType.SPECIAL_PRICE : FlashSaleDiscountType.FIXED),
-        discountValue: parsedDiscountValue !== undefined ? parsedDiscountValue : price,
+        discountType: normalizedDiscountType,
+        discountValue: effectiveDiscountValue,
         allocatedStock: stock,
         reservedStock: 0,
         soldStock: 0,
         remainingStock: stock,
         perCustomerLimit: limit,
-        minimumPurchaseQuantity: minimumPurchaseQuantity ? parseInt(String(minimumPurchaseQuantity), 10) : 1,
-        maximumPurchaseQuantity: maximumPurchaseQuantity ? parseInt(String(maximumPurchaseQuantity), 10) : limit,
+        minimumPurchaseQuantity: minQty,
+        maximumPurchaseQuantity: maxQty,
         status: FlashSaleItemStatus.ACTIVE,
         approvedAt: new Date(),
       },
@@ -311,6 +506,7 @@ router.post('/:id/items', async (req: Request, res: Response, next: NextFunction
       },
     });
 
+    await flashSaleService.invalidateCampaignCache(campaignId);
     ResponseUtil.created(res, item, 'Product added to Flash Sale campaign successfully');
   } catch (error) {
     next(error);
@@ -336,12 +532,23 @@ router.post('/:id/schedule', async (req: Request, res: Response, next: NextFunct
 router.post('/:id/publish', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
+    const activateNow =
+      req.body?.activateNow === true ||
+      req.body?.immediate === true ||
+      req.body?.forceActivate === true;
     const updated = await flashSaleService.setCampaignStatus(
       id,
       FlashSaleStatus.ACTIVE,
-      req.user!.userId
+      req.user!.userId,
+      { activateNow }
     );
-    ResponseUtil.success(res, updated, 'Campaign published and live');
+    ResponseUtil.success(
+      res,
+      updated,
+      updated.status === FlashSaleStatus.SCHEDULED
+        ? 'Campaign scheduled for its start time'
+        : 'Campaign published and live'
+    );
   } catch (error) {
     next(error);
   }
@@ -458,7 +665,13 @@ router.get('/:id/submissions', async (req: Request, res: Response, next: NextFun
       include: {
         product: { select: { id: true, nameAr: true, nameEn: true, price: true, sku: true } },
         variant: true,
-        seller: { select: { id: true, user: { select: { firstName: true, lastName: true, email: true } } } },
+        seller: {
+          select: {
+            id: true,
+            stores: { select: { name: true }, take: 1 },
+            user: { select: { firstName: true, lastName: true, email: true } },
+          },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -517,10 +730,28 @@ router.post('/submissions/:id/reject', async (req: Request, res: Response, next:
 // DELETE /api/v1/admin/flash-sales/:id/items/:itemId and /items/:itemId — Remove product from campaign
 const handleDeleteItem = async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const campaignId = req.params.id ? String(req.params.id) : undefined;
     const itemId = String(req.params.itemId);
-    await prisma.flashSaleItem.delete({
+    let existing = await prisma.flashSaleItem.findUnique({
       where: { id: itemId },
+      select: { id: true, campaignId: true },
     });
+    if (!existing && campaignId) {
+      existing = await prisma.flashSaleItem.findFirst({
+        where: { campaignId, productId: itemId },
+        select: { id: true, campaignId: true },
+      });
+    }
+    if (!existing || (campaignId && existing.campaignId !== campaignId)) {
+      throw new AppError('Flash sale item not found', 404, 'FLASH_SALE_ITEM_NOT_FOUND', undefined, {
+        ar: 'المنتج غير موجود في هذه الحملة',
+        en: 'Flash sale item not found',
+      });
+    }
+    await prisma.flashSaleItem.delete({
+      where: { id: existing.id },
+    });
+    await flashSaleService.invalidateCampaignCache(existing.campaignId);
     ResponseUtil.success(res, null, 'Product removed from campaign');
   } catch (error) {
     next(error);
