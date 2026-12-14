@@ -173,7 +173,7 @@ class RedisService {
 
   /** Atomically rotate a refresh token only when the stored token still matches. */
   async compareAndSetAuthoritative(key: string, expected: string, replacement: string, ttlSeconds: number): Promise<boolean> {
-    if (this.isConnected && this.client) {
+    if (await this.ensureAuthoritativeReady() && this.client) {
       const result = await this.client.eval(
         "if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]); return 1 else return 0 end",
         1, key, expected, replacement, String(ttlSeconds)
@@ -466,7 +466,7 @@ class RedisService {
     const token = customToken || crypto.randomUUID();
     const key = `lock:${lockKey}`;
 
-    if (this.isConnected && this.client) {
+    if (await this.ensureAuthoritativeReady() && this.client) {
       try {
         const result = await this.client.set(key, token, 'EX', ttlSeconds, 'NX');
         if (result === 'OK') {
@@ -498,7 +498,7 @@ class RedisService {
   async releaseLock(lockKey: string, token: string): Promise<boolean> {
     const key = `lock:${lockKey}`;
 
-    if (this.isConnected && this.client) {
+    if (await this.ensureAuthoritativeReady() && this.client) {
       try {
         const luaScript = `
           if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -536,7 +536,7 @@ class RedisService {
     const key = `idempotency:${idempotencyKey}`;
     const initialPayload = JSON.stringify({ status: 'PENDING', createdAt: Date.now() });
 
-    if (this.isConnected && this.client) {
+    if (await this.ensureAuthoritativeReady() && this.client) {
       try {
         const res = await this.client.set(key, initialPayload, 'EX', ttlSeconds, 'NX');
         if (res === 'OK') {
