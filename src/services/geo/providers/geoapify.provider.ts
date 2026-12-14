@@ -1,5 +1,6 @@
 import https from 'https';
 import { config } from '../../../config';
+import { cleanAddressText } from '../../../modules/locations/address-sanitizer.util';
 import type {
   GeocodingProvider,
   GeocodingResult,
@@ -145,7 +146,7 @@ export class GeoapifyGeocodingProvider implements GeocodingProvider {
       state: p.state ?? p.county ?? null,
       city: p.city ?? p.town ?? p.village ?? null,
       district: p.district ?? p.suburb ?? null,
-      street: p.street ?? null,
+      street: cleanAddressText(p.street),
       houseNumber: p.housenumber ?? null,
       postcode: p.postcode ?? null,
       lat: feature?.geometry?.coordinates?.[1] ?? p.lat ?? 0,

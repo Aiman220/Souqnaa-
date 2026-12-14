@@ -21,6 +21,7 @@ import { digitalFulfillmentService } from '../../services/digital/digital-fulfil
 import { UrlSecurityUtil } from '../../utils/url-security.util';
 import { parseNonNegativeMoney, parseExactDecimal } from '../../utils/non-negative-money.util';
 import { FulfillmentType, DigitalDeliveryType } from '@prisma/client';
+import { isOtherCategoryRecord } from '../categories/category.routes';
 
 const router = Router();
 
@@ -467,10 +468,7 @@ router.post('/', authenticate, requireSeller, async (req: Request, res: Response
       throw new AppError('القسم المحدد غير موجود أو غير نشط', 400, 'CATEGORY_INVALID');
     }
 
-    const isOtherCategory =
-      targetCategory.slug.startsWith('other-') ||
-      targetCategory.nameEn.toLowerCase() === 'other' ||
-      targetCategory.nameAr === 'أخرى';
+    const isOtherCategory = isOtherCategoryRecord(targetCategory);
 
     let sanitizedOtherProductType: string | null = null;
     if (isOtherCategory) {
@@ -686,10 +684,7 @@ router.put('/:id', authenticate, requireSeller, async (req: Request, res: Respon
       if (!targetCategory || !targetCategory.isActive) {
         throw new AppError('القسم المحدد غير موجود أو غير نشط', 400, 'CATEGORY_INVALID');
       }
-      const isOtherCategory =
-        targetCategory.slug.startsWith('other-') ||
-        targetCategory.nameEn.toLowerCase() === 'other' ||
-        targetCategory.nameAr === 'أخرى';
+      const isOtherCategory = isOtherCategoryRecord(targetCategory);
 
       if (isOtherCategory) {
         const valToTest = otherProductType !== undefined ? otherProductType : existing.otherProductType;

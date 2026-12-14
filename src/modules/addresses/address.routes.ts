@@ -4,6 +4,7 @@ import { authenticate } from '../../middleware/auth.middleware';
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { supportedAreasService } from '../locations/supported-areas.service';
+import { cleanAddressText, containsCoordinates } from '../locations/address-sanitizer.util';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
 
 const router = Router();
@@ -16,6 +17,31 @@ const formatAddressResponse = (addr: any) => {
     country: 'اليمن',
   };
 };
+
+async function resolveOrCreateDistrict(cityId: string, districtName?: string | null) {
+  const name = cleanAddressText(districtName);
+  if (!name) return null;
+
+  const existing = await prisma.district.findFirst({
+    where: {
+      cityId,
+      OR: [
+        { nameAr: { contains: name, mode: 'insensitive' } },
+        { nameEn: { contains: name, mode: 'insensitive' } },
+      ],
+    },
+  });
+  if (existing) return existing;
+
+  return prisma.district.create({
+    data: {
+      cityId,
+      nameAr: name,
+      nameEn: name,
+      isActive: true,
+    },
+  });
+}
 
 router.get('/', async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -50,30 +76,64 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       postalCode,
       cityId,
       city,
+      governorate,
       districtId,
+      district,
       neighborhoodId,
       latitude,
       longitude,
       isDefault,
     } = req.body;
 
+    const rawCityInput = (city ?? governorate)?.toString().trim();
+    const rawStreetInput = (street ?? addressLine1)?.toString() ?? '';
+
+    if (containsCoordinates(rawStreetInput)) {
+      throw new AppError(
+        'يرجى عدم إدخال الإحداثيات في حقل اسم الشارع / المعلم البارز',
+        400,
+        'COORDINATES_IN_STREET_NOT_ALLOWED'
+      );
+    }
+
+    const cleanedStreet = cleanAddressText(rawStreetInput);
+    if (!cleanedStreet) {
+      throw new AppError(
+        'يرجى إدخال اسم الشارع / المعلم البارز',
+        400,
+        'STREET_REQUIRED'
+      );
+    }
+
     let targetCityId = cityId;
-    if (!targetCityId && city) {
+    if (!targetCityId && rawCityInput) {
       const matchedCity = await prisma.city.findFirst({
         where: {
           OR: [
-            { id: String(city) },
-            { nameAr: { contains: String(city), mode: 'insensitive' } },
-            { nameEn: { contains: String(city), mode: 'insensitive' } },
+            { id: rawCityInput },
+            { nameAr: { contains: rawCityInput, mode: 'insensitive' } },
+            { nameEn: { contains: rawCityInput, mode: 'insensitive' } },
           ],
         },
       });
       if (matchedCity) targetCityId = matchedCity.id;
     }
 
+    if (!targetCityId && rawCityInput) {
+      const areaMatch = supportedAreasService.matchSupportedArea(rawCityInput);
+      if (areaMatch.isSupported && areaMatch.canonicalCityId) {
+        await supportedAreasService.ensureDatabaseSync();
+        const canonicalCity = await prisma.city.findUnique({ where: { id: areaMatch.canonicalCityId } });
+        if (canonicalCity) targetCityId = canonicalCity.id;
+      }
+    }
+
     if (!targetCityId) {
-      const firstCity = await prisma.city.findFirst({ where: { isActive: true } });
-      if (firstCity) targetCityId = firstCity.id;
+      throw new AppError(
+        'يرجى اختيار المحافظة',
+        400,
+        'GOVERNORATE_REQUIRED'
+      );
     }
 
     const isCityDiscoveryEnabled = await RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery', {
@@ -81,7 +141,7 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
     });
 
     if (isCityDiscoveryEnabled) {
-      let resolvedCityName = city;
+      let resolvedCityName = rawCityInput;
       if (!resolvedCityName && targetCityId) {
         const cRec = await prisma.city.findUnique({ where: { id: targetCityId } });
         if (cRec) resolvedCityName = cRec.nameAr;
@@ -90,8 +150,8 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       const match = supportedAreasService.isAddressSupported({
         cityId: targetCityId,
         city: resolvedCityName,
-        district: districtId || req.body.district,
-        street: street || addressLine1,
+        district: districtId || district,
+        street: cleanedStreet,
         latitude: latitude ? parseFloat(String(latitude)) : undefined,
         longitude: longitude ? parseFloat(String(longitude)) : undefined,
       });
@@ -107,6 +167,12 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       if (match.canonicalCityId) {
         targetCityId = match.canonicalCityId;
       }
+    }
+
+    let resolvedDistrictId: string | null = districtId || null;
+    if (!resolvedDistrictId && district && typeof district === 'string') {
+      const districtRecord = await resolveOrCreateDistrict(targetCityId, district);
+      resolvedDistrictId = districtRecord?.id ?? null;
     }
 
     if (isDefault) {
@@ -127,16 +193,16 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
         type: parsedType,
         recipientName: recipientName || 'المستلم',
         recipientPhone: recipientPhone || phone || '0500000000',
-        street: street || addressLine1 || 'الشارع العام',
+        street: cleanedStreet,
         buildingNumber: buildingNumber || building,
         apartmentNumber,
         floorNumber,
         postalCode,
         cityId: targetCityId,
-        districtId: districtId || null,
+        districtId: resolvedDistrictId,
         neighborhoodId: neighborhoodId || null,
-        latitude: latitude ? parseFloat(String(latitude)) : null,
-        longitude: longitude ? parseFloat(String(longitude)) : null,
+        latitude: latitude != null && latitude !== '' ? parseFloat(String(latitude)) : null,
+        longitude: longitude != null && longitude !== '' ? parseFloat(String(longitude)) : null,
         isDefault: isDefault ?? false,
       },
       include: { city: true, district: true, neighborhood: true },
@@ -165,7 +231,34 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
 router.put('/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
-    const { isDefault, type, recipientPhone, phone, ...data } = req.body;
+    const existing = await prisma.address.findFirst({
+      where: { id, userId: req.user!.userId },
+      include: { city: true },
+    });
+    if (!existing) throw new AppError('Address not found', 404);
+
+    const {
+      isDefault,
+      type,
+      recipientName,
+      recipientPhone,
+      phone,
+      street,
+      addressLine1,
+      buildingNumber,
+      building,
+      apartmentNumber,
+      floorNumber,
+      postalCode,
+      cityId,
+      city,
+      governorate,
+      districtId,
+      district,
+      neighborhoodId,
+      latitude,
+      longitude,
+    } = req.body;
 
     if (isDefault) {
       await prisma.address.updateMany({
@@ -182,24 +275,81 @@ router.put('/:id', async (req: Request, res: Response, next: NextFunction) => {
       else parsedType = 'HOME';
     }
 
+    let sanitizedStreet: string | undefined;
+    if (street !== undefined || addressLine1 !== undefined) {
+      const rawStreet = (street ?? addressLine1)?.toString() ?? '';
+      if (containsCoordinates(rawStreet)) {
+        throw new AppError(
+          'يرجى عدم إدخال الإحداثيات في حقل اسم الشارع / المعلم البارز',
+          400,
+          'COORDINATES_IN_STREET_NOT_ALLOWED'
+        );
+      }
+      const cleaned = cleanAddressText(rawStreet);
+      if (!cleaned) {
+        throw new AppError(
+          'يرجى إدخال اسم الشارع / المعلم البارز',
+          400,
+          'STREET_REQUIRED'
+        );
+      }
+      sanitizedStreet = cleaned;
+    }
+
+    const cityFieldProvided = cityId !== undefined || city !== undefined || governorate !== undefined;
+    const rawCityInput = (city ?? governorate)?.toString().trim();
+    let targetCityId: string = existing.cityId;
+    if (cityFieldProvided) {
+      if (cityId) {
+        targetCityId = String(cityId);
+      } else if (rawCityInput) {
+        const matchedCity = await prisma.city.findFirst({
+          where: {
+            OR: [
+              { id: rawCityInput },
+              { nameAr: { contains: rawCityInput, mode: 'insensitive' } },
+              { nameEn: { contains: rawCityInput, mode: 'insensitive' } },
+            ],
+          },
+        });
+        if (matchedCity) {
+          targetCityId = matchedCity.id;
+        } else {
+          const areaMatch = supportedAreasService.matchSupportedArea(rawCityInput);
+          if (areaMatch.isSupported && areaMatch.canonicalCityId) {
+            await supportedAreasService.ensureDatabaseSync();
+            targetCityId = areaMatch.canonicalCityId;
+          } else {
+            throw new AppError(
+              areaMatch.rejectionReasonAr || 'يرجى اختيار محافظة مدعومة',
+              400,
+              'UNSUPPORTED_DELIVERY_AREA'
+            );
+          }
+        }
+      } else {
+        throw new AppError('يرجى اختيار المحافظة', 400, 'GOVERNORATE_REQUIRED');
+      }
+    }
+
     const isCityDiscoveryEnabled = await RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery', {
       userId: req.user!.userId,
     });
 
-    if (isCityDiscoveryEnabled && (data.cityId || data.city || data.latitude || data.longitude)) {
-      let targetCityName = data.city;
-      if (!targetCityName && data.cityId) {
-        const cRec = await prisma.city.findUnique({ where: { id: data.cityId } });
+    if (isCityDiscoveryEnabled && (cityFieldProvided || latitude !== undefined || longitude !== undefined)) {
+      let targetCityName = rawCityInput;
+      if (!targetCityName && targetCityId) {
+        const cRec = await prisma.city.findUnique({ where: { id: targetCityId } });
         if (cRec) targetCityName = cRec.nameAr;
       }
 
       const match = supportedAreasService.isAddressSupported({
-        cityId: data.cityId,
+        cityId: targetCityId,
         city: targetCityName,
-        district: data.districtId || data.district,
-        street: data.street,
-        latitude: data.latitude ? parseFloat(String(data.latitude)) : undefined,
-        longitude: data.longitude ? parseFloat(String(data.longitude)) : undefined,
+        district: districtId || district,
+        street: sanitizedStreet ?? existing.street,
+        latitude: latitude !== undefined && latitude !== null ? parseFloat(String(latitude)) : existing.latitude,
+        longitude: longitude !== undefined && longitude !== null ? parseFloat(String(longitude)) : existing.longitude,
       });
 
       if (!match.isSupported) {
@@ -211,14 +361,38 @@ router.put('/:id', async (req: Request, res: Response, next: NextFunction) => {
       }
 
       if (match.canonicalCityId) {
-        data.cityId = match.canonicalCityId;
+        targetCityId = match.canonicalCityId;
       }
     }
 
+    let resolvedDistrictId: string | undefined;
+    if (districtId !== undefined) {
+      resolvedDistrictId = districtId || null;
+    } else if (district !== undefined && typeof district === 'string' && district.trim().length > 0) {
+      const districtRecord = await resolveOrCreateDistrict(targetCityId, district);
+      if (districtRecord) resolvedDistrictId = districtRecord.id;
+    }
+
     const updateData: any = {
-      ...data,
+      ...(recipientName !== undefined ? { recipientName } : {}),
       ...(recipientPhone || phone ? { recipientPhone: recipientPhone || phone } : {}),
       ...(parsedType ? { type: parsedType } : {}),
+      ...(sanitizedStreet !== undefined ? { street: sanitizedStreet } : {}),
+      ...(buildingNumber !== undefined || building !== undefined
+        ? { buildingNumber: buildingNumber ?? building }
+        : {}),
+      ...(apartmentNumber !== undefined ? { apartmentNumber } : {}),
+      ...(floorNumber !== undefined ? { floorNumber } : {}),
+      ...(postalCode !== undefined ? { postalCode } : {}),
+      ...(cityFieldProvided ? { cityId: targetCityId } : {}),
+      ...(resolvedDistrictId !== undefined ? { districtId: resolvedDistrictId } : {}),
+      ...(neighborhoodId !== undefined ? { neighborhoodId } : {}),
+      ...(latitude !== undefined
+        ? { latitude: latitude !== null && latitude !== '' ? parseFloat(String(latitude)) : null }
+        : {}),
+      ...(longitude !== undefined
+        ? { longitude: longitude !== null && longitude !== '' ? parseFloat(String(longitude)) : null }
+        : {}),
       ...(isDefault !== undefined ? { isDefault } : {}),
     };
 

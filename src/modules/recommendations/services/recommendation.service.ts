@@ -94,15 +94,20 @@ export class RecommendationService {
     };
 
     // Determine genuine recently viewed product reference (no synthetic cold-start invention)
-    let refProductId = context.recentViewedIds?.[0];
-    if (!refProductId && userProfile?.recentProductIds) {
+    let viewedProductIds: string[] = [];
+    if (context.recentViewedIds && context.recentViewedIds.length > 0) {
+      viewedProductIds.push(...context.recentViewedIds.filter(Boolean));
+    }
+    if (userProfile?.recentProductIds) {
       try {
         const ids = JSON.parse(userProfile.recentProductIds);
-        if (Array.isArray(ids) && ids.length > 0) {
-          refProductId = ids[0];
+        if (Array.isArray(ids)) {
+          viewedProductIds.push(...ids.filter((id: any) => typeof id === 'string' && id.length > 0));
         }
       } catch (_) {}
     }
+    viewedProductIds = Array.from(new Set(viewedProductIds));
+    const refProductId = viewedProductIds[0];
 
     // 2. Parallel fetch across all primary Home discovery signals
     const cartProductIds = context.cartProductIds?.slice(0, 3) || [];
@@ -141,6 +146,7 @@ export class RecommendationService {
               nameAr: true,
               categoryId: true,
               storeId: true,
+              category: { select: { parentId: true } },
             },
           })
         : Promise.resolve(null),
@@ -356,14 +362,29 @@ export class RecommendationService {
       });
     }
 
-    // ── Section 5: TRENDING NOW (Strict deduplication — no clone rails) ──────
-    const diversifiedTrending = diversityRerankerService.rerankAndDiversify(
+    // ── Section 5: TRENDING NOW (Unseen first; graceful top-up on small catalogs) ──
+    let diversifiedTrending = diversityRerankerService.rerankAndDiversify(
       rankedTrending,
       enrichedContext,
       10,
       seenHomeIds
     );
-    if (diversifiedTrending.length >= 2) {
+    if (diversifiedTrending.length < 4 && rankedTrending.length > diversifiedTrending.length) {
+      const fullTrending = diversityRerankerService.rerankAndDiversify(
+        rankedTrending,
+        enrichedContext,
+        10
+      );
+      const existingSet = new Set(diversifiedTrending.map((c) => c.productId));
+      for (const c of fullTrending) {
+        if (diversifiedTrending.length >= Math.min(8, rankedTrending.length)) break;
+        if (!existingSet.has(c.productId)) {
+          diversifiedTrending.push(c);
+          existingSet.add(c.productId);
+        }
+      }
+    }
+    if (diversifiedTrending.length > 0) {
       diversifiedTrending.forEach((c) => seenHomeIds.add(c.productId));
       sections.push({
         id: 'rec_sec_trending',
@@ -388,14 +409,29 @@ export class RecommendationService {
       });
     }
 
-    // ── Section 6: POPULAR PRODUCTS (Strict deduplication — no clone rails) ───
-    const diversifiedPopular = diversityRerankerService.rerankAndDiversify(
+    // ── Section 6: POPULAR PRODUCTS (Unseen first; graceful top-up on small catalogs) ──
+    let diversifiedPopular = diversityRerankerService.rerankAndDiversify(
       rankedPopular,
       enrichedContext,
       10,
       seenHomeIds
     );
-    if (diversifiedPopular.length >= 2) {
+    if (diversifiedPopular.length < 4 && rankedPopular.length > diversifiedPopular.length) {
+      const fullPopular = diversityRerankerService.rerankAndDiversify(
+        rankedPopular,
+        enrichedContext,
+        10
+      );
+      const existingSet = new Set(diversifiedPopular.map((c) => c.productId));
+      for (const c of fullPopular) {
+        if (diversifiedPopular.length >= Math.min(8, rankedPopular.length)) break;
+        if (!existingSet.has(c.productId)) {
+          diversifiedPopular.push(c);
+          existingSet.add(c.productId);
+        }
+      }
+    }
+    if (diversifiedPopular.length > 0) {
       diversifiedPopular.forEach((c) => seenHomeIds.add(c.productId));
       sections.push({
         id: 'rec_sec_popular',
@@ -418,6 +454,214 @@ export class RecommendationService {
         hasMore: true,
         algorithm: 'bayesian_popularity',
       });
+    }
+
+    // ── Section 7: SIMILAR PRODUCTS (Anchored strictly to a real item & its category) ──
+    // Priority: 2nd viewed item (distinct from BECAUSE_YOU_VIEWED), favorite category top item,
+    // top-rated item from a different category than #1 new arrival, or 1st viewed/popular item.
+    let similarAnchorId: string | undefined = viewedProductIds[1];
+    if (!similarAnchorId && userProfile?.favoriteCategories) {
+      try {
+        const favCats: Array<{ categoryId: string; score: number }> = JSON.parse(
+          userProfile.favoriteCategories
+        );
+        if (favCats.length > 0) {
+          const favAnchor = hydratedProducts.find(
+            (p) =>
+              p.id !== refProductId &&
+              p.categoryId === favCats[0].categoryId &&
+              isProductAvailable(p, storeIdSet)
+          );
+          if (favAnchor) similarAnchorId = favAnchor.id;
+        }
+      } catch (_) {}
+    }
+    if (!similarAnchorId) {
+      const leadCatId = newArrivals[0]?.categoryId;
+      const altPopular =
+        diversifiedPopular.find(
+          (c) => c.productId !== refProductId && c.product?.categoryId !== leadCatId
+        )?.productId ||
+        diversifiedForYou.find(
+          (c) => c.productId !== refProductId && c.product?.categoryId !== leadCatId
+        )?.productId ||
+        diversifiedPopular.find((c) => c.productId !== refProductId)?.productId ||
+        viewedProductIds[0] ||
+        newArrivals[0]?.id;
+      similarAnchorId = altPopular;
+    }
+
+    // ── Section 8: FREQUENTLY BOUGHT TOGETHER (Anchored to cart, view, or popular item) ──
+    const fbtAnchorId =
+      context.cartProductIds?.[0] ||
+      refProductId ||
+      diversifiedPopular[0]?.productId ||
+      diversifiedForYou[0]?.productId ||
+      newArrivals[0]?.id;
+
+    // Fetch anchors and their strictly related/complementary products in parallel
+    const [similarAnchorProd, similarForHomeRaw, fbtAnchorProd, fbtForHomeRaw] = await Promise.all([
+      similarAnchorId
+        ? prefetchedMap.get(similarAnchorId)
+          ? Promise.resolve(prefetchedMap.get(similarAnchorId))
+          : prisma.product.findUnique({
+              where: { id: similarAnchorId },
+              select: {
+                id: true,
+                nameEn: true,
+                nameAr: true,
+                categoryId: true,
+                storeId: true,
+                category: { select: { parentId: true } },
+              },
+            })
+        : Promise.resolve(null),
+      similarAnchorId
+        ? contentSimilarityService.getSimilarProducts(similarAnchorId, 12).catch(() => [])
+        : Promise.resolve([]),
+      fbtAnchorId
+        ? prefetchedMap.get(fbtAnchorId)
+          ? Promise.resolve(prefetchedMap.get(fbtAnchorId))
+          : prisma.product.findUnique({
+              where: { id: fbtAnchorId },
+              select: {
+                id: true,
+                nameEn: true,
+                nameAr: true,
+                categoryId: true,
+                storeId: true,
+                category: { select: { parentId: true } },
+              },
+            })
+        : Promise.resolve(null),
+      fbtAnchorId
+        ? associationRulesService
+            .getFrequentlyBoughtTogether(fbtAnchorId, 10, { allowFallback: true })
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
+    if (similarAnchorId && similarAnchorProd) {
+      let matchingSimilar = uniqueById(
+        similarForHomeRaw.filter(
+          (p: any) =>
+            p.id !== similarAnchorId &&
+            !cartSet.has(p.id) &&
+            isProductAvailable(p, storeIdSet) &&
+            (p.categoryId === similarAnchorProd.categoryId ||
+              (similarAnchorProd.category?.parentId &&
+                p.category?.parentId === similarAnchorProd.category.parentId) ||
+              (p.similarityScore ?? 0) >= 0.35)
+        )
+      );
+
+      // Strict same/sibling-category backfill ONLY if < 4 items
+      if (matchingSimilar.length < 4 && similarAnchorProd.categoryId) {
+        const excludeIds = new Set<string>([
+          similarAnchorId,
+          ...matchingSimilar.map((p) => p.id),
+        ]);
+        const catBackfill = await prisma.product.findMany({
+          where: {
+            ...activeWhere,
+            id: { notIn: Array.from(excludeIds) },
+            OR: [
+              { categoryId: similarAnchorProd.categoryId },
+              ...(similarAnchorProd.category?.parentId
+                ? [{ category: { parentId: similarAnchorProd.category.parentId } }]
+                : []),
+            ],
+          },
+          include: RECOMMENDATION_PRODUCT_INCLUDE,
+          orderBy: [{ rating: 'desc' }, { soldCount: 'desc' }],
+          take: 10 - matchingSimilar.length,
+        });
+        matchingSimilar.push(...catBackfill.filter((p) => isProductAvailable(p, storeIdSet)));
+      }
+
+      const unseenSimilar = matchingSimilar.filter((p) => !seenHomeIds.has(p.id));
+      const finalHomeSimilar = (
+        unseenSimilar.length >= 2 ? unseenSimilar : matchingSimilar
+      ).slice(0, 10);
+
+      if (finalHomeSimilar.length > 0) {
+        finalHomeSimilar.forEach((p) => seenHomeIds.add(p.id));
+        const anchorEn = similarAnchorProd.nameEn || 'Featured Item';
+        const anchorAr = similarAnchorProd.nameAr || 'منتج مميز';
+        sections.push({
+          id: 'rec_sec_similar_products',
+          type: RecommendationType.SIMILAR_PRODUCTS,
+          title: 'Similar Products',
+          titleAr: 'منتجات مشابهة قد تعجبك',
+          subtitle: `Similar to "${anchorEn}"`,
+          subtitleAr: `منتجات مشابهة ومطابقة لـ "${anchorAr}"`,
+          products: finalHomeSimilar,
+          items: finalHomeSimilar.map((p) => ({
+            product: p,
+            score: p.similarityScore || 0.8,
+            explanation: {
+              reason: `Similar to "${anchorEn}"`,
+              reasonAr: `منتج مشابه لـ "${anchorAr}"`,
+              sourceType: 'SIMILAR_STYLES',
+            },
+            algorithm: 'content_category_matching',
+          })),
+          hasMore: true,
+          algorithm: 'content_category_matching',
+        });
+      }
+    }
+
+    if (fbtAnchorId && fbtAnchorProd) {
+      const fbtFiltered = uniqueById(
+        fbtForHomeRaw.filter(
+          (p: any) =>
+            p.id !== fbtAnchorId &&
+            !cartSet.has(p.id) &&
+            isProductAvailable(p, storeIdSet)
+        )
+      );
+
+      const unseenFbt = fbtFiltered.filter((p) => !seenHomeIds.has(p.id));
+      const finalHomeFbt = (unseenFbt.length >= 2 ? unseenFbt : fbtFiltered).slice(0, 10);
+
+      if (finalHomeFbt.length > 0) {
+        const hasExactPairs = finalHomeFbt.some((p: any) => p.isExactAssociation === true);
+        finalHomeFbt.forEach((p) => seenHomeIds.add(p.id));
+        const anchorEn = fbtAnchorProd.nameEn || 'Popular Item';
+        const anchorAr = fbtAnchorProd.nameAr || 'منتج شائع';
+        sections.push({
+          id: 'rec_sec_frequently_bought',
+          type: RecommendationType.FREQUENTLY_BOUGHT_TOGETHER,
+          title: 'Frequently Bought Together',
+          titleAr: 'غالباً ما يتم شراؤها معاً',
+          subtitle: hasExactPairs
+            ? `Often paired with "${anchorEn}"`
+            : `Complementary items paired with "${anchorEn}"`,
+          subtitleAr: hasExactPairs
+            ? `غالباً ما يتم شراؤها مع "${anchorAr}"`
+            : `منتجات متوافقة ومكملة لـ "${anchorAr}"`,
+          products: finalHomeFbt,
+          items: finalHomeFbt.map((p) => ({
+            product: p,
+            score: p.fbtScore || 0.75,
+            explanation: {
+              reason: p.isExactAssociation
+                ? `Frequently bought with "${anchorEn}"`
+                : `Pairs well with "${anchorEn}"`,
+              reasonAr: p.isExactAssociation
+                ? `غالباً ما يُشترى مع "${anchorAr}"`
+                : `مكمل مناسب لـ "${anchorAr}"`,
+              sourceType: p.isExactAssociation
+                ? 'FREQUENTLY_BOUGHT_TOGETHER'
+                : 'COMPLEMENTARY_FALLBACK',
+            },
+            algorithm: hasExactPairs ? 'frequent_itemsets_apriori' : 'store_category_complementary',
+          })),
+          hasMore: true,
+          algorithm: hasExactPairs ? 'frequent_itemsets_apriori' : 'store_category_complementary',
+        });
+      }
     }
 
     // Safety fallback ONLY when zero sections built and active products exist

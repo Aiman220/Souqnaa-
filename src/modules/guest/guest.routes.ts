@@ -3,6 +3,7 @@ import rateLimit from 'express-rate-limit';
 import { authenticate } from '../../middleware/auth.middleware';
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
+import { cleanAddressText, containsCoordinates } from '../locations/address-sanitizer.util';
 import { config } from '../../config';
 import { GuestService } from './guest.service';
 
@@ -100,8 +101,11 @@ router.post('/checkout/prepare', async (req: Request, res: Response, next: NextF
     if (!contact || !contact.fullName || !contact.phoneNumber) {
       throw new AppError('يرجى تقديم بيانات الاتصال الأساسية (الاسم الكامل ورقم الهاتف)', 400);
     }
-    if (!address || !address.city || !address.street) {
-      throw new AppError('يرجى تقديم تفاصيل عنوان التوصيل (المدينة والشارع)', 400);
+    if (!address || (!address.governorate && !address.city)) {
+      throw new AppError('يرجى تحديد المحافظة والمدينة في عنوان التوصيل', 400);
+    }
+    if (!address.street || containsCoordinates(address.street) || !cleanAddressText(address.street)) {
+      throw new AppError('يرجى إدخال اسم الشارع / المعلم البارز بدون إحداثيات', 400);
     }
 
     const result = await GuestService.prepareCheckout({

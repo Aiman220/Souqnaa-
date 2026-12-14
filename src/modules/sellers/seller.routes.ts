@@ -5,6 +5,7 @@ import { authenticate } from '../../middleware/auth.middleware';
 import { requireSeller } from '../../middleware/rbac.middleware';
 import { ResponseUtil } from '../../utils/response.util';
 import { supportedAreasService } from '../locations/supported-areas.service';
+import { cleanAddressText, containsCoordinates } from '../locations/address-sanitizer.util';
 import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
 import { AppError } from '../../middleware/error.middleware';
@@ -32,6 +33,7 @@ import { OrderInvoiceService } from '../../services/orders/order-invoice.service
 import { SellerOrderPrintService, PrintDocumentType, PrintFormat } from '../../services/orders/seller-order-print.service';
 import { remoteConfigService } from '../remote-config/remote-config.service';
 import { DigitalFulfillmentService, digitalFulfillmentService } from '../../services/digital/digital-fulfillment.service';
+import { isOtherCategoryRecord } from '../categories/category.routes';
 import { UrlSecurityUtil } from '../../utils/url-security.util';
 import { AnalyticsCacheService } from '../analytics/services/analytics-cache.service';
 import { SellerFinancialRiskService } from '../commission/seller-financial-risk.service';
@@ -736,6 +738,7 @@ router.post('/me/onboarding', async (req: Request, res: Response, next: NextFunc
       storeName,
       storeDescription,
       storeLogo,
+      governorate,
       city,
       district,
       street,
@@ -785,8 +788,17 @@ router.post('/me/onboarding', async (req: Request, res: Response, next: NextFunc
     }
 
     // 2. Store address
-    if (store && (street || city)) {
-      const cityRecord = await getOrCreateCity(city);
+    const onboardingCity = (city ?? governorate)?.toString().trim();
+    if (store && (street || onboardingCity)) {
+      if (street !== undefined && containsCoordinates(String(street))) {
+        throw new AppError(
+          'يرجى عدم إدخال الإحداثيات في حقل اسم الشارع / المعلم البارز',
+          400,
+          'COORDINATES_IN_STREET_NOT_ALLOWED'
+        );
+      }
+      const cleanedStreet = cleanAddressText(street);
+      const cityRecord = await getOrCreateCity(onboardingCity);
       const districtRecord = await getOrCreateDistrict(cityRecord.id, district);
 
       const existingAddress = await prisma.address.findFirst({
@@ -797,7 +809,7 @@ router.post('/me/onboarding', async (req: Request, res: Response, next: NextFunc
         await prisma.address.update({
           where: { id: existingAddress.id },
           data: {
-            street: street || existingAddress.street,
+            street: cleanedStreet || existingAddress.street,
             buildingNumber: buildingNumber ?? existingAddress.buildingNumber,
             cityId: cityRecord.id,
             districtId: districtRecord?.id ?? existingAddress.districtId,
@@ -812,7 +824,7 @@ router.post('/me/onboarding', async (req: Request, res: Response, next: NextFunc
             userId: req.user!.userId,
             recipientName: store.name,
             recipientPhone: seller.user.phone || '+967770000000',
-            street: street || 'الشارع الرئيسي',
+            street: cleanedStreet || 'الشارع الرئيسي',
             buildingNumber: buildingNumber || '1',
             cityId: cityRecord.id,
             districtId: districtRecord?.id ?? null,
@@ -996,7 +1008,14 @@ router.patch('/me/store', async (req: Request, res: Response, next: NextFunction
 
 async function getOrCreateCity(cityName?: string) {
   const isCityDiscoveryEnabled = await RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery');
-  const name = cityName?.trim() || 'صنعاء';
+  const name = cityName?.trim();
+  if (!name) {
+    throw new AppError(
+      'يرجى اختيار المحافظة',
+      400,
+      'GOVERNORATE_REQUIRED'
+    );
+  }
 
   if (isCityDiscoveryEnabled) {
     const match = supportedAreasService.matchSupportedArea(name);
@@ -1081,9 +1100,25 @@ router.patch('/me/store/address', async (req: Request, res: Response, next: Next
     const store = seller.stores[0];
     if (!store) throw new AppError('لا يوجد متجر مسجل', 404);
 
-    const { street, buildingNumber, latitude, longitude, city, district } = req.body;
+    const { street, buildingNumber, latitude, longitude, city, governorate, district } = req.body;
 
-    const cityRecord = await getOrCreateCity(city);
+    if (street !== undefined && containsCoordinates(String(street))) {
+      throw new AppError(
+        'يرجى عدم إدخال الإحداثيات في حقل اسم الشارع / المعلم البارز',
+        400,
+        'COORDINATES_IN_STREET_NOT_ALLOWED'
+      );
+    }
+    const cleanedStreet = street !== undefined ? cleanAddressText(street) : undefined;
+    if (street !== undefined && !cleanedStreet) {
+      throw new AppError(
+        'يرجى إدخال اسم الشارع / المعلم البارز',
+        400,
+        'STREET_REQUIRED'
+      );
+    }
+
+    const cityRecord = await getOrCreateCity(city ?? governorate);
     const cityId = cityRecord.id;
 
     const districtRecord = await getOrCreateDistrict(cityId, district);
@@ -1098,7 +1133,7 @@ router.patch('/me/store/address', async (req: Request, res: Response, next: Next
       address = await prisma.address.update({
         where: { id: existing.id },
         data: {
-          street: street ?? existing.street,
+          street: cleanedStreet ?? existing.street,
           buildingNumber: buildingNumber ?? existing.buildingNumber,
           cityId: cityId,
           districtId: districtId ?? existing.districtId,
@@ -1113,7 +1148,7 @@ router.patch('/me/store/address', async (req: Request, res: Response, next: Next
           userId: req.user!.userId,
           recipientName: store.name,
           recipientPhone: seller.user.phone || '+967770000000',
-          street: street || 'الشارع الرئيسي',
+          street: cleanedStreet || 'الشارع الرئيسي',
           buildingNumber: buildingNumber || '1',
           cityId: cityId,
           districtId: districtId,
@@ -1163,10 +1198,10 @@ router.get('/me/store/location', async (req: Request, res: Response, next: NextF
       longitude: storeData?.longitude ?? address?.longitude ?? null,
       hasLocation: !!((storeData?.latitude && storeData?.longitude) || (address?.latitude && address?.longitude)),
       locationUpdatedAt: storeData?.locationUpdatedAt ?? null,
-      city: address?.city?.nameAr || address?.city?.nameEn || 'صنعاء',
+      city: address?.city?.nameAr || address?.city?.nameEn || '',
       cityId: address?.cityId || '',
-      district: address?.district?.nameAr || address?.district?.nameEn || '',
-      street: address?.street || '',
+      district: cleanAddressText(address?.district?.nameAr || address?.district?.nameEn) || '',
+      street: cleanAddressText(address?.street) || '',
       buildingNumber: address?.buildingNumber || '',
       apartmentNumber: address?.apartmentNumber || '',
       floorNumber: address?.floorNumber || '',
@@ -1188,6 +1223,7 @@ router.put('/me/store/location', async (req: Request, res: Response, next: NextF
     const {
       latitude,
       longitude,
+      governorate,
       city,
       district,
       street,
@@ -1198,6 +1234,22 @@ router.put('/me/store/location', async (req: Request, res: Response, next: NextF
       recipientPhone,
       recipientName,
     } = req.body;
+
+    if (street !== undefined && containsCoordinates(String(street))) {
+      throw new AppError(
+        'يرجى عدم إدخال الإحداثيات في حقل اسم الشارع / المعلم البارز',
+        400,
+        'COORDINATES_IN_STREET_NOT_ALLOWED'
+      );
+    }
+    const cleanedStreet = street !== undefined ? cleanAddressText(street) : undefined;
+    if (street !== undefined && !cleanedStreet) {
+      throw new AppError(
+        'يرجى إدخال اسم الشارع / المعلم البارز',
+        400,
+        'STREET_REQUIRED'
+      );
+    }
 
     const lat = latitude !== undefined && latitude !== null ? parseFloat(String(latitude)) : null;
     const lng = longitude !== undefined && longitude !== null ? parseFloat(String(longitude)) : null;
@@ -1228,7 +1280,7 @@ router.put('/me/store/location', async (req: Request, res: Response, next: NextF
     });
 
     // Ensure valid City and Country record exists
-    const cityRecord = await getOrCreateCity(city);
+    const cityRecord = await getOrCreateCity(city ?? governorate);
     const targetCityId = cityRecord.id;
 
     // Ensure valid District record exists
@@ -1245,7 +1297,7 @@ router.put('/me/store/location', async (req: Request, res: Response, next: NextF
         data: {
           recipientName: recipientName || existingAddress.recipientName || store.name,
           recipientPhone: recipientPhone || existingAddress.recipientPhone || seller.user.phone || '+967770000000',
-          street: street !== undefined ? String(street) : existingAddress.street,
+          street: cleanedStreet ?? existingAddress.street,
           buildingNumber: buildingNumber !== undefined ? String(buildingNumber) : existingAddress.buildingNumber,
           apartmentNumber: apartmentNumber !== undefined ? String(apartmentNumber) : existingAddress.apartmentNumber,
           floorNumber: floorNumber !== undefined ? String(floorNumber) : existingAddress.floorNumber,
@@ -1262,7 +1314,7 @@ router.put('/me/store/location', async (req: Request, res: Response, next: NextF
           userId: req.user!.userId,
           recipientName: recipientName || store.name,
           recipientPhone: recipientPhone || seller.user.phone || '+967770000000',
-          street: street || 'الشارع الرئيسي',
+          street: cleanedStreet || 'الشارع الرئيسي',
           buildingNumber: buildingNumber || null,
           apartmentNumber: apartmentNumber || null,
           floorNumber: floorNumber || null,
@@ -1582,7 +1634,7 @@ async function createSellerProduct(userId: string, body: any) {
   let trimmedOtherProductType: string | null = null;
   if (targetCategoryId) {
     const selectedCat = await prisma.category.findUnique({ where: { id: targetCategoryId } });
-    if (selectedCat && (selectedCat.slug.startsWith('other-') || selectedCat.nameEn.toLowerCase() === 'other' || selectedCat.nameAr === 'أخرى')) {
+    if (isOtherCategoryRecord(selectedCat)) {
       if (!otherProductType || typeof otherProductType !== 'string' || otherProductType.trim().length < 2 || otherProductType.trim().length > 100) {
         throw new AppError('يرجى تحديد نوع المنتج عند اختيار قسم (أخرى) بين 2 و 100 حرف / Please specify product type (2-100 characters)', 400);
       }
@@ -1846,7 +1898,7 @@ async function updateSellerProduct(userId: string, productId: string, body: any)
   let trimmedOtherProductType: string | null | undefined = undefined;
   if (targetCat) {
     const selectedCat = await prisma.category.findUnique({ where: { id: targetCat } });
-    if (selectedCat && (selectedCat.slug.startsWith('other-') || selectedCat.nameEn.toLowerCase() === 'other' || selectedCat.nameAr === 'أخرى')) {
+    if (isOtherCategoryRecord(selectedCat)) {
       if (otherProductType !== undefined) {
         if (!otherProductType || typeof otherProductType !== 'string' || otherProductType.trim().length < 2 || otherProductType.trim().length > 100) {
           throw new AppError('يرجى تحديد نوع المنتج عند اختيار قسم (أخرى) بين 2 و 100 حرف / Please specify product type (2-100 characters)', 400);

@@ -107,13 +107,17 @@ export class AssociationRulesService {
 
   /**
    * Get Frequently Bought Together recommendations for a given product.
-   * Returns only products with recorded order co-purchases.
+   * Returns recorded order co-purchases first; when `options.allowFallback` is true
+   * (e.g. Home discovery rail), falls back strictly to complementary items from
+   * the same store or sibling subcategory under the same parent category.
    */
   async getFrequentlyBoughtTogether(
     productId: string,
-    limit = 5
+    limit = 5,
+    options?: { allowFallback?: boolean }
   ): Promise<any[]> {
-    const cacheKey = `recommendations:product:fbt:${productId}:${limit}:strict:v2`;
+    const allowFallback = options?.allowFallback ?? false;
+    const cacheKey = `recommendations:product:fbt:${productId}:${limit}:${allowFallback ? 'fb' : 'strict'}:v2`;
     const cached = await redisService.getJson<any[]>(cacheKey);
     if (cached && Array.isArray(cached) && cached.length > 0) {
       return cached;
@@ -152,7 +156,62 @@ export class AssociationRulesService {
       return results;
     }
 
-    return [];
+    if (!allowFallback) {
+      return [];
+    }
+
+    // Strict complementary fallback: same store or sibling subcategory under same parent
+    const target = await prisma.product.findUnique({
+      where: { id: productId },
+      select: { categoryId: true, storeId: true, category: { select: { parentId: true } } },
+    });
+
+    if (!target) return [];
+
+    const orFilters: any[] = [];
+    if (target.storeId) {
+      orFilters.push({ storeId: target.storeId });
+    }
+    if (target.category?.parentId) {
+      orFilters.push({
+        AND: [
+          { category: { parentId: target.category.parentId } },
+          { categoryId: { not: target.categoryId } },
+        ],
+      });
+    } else if (target.categoryId) {
+      orFilters.push({ categoryId: target.categoryId });
+    }
+
+    if (orFilters.length === 0) return [];
+
+    const fallbacks = await prisma.product.findMany({
+      where: {
+        ...activeWhere,
+        id: { not: productId },
+        OR: orFilters,
+      },
+      include: RECOMMENDATION_PRODUCT_INCLUDE,
+      orderBy: [{ soldCount: 'desc' }, { rating: 'desc' }],
+      take: limit * 2,
+    });
+
+    const results = fallbacks
+      .filter((f) => isProductAvailable(f))
+      .slice(0, limit)
+      .map((f) => ({
+        ...f,
+        fbtScore: 0.5,
+        isExactAssociation: false,
+        explanation: {
+          reason: 'Pairs well with this item',
+          reasonAr: 'مكمل مناسب لهذا المنتج',
+          sourceType: 'COMPLEMENTARY_FALLBACK',
+        },
+      }));
+
+    await redisService.setJson(cacheKey, results, 1800);
+    return results;
   }
 }
 

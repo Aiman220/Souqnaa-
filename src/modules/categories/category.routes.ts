@@ -8,6 +8,23 @@ import { AppError } from '../../middleware/error.middleware';
 import { invalidateHomeFeedCache } from '../home/home.routes';
 import { SocketService } from '../../services/websocket/socket.service';
 
+export function isOtherCategoryRecord(
+  cat?: { slug?: string | null; nameEn?: string | null; nameAr?: string | null } | null
+): boolean {
+  if (!cat) return false;
+  const slug = (cat.slug || '').trim().toLowerCase();
+  const nameEn = (cat.nameEn || '').trim().toLowerCase();
+  const nameAr = (cat.nameAr || '').trim();
+  return (
+    slug === 'other' ||
+    slug.startsWith('other-') ||
+    slug.endsWith('-other') ||
+    nameEn === 'other' ||
+    nameAr === 'أخرى' ||
+    nameAr === 'اخرى'
+  );
+}
+
 export async function broadcastCategoryUpdate(): Promise<void> {
   try {
     await invalidateHomeFeedCache();
@@ -92,88 +109,175 @@ router.get('/admin/other-submissions', authenticate, requireAdmin, async (req: R
     });
 
     // Group submissions by trimmed otherProductType and parent category for easy promotion
-    const groupedMap = new Map<string, { otherProductType: string; category: any; count: number; products: any[] }>();
-    for (const p of products) {
-      const typeKey = (p.otherProductType || '').trim().toLowerCase();
-      const parentId = p.category?.parentId || p.categoryId;
+    const validProducts = products.filter((p) => (p.otherProductType || '').trim().length > 0);
+    const groupedMap = new Map<
+      string,
+      {
+        otherProductType: string;
+        parentCategoryId: string;
+        parentCategoryNameAr: string;
+        parentCategoryNameEn: string;
+        category: any;
+        count: number;
+        products: any[];
+        sampleProducts: any[];
+      }
+    >();
+    for (const p of validProducts) {
+      const trimmedType = (p.otherProductType || '').trim();
+      const typeKey = trimmedType.toLowerCase();
+      const parentCategory = p.category?.parent || p.category;
+      const parentId = parentCategory?.id || p.categoryId;
       const groupKey = `${parentId}::${typeKey}`;
 
       if (!groupedMap.has(groupKey)) {
+        const samples: any[] = [];
         groupedMap.set(groupKey, {
-          otherProductType: p.otherProductType || '',
-          category: p.category?.parent || p.category,
+          otherProductType: trimmedType,
+          parentCategoryId: parentId,
+          parentCategoryNameAr: parentCategory?.nameAr || '',
+          parentCategoryNameEn: parentCategory?.nameEn || '',
+          category: parentCategory,
           count: 0,
-          products: [],
+          products: samples,
+          sampleProducts: samples,
         });
       }
       const entry = groupedMap.get(groupKey)!;
       entry.count++;
-      if (entry.products.length < 5) {
-        entry.products.push({ id: p.id, nameAr: p.nameAr, nameEn: p.nameEn, storeName: p.store?.name });
+      if (entry.sampleProducts.length < 5) {
+        entry.sampleProducts.push({
+          id: p.id,
+          nameAr: p.nameAr,
+          nameEn: p.nameEn,
+          storeName: p.store?.name,
+        });
       }
     }
 
     ResponseUtil.success(res, {
-      totalSubmissions: products.length,
+      totalSubmissions: validProducts.length,
       groupedSubmissions: Array.from(groupedMap.values()),
-      submissions: products,
+      submissions: validProducts,
     });
   } catch (error) {
     next(error);
   }
 });
 
-// Admin promote an "Other" entry into an official subcategory and migrate products
+// Admin promote an "Other" entry into an official subcategory (or root category) and migrate products
 router.post('/admin/promote-other', authenticate, requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { parentId, otherProductType, nameAr, nameEn, slug, icon } = req.body;
-    if (!parentId || !otherProductType || !nameAr || !nameEn) {
+    const {
+      parentId,
+      parentCategoryId,
+      sourceParentId,
+      otherProductType,
+      nameAr,
+      nameEn,
+      slug,
+      icon,
+    } = req.body;
+
+    const normalizedType = String(otherProductType || '').trim();
+    const trimmedNameAr = String(nameAr || '').trim();
+    const trimmedNameEn = String(nameEn || '').trim();
+    const rawTargetParentId = parentId !== undefined ? parentId : parentCategoryId;
+
+    if (rawTargetParentId === undefined || !normalizedType || !trimmedNameAr || !trimmedNameEn) {
       throw new AppError('يرجى تقديم جميع البيانات المطلوبة لترقية نوع المنتج', 400);
     }
 
-    const parent = await prisma.category.findUnique({ where: { id: parentId } });
-    if (!parent) throw new AppError('القسم الرئيسي غير موجود', 404);
+    const finalParentId =
+      rawTargetParentId === null || String(rawTargetParentId).trim() === ''
+        ? null
+        : String(rawTargetParentId).trim();
 
-    const generatedSlug = slug || nameEn.toLowerCase().replace(/[\s\W-]+/g, '-');
-    const existingSlug = await prisma.category.findUnique({ where: { slug: generatedSlug } });
-    if (existingSlug) throw new AppError('الرابط الفريد (Slug) مستخدم بالفعل', 400);
+    if (finalParentId) {
+      const parent = await prisma.category.findUnique({ where: { id: finalParentId } });
+      if (!parent) throw new AppError('القسم الرئيسي غير موجود', 404);
+    }
+
+    const explicitSlug = slug
+      ? String(slug)
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+      : '';
+
+    let generatedSlug: string;
+    if (explicitSlug) {
+      const existingSlug = await prisma.category.findUnique({ where: { slug: explicitSlug } });
+      if (existingSlug) throw new AppError('الرابط الفريد (Slug) مستخدم بالفعل', 400);
+      generatedSlug = explicitSlug;
+    } else {
+      const baseSlug = trimmedNameEn
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      const candidate = baseSlug || `subcat-${Date.now().toString(36)}`;
+      const existingSlug = await prisma.category.findUnique({ where: { slug: candidate } });
+      generatedSlug = existingSlug ? `${candidate}-${Date.now().toString(36).slice(-4)}` : candidate;
+    }
+
+    const effectiveSourceParentId =
+      sourceParentId !== undefined
+        ? (sourceParentId ? String(sourceParentId).trim() : null)
+        : finalParentId;
 
     const result = await prisma.$transaction(async (tx) => {
-      // 1. Create official subcategory
+      // 1. Create official category / subcategory
       const newSubcategory = await tx.category.create({
         data: {
-          nameAr,
-          nameEn,
+          nameAr: trimmedNameAr,
+          nameEn: trimmedNameEn,
           slug: generatedSlug,
           icon: icon || 'category_rounded',
-          parentId,
+          parentId: finalParentId,
           sortOrder: 50,
           isActive: true,
         },
       });
 
-      // 2. Reassign products matching this otherProductType under this parent
-      const updateResult = await tx.product.updateMany({
+      // 2. Reassign products matching this otherProductType (trimmed, case-insensitive) and clear otherProductType
+      const candidateProducts = await tx.product.findMany({
         where: {
-          otherProductType: {
-            equals: String(otherProductType).trim(),
-            mode: 'insensitive',
-          },
-          OR: [
-            { categoryId: parentId },
-            { category: { parentId } },
-          ],
+          otherProductType: { not: null },
+          ...(effectiveSourceParentId
+            ? {
+                OR: [
+                  { categoryId: effectiveSourceParentId },
+                  { category: { parentId: effectiveSourceParentId } },
+                ],
+              }
+            : {}),
         },
-        data: {
-          categoryId: newSubcategory.id,
-        },
+        select: { id: true, otherProductType: true },
       });
 
-      return { newSubcategory, migratedProductsCount: updateResult.count };
+      const normalizedLower = normalizedType.toLowerCase();
+      const matchingIds = candidateProducts
+        .filter((p) => (p.otherProductType || '').trim().toLowerCase() === normalizedLower)
+        .map((p) => p.id);
+
+      let migratedProductsCount = 0;
+      if (matchingIds.length > 0) {
+        const updateResult = await tx.product.updateMany({
+          where: { id: { in: matchingIds } },
+          data: {
+            categoryId: newSubcategory.id,
+            otherProductType: null,
+          },
+        });
+        migratedProductsCount = updateResult.count;
+      }
+
+      return { newSubcategory, migratedProductsCount };
     });
 
     await broadcastCategoryUpdate();
-    ResponseUtil.created(res, result, 'تم ترقية نوع المنتج إلى قسم فرعي رسمي بنجاح وتحديث المنتجات المرتبطة');
+    ResponseUtil.created(res, result, 'تم ترقية نوع المنتج إلى قسم رسمي بنجاح وتحديث المنتجات المرتبطة');
   } catch (error) {
     next(error);
   }
@@ -182,29 +286,56 @@ router.post('/admin/promote-other', authenticate, requireAdmin, async (req: Requ
 // Admin reclassify products with a specific "Other" type to an existing category
 router.post('/admin/reclassify-other', authenticate, requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { targetCategoryId, otherProductType, parentId } = req.body;
-    if (!targetCategoryId || !otherProductType) {
+    const { targetCategoryId, otherProductType, parentId, parentCategoryId } = req.body;
+    const normalizedType = String(otherProductType || '').trim();
+    if (!targetCategoryId || !normalizedType) {
       throw new AppError('يرجى تحديد التصنيف المستهدف ونوع المنتج', 400);
     }
 
-    const target = await prisma.category.findUnique({ where: { id: targetCategoryId } });
+    const target = await prisma.category.findUnique({ where: { id: String(targetCategoryId) } });
     if (!target) throw new AppError('التصنيف المستهدف غير موجود', 404);
 
-    const updateResult = await prisma.product.updateMany({
+    const effectiveParentId =
+      parentId !== undefined ? parentId : parentCategoryId;
+    const trimmedParentId =
+      effectiveParentId && String(effectiveParentId).trim() !== ''
+        ? String(effectiveParentId).trim()
+        : null;
+
+    const candidateProducts = await prisma.product.findMany({
       where: {
-        otherProductType: {
-          equals: String(otherProductType).trim(),
-          mode: 'insensitive',
-        },
-        ...(parentId ? { OR: [{ categoryId: parentId }, { category: { parentId } }] } : {}),
+        otherProductType: { not: null },
+        ...(trimmedParentId
+          ? {
+              OR: [
+                { categoryId: trimmedParentId },
+                { category: { parentId: trimmedParentId } },
+              ],
+            }
+          : {}),
       },
-      data: {
-        categoryId: target.id,
-      },
+      select: { id: true, otherProductType: true },
     });
 
+    const normalizedLower = normalizedType.toLowerCase();
+    const matchingIds = candidateProducts
+      .filter((p) => (p.otherProductType || '').trim().toLowerCase() === normalizedLower)
+      .map((p) => p.id);
+
+    let migratedProductsCount = 0;
+    if (matchingIds.length > 0) {
+      const updateResult = await prisma.product.updateMany({
+        where: { id: { in: matchingIds } },
+        data: {
+          categoryId: target.id,
+          ...(isOtherCategoryRecord(target) ? {} : { otherProductType: null }),
+        },
+      });
+      migratedProductsCount = updateResult.count;
+    }
+
     await broadcastCategoryUpdate();
-    ResponseUtil.success(res, { migratedProductsCount: updateResult.count }, 'تم إعادة تصنيف المنتجات بنجاح');
+    ResponseUtil.success(res, { migratedProductsCount }, 'تم إعادة تصنيف المنتجات بنجاح');
   } catch (error) {
     next(error);
   }
