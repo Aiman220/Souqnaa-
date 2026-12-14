@@ -135,7 +135,6 @@ async function runTests() {
     console.log('\n5. Desktop Offline Truthfulness & SocketService:');
     const desktopOfflineRes = await desktopNotificationProvider.send({
       recipientId: '__offline_admin_test__',
-      channel: NotificationChannel.DESKTOP,
       content: {
         titleAr: 'اختبار',
         titleEn: 'Test',

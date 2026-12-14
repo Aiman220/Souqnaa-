@@ -12,6 +12,7 @@ import {
   AdminNotificationRouterService,
   adminNotificationRouter,
 } from '../src/modules/notifications/services/admin-notification-router.service';
+import { prisma } from '../src/database/prisma';
 import { fcmPushProvider } from '../src/modules/notifications/providers/push.provider';
 import { notificationDigestService } from '../src/modules/notifications/services/notification-digest.service';
 
@@ -176,6 +177,9 @@ async function runFatigueTests() {
   // ── 4. Admin Preferences & Quiet Hours Evaluation ────────────────────────
   console.log('\n4. Admin Preferences, Quiet Hours & Temporary Mute:');
   const adminId = 'admin_tester_fatigue_1';
+  await prisma.systemSetting.deleteMany({
+    where: { key: `admin.notif_prefs.${adminId}` },
+  }).catch(() => {});
   const defaultPrefs = await notificationPreferenceService.getAdminPreferences(adminId);
   assert(
     defaultPrefs.p2DigestIntervalMinutes === 30,
@@ -234,6 +238,12 @@ async function runFatigueTests() {
     isStillMuted === false,
     'Admin notifications unmuted successfully',
   );
+  await prisma.systemSetting.deleteMany({
+    where: { key: `admin.notif_prefs.${adminId}` },
+  }).catch(() => {});
+  await prisma.notificationAuditLog.deleteMany({
+    where: { adminId },
+  }).catch(() => {});
 
   // ── 5. Routine Digest Aggregator Service ─────────────────────────────────
   console.log('\n5. Routine Digest Aggregator (30-Minute Summary Engine):');
