@@ -5460,6 +5460,14 @@ router.get('/sellers-financial-risk', requirePermission('seller_financial_risk:v
         stores: { select: { id: true, name: true, logo: true } },
         user: { select: { firstName: true, lastName: true, phone: true, email: true } },
         balance: true,
+        riskProfile: {
+          select: {
+            riskTier: true,
+            riskScore: true,
+            reservePercentage: true,
+            totalReservedBalance: true,
+          },
+        },
         outstandings: {
           orderBy: { createdAt: 'desc' },
         },
@@ -5474,9 +5482,15 @@ router.get('/sellers-financial-risk', requirePermission('seller_financial_risk:v
               select: {
                 orderNumber: true,
                 createdAt: true,
+                payment: {
+                  select: {
+                    method: true,
+                  },
+                },
               },
             },
           },
+          orderBy: { createdAt: 'desc' },
         },
       },
       orderBy: { createdAt: 'desc' },
@@ -5485,11 +5499,15 @@ router.get('/sellers-financial-risk', requirePermission('seller_financial_risk:v
     const thresholds = await SellerFinancialRiskService.getRiskThresholds();
     const result = sellers.map((s: any) => {
       const openOutstandings = s.outstandings.filter((o: any) => o.status === 'OPEN' || o.status === 'PARTIALLY_PAID');
-      const outstandingSum = openOutstandings.reduce((sum: number, o: any) => sum + o.remainingAmount, 0);
-      const totalSales = s.sellerOrders.reduce((sum: number, so: any) => sum + (so.subtotal || 0), 0);
-      const totalCommission = s.sellerOrders.reduce((sum: number, so: any) => sum + (so.commissionAmount || 0), 0);
-      const totalPayout = s.sellerOrders.reduce((sum: number, so: any) => sum + (so.sellerPayout || 0), 0);
+      const outstandingSum = openOutstandings.reduce((sum: number, o: any) => TaxMath.add(sum, o.remainingAmount || 0), 0);
+      const totalSales = s.sellerOrders.reduce((sum: number, so: any) => TaxMath.add(sum, so.subtotal || 0), 0);
+      const totalCommission = s.sellerOrders.reduce((sum: number, so: any) => TaxMath.add(sum, so.commissionAmount || 0), 0);
+      const totalPayout = s.sellerOrders.reduce((sum: number, so: any) => TaxMath.add(sum, so.sellerPayout || 0), 0);
       const storeName = s.stores[0]?.name || (s.user ? `${s.user.firstName || ''} ${s.user.lastName || ''}`.trim() : '') || 'متجر سوقنا';
+      const reservePercentage =
+        s.riskProfile?.reservePercentage !== null && s.riskProfile?.reservePercentage !== undefined
+          ? TaxMath.toNumber(s.riskProfile.reservePercentage, 8)
+          : thresholds.baseReservePercentage;
 
       return {
         id: s.id,
@@ -5500,7 +5518,14 @@ router.get('/sellers-financial-risk', requirePermission('seller_financial_risk:v
         phone: s.user?.phone || 'غير مسجل',
         email: s.user?.email,
         status: s.status,
-        commissionRate: s.commissionRate !== null && s.commissionRate !== undefined ? s.commissionRate : 0.10,
+        commissionRate:
+          s.commissionRate !== null && s.commissionRate !== undefined
+            ? TaxMath.toNumber(s.commissionRate, 8)
+            : null,
+        reservePercentage,
+        totalReservedBalance: TaxMath.toNumber(s.riskProfile?.totalReservedBalance ?? 0),
+        riskTier: s.riskProfile?.riskTier || null,
+        riskScore: s.riskProfile?.riskScore ?? null,
         totalSales,
         totalCommission,
         totalPayout,
@@ -5509,19 +5534,19 @@ router.get('/sellers-financial-risk', requirePermission('seller_financial_risk:v
         isFinanciallyRestricted: s.isFinanciallyRestricted,
         financialRestrictionLevel: s.financialRestrictionLevel || 'NORMAL',
         financialRestrictionReason: s.financialRestrictionReason,
-        availableBalance: s.balance?.availableBalance || 0,
-        pendingBalance: s.balance?.pendingBalance || 0,
+        availableBalance: TaxMath.toNumber(s.balance?.availableBalance ?? 0),
+        pendingBalance: TaxMath.toNumber(s.balance?.pendingBalance ?? 0),
         outstandingCommission: outstandingSum,
-        amountNeededToUnblock: Math.max(0, outstandingSum - thresholds.unblockThreshold),
+        amountNeededToUnblock: Math.max(0, TaxMath.subtract(outstandingSum, thresholds.unblockThreshold)),
         openOutstandingsCount: openOutstandings.length,
         allOutstandingsCount: s.outstandings.length,
         allOutstandings: s.outstandings.map((o: any) => ({
           id: o.id,
           sourceType: o.sourceType,
           sourceReference: o.sourceReference,
-          amount: o.amount,
-          paidAmount: o.paidAmount,
-          remainingAmount: o.remainingAmount,
+          amount: TaxMath.toNumber(o.amount),
+          paidAmount: TaxMath.toNumber(o.paidAmount),
+          remainingAmount: TaxMath.toNumber(o.remainingAmount),
           currency: o.currency,
           status: o.status,
           warningLevel: o.warningLevel,
@@ -5530,10 +5555,10 @@ router.get('/sellers-financial-risk', requirePermission('seller_financial_risk:v
         recentOrders: s.sellerOrders.slice(0, 15).map((so: any) => ({
           id: so.id,
           orderNumber: so.order?.orderNumber || '—',
-          subtotal: so.subtotal || 0,
-          commissionAmount: so.commissionAmount || 0,
-          sellerPayout: so.sellerPayout || 0,
-          paymentMethod: so.order?.paymentMethod || 'COD',
+          subtotal: TaxMath.toNumber(so.subtotal || 0),
+          commissionAmount: TaxMath.toNumber(so.commissionAmount || 0),
+          sellerPayout: TaxMath.toNumber(so.sellerPayout || 0),
+          paymentMethod: so.order?.payment?.method || '—',
           status: so.status,
           createdAt: so.order?.createdAt,
         })),

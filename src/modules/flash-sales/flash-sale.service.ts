@@ -1247,26 +1247,41 @@ export class FlashSaleService {
       where: { sellerId },
     });
 
-    const totalAllocated = items.reduce((sum, i) => sum + i.allocatedStock, 0);
-    const totalSold = items.reduce((sum, i) => sum + i.soldStock, 0);
+    const approvedItems = items.filter(
+      (i) =>
+        i.status !== FlashSaleItemStatus.PENDING &&
+        i.status !== FlashSaleItemStatus.REJECTED
+    );
+    const activeItemsCount = approvedItems.filter(
+      (i) => i.status === FlashSaleItemStatus.ACTIVE
+    ).length;
+    const totalAllocated = approvedItems.reduce((sum, i) => sum + i.allocatedStock, 0);
+    const totalReserved = approvedItems.reduce((sum, i) => sum + i.reservedStock, 0);
+    const totalSold = approvedItems.reduce((sum, i) => sum + i.soldStock, 0);
     const totalRevenue = TaxMath.toNumber(
-      TaxMath.sumExact(items.map((i) => TaxMath.multiplyExact(i.soldStock, i.flashSalePrice)))
+      TaxMath.sumExact(approvedItems.map((i) => TaxMath.multiplyExact(i.soldStock, i.flashSalePrice)))
     );
     const sellThrough = totalAllocated > 0 ? Math.round((totalSold / totalAllocated) * 100) : 0;
 
     return {
       totalSubmissions: submissions.length,
-      approvedProducts: items.length,
+      approvedProducts: approvedItems.length,
+      activeItemsCount,
       totalAllocatedStock: totalAllocated,
+      totalReservedStock: totalReserved,
+      totalReservations: totalReserved,
       totalSoldUnits: totalSold,
+      totalUnitsSold: totalSold,
       totalRevenue,
       sellThroughRate: sellThrough,
-      campaigns: items.map((i) => ({
+      campaigns: approvedItems.map((i) => ({
         campaignId: i.campaignId,
         campaignName: i.campaign.name,
         campaignStatus: i.campaign.status,
         productName: i.product.nameAr,
         flashSalePrice: TaxMath.toNumber(i.flashSalePrice),
+        allocatedStock: i.allocatedStock,
+        reservedStock: i.reservedStock,
         soldStock: i.soldStock,
         remainingStock: i.remainingStock,
         revenue: TaxMath.multiply(i.soldStock, i.flashSalePrice),

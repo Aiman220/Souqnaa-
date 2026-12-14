@@ -209,6 +209,8 @@ export interface SellerFinancialStanding {
     paymentMethod?: string | null;
     paymentReference?: string | null;
     proofImageUrl?: string | null;
+    adminNote?: string | null;
+    rejectionReason?: string | null;
     createdAt: Date;
     settledAt?: Date | null;
   }>;
@@ -929,6 +931,11 @@ export class SellerFinancialRiskService {
               select: {
                 orderNumber: true,
                 createdAt: true,
+                payment: {
+                  select: {
+                    method: true,
+                  },
+                },
               },
             },
           },
@@ -1385,7 +1392,7 @@ export class SellerFinancialRiskService {
         subtotal: TaxMath.toNumber(so.subtotal || 0),
         commissionAmount: TaxMath.toNumber(so.commissionAmount || 0),
         sellerPayout: TaxMath.toNumber(so.sellerPayout || 0),
-        paymentMethod: so.order?.paymentMethod || 'COD',
+        paymentMethod: so.order?.payment?.method || '—',
         status: so.status,
         createdAt: so.order?.createdAt,
       })),
@@ -1431,6 +1438,8 @@ export class SellerFinancialRiskService {
         paymentMethod: o.paymentMethod,
         paymentReference: o.paymentReference,
         proofImageUrl: o.proofImageUrl,
+        adminNote: o.adminNote,
+        rejectionReason: o.rejectionReason,
         createdAt: o.createdAt,
         settledAt: o.settledAt,
       })),

@@ -8,7 +8,11 @@ import { parseNonNegativeMoney } from '../../utils/non-negative-money.util';
 import { flashSaleService } from './flash-sale.service';
 import { campaignNotificationService } from '../promotions/services/campaign-notification.service';
 import { SocketService } from '../../services/websocket/socket.service';
-import { FlashSaleStatus, FlashSaleSubmissionStatus } from '@prisma/client';
+import {
+  FlashSaleItemStatus,
+  FlashSaleStatus,
+  FlashSaleSubmissionStatus,
+} from '@prisma/client';
 
 const router = Router();
 router.use(authenticate, requireSeller);
@@ -44,7 +48,21 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
           where: { sellerId },
           include: { product: { select: { id: true, nameAr: true, nameEn: true, price: true } } },
         },
-        _count: { select: { items: true } },
+        _count: {
+          select: {
+            items: {
+              where: {
+                status: {
+                  notIn: [
+                    FlashSaleItemStatus.PENDING,
+                    FlashSaleItemStatus.REJECTED,
+                  ],
+                },
+              },
+            },
+            submissions: { where: { sellerId } },
+          },
+        },
         notificationEvents: {
           where: { recipients: { some: { sellerId } } },
           select: { id: true },
@@ -132,6 +150,21 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
         submissions: {
           where: { sellerId },
           include: { product: true, variant: true },
+        },
+        _count: {
+          select: {
+            items: {
+              where: {
+                status: {
+                  notIn: [
+                    FlashSaleItemStatus.PENDING,
+                    FlashSaleItemStatus.REJECTED,
+                  ],
+                },
+              },
+            },
+            submissions: { where: { sellerId } },
+          },
         },
       },
     });
