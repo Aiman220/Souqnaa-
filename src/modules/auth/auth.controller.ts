@@ -426,8 +426,15 @@ export class AuthController {
     try {
       const { target, code, type } = req.body;
       const locale = (req.headers['accept-language']?.includes('en') ? 'en' : 'ar') as 'ar' | 'en';
-      await otpService.verifyOtp(target, code, type, locale);
-      ResponseUtil.success(res, { verified: true }, locale === 'ar' ? 'تم التحقق من الرمز بنجاح' : 'OTP verified successfully');
+      const result = await otpService.verifyOtpChallenge(target, code, type, locale);
+      ResponseUtil.success(
+        res,
+        {
+          verified: result.verified,
+          ...(result.resetToken ? { resetToken: result.resetToken } : {}),
+        },
+        locale === 'ar' ? 'تم التحقق من الرمز بنجاح' : 'OTP verified successfully'
+      );
     } catch (error) {
       next(error);
     }
@@ -437,8 +444,25 @@ export class AuthController {
     try {
       const { email } = req.body;
       const locale = (req.headers['accept-language']?.includes('en') ? 'en' : 'ar') as 'ar' | 'en';
-      await otpService.sendPasswordResetOtp(email, locale);
-      ResponseUtil.success(res, null, 'If this email exists, password reset instructions have been sent.');
+      const correlationId = (req.headers['x-correlation-id'] || req.headers['x-request-id'] || (req as any).requestId) as string | undefined;
+      const idempotencyKey = (req.headers['x-idempotency-key'] || req.headers['idempotency-key']) as string | undefined;
+      const requestIp = req.ip || req.socket?.remoteAddress;
+      const result = await otpService.sendPasswordResetOtp(email, locale, {
+        correlationId,
+        requestIp,
+        idempotencyKey,
+      });
+      ResponseUtil.success(
+        res,
+        {
+          sent: result.sent,
+          cooldownSeconds: result.cooldownSeconds,
+          expiresInSeconds: result.expiresInSeconds,
+        },
+        locale === 'ar'
+          ? 'إذا كان هذا البريد الإلكتروني مسجلاً لدينا، فقد تم إرسال رمز إعادة تعيين كلمة المرور إليه.'
+          : 'If this email exists, password reset instructions have been sent.'
+      );
     } catch (error) {
       next(error);
     }
@@ -446,58 +470,51 @@ export class AuthController {
 
   static async resetPassword(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const { email, code, newPassword } = req.body;
-      const cleanEmail = email.toLowerCase().trim();
-      const attemptsKey = `pwd_reset_attempts:${cleanEmail}`;
-      const MAX_ATTEMPTS = 5;
+      const { email, code, resetToken, newPassword } = req.body;
+      const cleanEmail = String(email || '').toLowerCase().trim();
+      const locale = (req.headers['accept-language']?.includes('en') ? 'en' : 'ar') as 'ar' | 'en';
 
-      const attempts = parseInt((await redis.get(attemptsKey)) || '0', 10);
-      if (attempts >= MAX_ATTEMPTS) {
-        await redis.del(`pwd_reset:${cleanEmail}`);
-        throw new AppError('تم تجاوز الحد الأقصى لمحاولات إعادة ضبط كلمة المرور. يرجى طلب رمز جديد.', 429, 'RESET_ATTEMPTS_EXCEEDED');
-      }
+      await otpService.consumePasswordResetAuthorization(cleanEmail, { code, resetToken }, locale);
 
-      const storedRaw = await redis.get(`pwd_reset:${cleanEmail}`);
-      const isHashedMatch = await otpService.verifyPasswordResetOtp(cleanEmail, code);
-      const isLegacyPlainMatch = Boolean(storedRaw && !storedRaw.startsWith('{') && storedRaw === code);
-
-      if (!storedRaw || (!isHashedMatch && !isLegacyPlainMatch)) {
-        const currentAttempts = await redis.incr(attemptsKey);
-        if (currentAttempts === 1) {
-          await redis.expire(attemptsKey, 900);
-        }
-        if (currentAttempts >= MAX_ATTEMPTS) {
-          await redis.del(`pwd_reset:${cleanEmail}`);
-          throw new AppError('تم تجاوز الحد الأقصى للمحاولات وتم إبطال الرمز. يرجى طلب رمز جديد.', 429, 'RESET_ATTEMPTS_EXCEEDED');
-        }
-        const remaining = MAX_ATTEMPTS - currentAttempts;
-        throw new AppError(`رمز التحقق غير صحيح. المحاولات المتبقية: ${remaining}`, 400, 'INVALID_RESET_CODE');
+      const user = await prisma.user.findUnique({
+        where: { email: cleanEmail },
+        select: { id: true },
+      });
+      if (!user) {
+        throw new AppError(
+          locale === 'ar'
+            ? 'تعذر العثور على الحساب المطلوب.'
+            : 'Account not found.',
+          404,
+          'ACCOUNT_NOT_FOUND'
+        );
       }
 
       const passwordHash = await bcrypt.hash(newPassword, 10);
-      const updatedUser = await prisma.user.update({
-        where: { email: cleanEmail },
+      await prisma.user.update({
+        where: { id: user.id },
         data: { passwordHash },
-        select: { id: true },
       });
 
-      // Clear reset state and revoke the authoritative access session and refresh token.
-      await redis.del(`pwd_reset:${cleanEmail}`);
-      await redis.del(attemptsKey);
-      if (updatedUser?.id) {
-        await Promise.all([
-          redis.del(`active_session:${updatedUser.id}`),
-          redis.del(`refresh:${updatedUser.id}`),
-        ]);
-        try {
-          const { SocketService } = await import('../../services/websocket/socket.service');
-          SocketService.get()?.disconnectUser(updatedUser.id);
-        } catch {
-          // The deleted authoritative session still blocks future authenticated requests.
-        }
+      // Revoke the authoritative access session and refresh token.
+      await Promise.all([
+        redis.deleteAuthoritative(`active_session:${user.id}`),
+        redis.deleteAuthoritative(`refresh:${user.id}`),
+      ]);
+      try {
+        const { SocketService } = await import('../../services/websocket/socket.service');
+        SocketService.get()?.disconnectUser(user.id);
+      } catch {
+        // The deleted authoritative session still blocks future authenticated requests.
       }
 
-      ResponseUtil.success(res, null, 'Password updated successfully. You can now login.');
+      ResponseUtil.success(
+        res,
+        { reset: true },
+        locale === 'ar'
+          ? 'تم تحديث كلمة المرور بنجاح. يمكنك الآن تسجيل الدخول.'
+          : 'Password updated successfully. You can now login.'
+      );
     } catch (error) {
       next(error);
     }
@@ -588,10 +605,10 @@ export class AuthController {
             throw new AppError('البريد الإلكتروني مسجل مسبقاً بحساب آخر', 409);
           }
           dataToUpdate.email = cleanEmail;
-          const isOtpVerified = await redis.get(`otp_verified:${cleanEmail}`);
+          const isOtpVerified = await redis.getAuthoritative(`otp_verified:${cleanEmail}`);
           if (isOtpVerified === '1') {
             dataToUpdate.isVerified = true;
-            await redis.del(`otp_verified:${cleanEmail}`);
+            await redis.deleteAuthoritative(`otp_verified:${cleanEmail}`);
           } else {
             dataToUpdate.isVerified = false;
           }
@@ -607,10 +624,10 @@ export class AuthController {
             throw new AppError('رقم الهاتف غير صالح', 400);
           }
           const currentUser = await prisma.user.findUnique({ where: { id: userId } });
-          const isPhoneOtpVerified = await redis.get(`otp_verified:${cleanPhone}`);
+          const isPhoneOtpVerified = await redis.getAuthoritative(`otp_verified:${cleanPhone}`);
           if (isPhoneOtpVerified === '1') {
-            await redis.del(`otp_verified:${cleanPhone}`);
-            await redis.set(`phone_verified:${cleanPhone}`, '1', 31536000);
+            await redis.deleteAuthoritative(`otp_verified:${cleanPhone}`);
+            await redis.setAuthoritative(`phone_verified:${cleanPhone}`, '1', 31536000);
           }
           if (cleanPhone !== currentUser?.phone) {
             const existingPhone = await prisma.user.findFirst({

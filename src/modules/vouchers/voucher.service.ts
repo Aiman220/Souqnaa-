@@ -265,6 +265,7 @@ export class VoucherService {
         status: 'ACTIVE',
         startAt: { lte: now },
         endAt: { gt: now },
+        isClaimable: true,
         OR: [
           { scopeType: 'PLATFORM' },
           { scopeType: 'CART' },
@@ -309,6 +310,7 @@ export class VoucherService {
     const vouchers = await prisma.voucher.findMany({
       where: {
         status: 'ACTIVE',
+        isClaimable: true,
         OR: [
           { sellerId: effectiveSellerId },
           { ownerId: effectiveSellerId },

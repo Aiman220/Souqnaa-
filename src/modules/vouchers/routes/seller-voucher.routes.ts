@@ -1,6 +1,8 @@
 import { Router, Request, Response, NextFunction } from 'express';
+import { VoucherStatus } from '@prisma/client';
 import { prisma } from '../../../database/prisma';
 import { redis } from '../../../database/redis';
+import { config } from '../../../config';
 import { authenticate } from '../../../middleware/auth.middleware';
 import { requireSeller } from '../../../middleware/rbac.middleware';
 import { ResponseUtil } from '../../../utils/response.util';
@@ -11,6 +13,40 @@ import { TaxMath } from '../../tax/tax.math';
 import { randomUUID } from 'crypto';
 import { notificationDispatcher } from '../../notifications/services/notification-dispatcher';
 import { NotificationCategory, NotificationPriority, AppType } from '../../notifications/notification.types';
+
+const ALLOWED_SELLER_SCOPES = new Set(['SELLER', 'STORE', 'PRODUCT', 'CATEGORY', 'PRODUCT_SET']);
+const ALLOWED_STATUS_VALUES = new Set<string>(Object.values(VoucherStatus));
+
+function formatCurrencyLabel(currency?: string | null): string {
+  const code = (currency || config.marketplace.currency || 'YER').toUpperCase();
+  if (code === 'YER') return 'ر.ي';
+  if (code === 'SAR') return 'ر.س';
+  if (code === 'USD') return 'USD';
+  return code;
+}
+
+function parseOptionalPositiveInt(raw: unknown, fieldLabel: string): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const parsed = typeof raw === 'number' ? raw : parseInt(String(raw), 10);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new AppError(`${fieldLabel} يجب أن يكون عدداً صحيحاً أكبر من صفر`, 400);
+  }
+  return parsed;
+}
+
+function parseOptionalNonNegativeNumber(raw: unknown, fieldLabel: string): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  let value: number;
+  try {
+    value = TaxMath.toNumber(String(raw));
+  } catch {
+    value = NaN;
+  }
+  if (Number.isNaN(value) || value < 0) {
+    throw new AppError(`${fieldLabel} يجب أن يكون رقماً صحيحاً أو عشرياً غير سالب`, 400);
+  }
+  return value;
+}
 
 const router = Router();
 router.use(authenticate, requireSeller);
@@ -31,15 +67,10 @@ async function invalidateStorefrontCache(sellerId: string) {
 }
 
 async function getSellerId(userId: string): Promise<string> {
-  let seller = await prisma.seller.findUnique({
+  const seller = await prisma.seller.findUnique({
     where: { userId },
     select: { id: true },
   });
-  if (!seller) {
-    seller = await prisma.seller.findFirst({
-      select: { id: true },
-    });
-  }
   if (!seller) {
     throw new AppError('لم يتم العثور على حساب بائع مرتبط', 403);
   }
@@ -61,12 +92,51 @@ router.get('/analytics/summary', async (req: Request, res: Response, next: NextF
 router.get('/', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sellerId = await getSellerId(req.user!.userId);
-    const status = req.query.status as string | undefined;
+    const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : undefined;
+    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const now = new Date();
 
-    const where: any = {
-      OR: [{ sellerId }, { ownerId: sellerId }],
-    };
-    if (status && status !== 'ALL') where.status = status;
+    const andConditions: any[] = [
+      { OR: [{ sellerId }, { ownerId: sellerId }] },
+    ];
+
+    if (rawStatus && rawStatus !== 'ALL') {
+      if (rawStatus === 'ACTIVE') {
+        andConditions.push({
+          status: VoucherStatus.ACTIVE,
+          startAt: { lte: now },
+          endAt: { gt: now },
+        });
+      } else if (rawStatus === 'SCHEDULED') {
+        andConditions.push({
+          status: VoucherStatus.ACTIVE,
+          startAt: { gt: now },
+        });
+      } else if (rawStatus === 'EXPIRED') {
+        andConditions.push({
+          OR: [
+            { status: VoucherStatus.EXPIRED },
+            { endAt: { lte: now } },
+          ],
+        });
+      } else if (ALLOWED_STATUS_VALUES.has(rawStatus)) {
+        andConditions.push({ status: rawStatus as VoucherStatus });
+      } else {
+        throw new AppError(`حالة القسيمة غير صالحة: ${rawStatus}`, 400);
+      }
+    }
+
+    if (rawSearch.length > 0) {
+      andConditions.push({
+        OR: [
+          { code: { contains: rawSearch, mode: 'insensitive' } },
+          { name: { contains: rawSearch, mode: 'insensitive' } },
+          { description: { contains: rawSearch, mode: 'insensitive' } },
+        ],
+      });
+    }
+
+    const where = andConditions.length === 1 ? andConditions[0] : { AND: andConditions };
 
     const vouchers = await prisma.voucher.findMany({
       where,
@@ -98,22 +168,44 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
     const rawCode = body.code;
     const rawName = body.name || body.titleAr || body.titleEn || body.title;
     const description = body.description || body.titleAr || body.titleEn;
-    let voucherType = body.voucherType || 'DISCOUNT';
-    let scopeType = body.scopeType || 'SELLER';
-    if (['STORE', 'SELLER', 'PRODUCT', 'CATEGORY', 'PRODUCT_SET', 'CART'].includes(String(voucherType).toUpperCase())) {
-      scopeType = String(voucherType).toUpperCase() as any;
+    let voucherType = String(body.voucherType || 'DISCOUNT').toUpperCase();
+    let scopeType = String(body.scopeType || 'SELLER').toUpperCase();
+    if (['STORE', 'SELLER', 'PRODUCT', 'CATEGORY', 'PRODUCT_SET', 'CART'].includes(voucherType)) {
+      scopeType = voucherType;
       voucherType = 'DISCOUNT';
     }
-    const rawDiscountType = body.discountType || 'PERCENTAGE';
+    if (!ALLOWED_SELLER_SCOPES.has(scopeType)) {
+      scopeType = 'SELLER';
+    }
+    if (!['DISCOUNT', 'FREE_SHIPPING', 'DISCOUNT_AND_FREE_SHIPPING', 'CASHBACK'].includes(voucherType)) {
+      throw new AppError('نوع القسيمة غير صالح', 400);
+    }
+
+    const rawDiscountType = String(body.discountType || 'PERCENTAGE').toUpperCase();
     const discountType = rawDiscountType === 'FIXED_AMOUNT' ? 'FIXED' : rawDiscountType;
+    if (discountType !== 'PERCENTAGE' && discountType !== 'FIXED') {
+      throw new AppError('نوع الخصم يجب أن يكون نسبة مئوية أو مبلغاً ثابتاً', 400);
+    }
+
     const rawDiscountValue = body.discountValue !== undefined ? body.discountValue : body.value;
     const rawMaxDiscount = body.maximumDiscount !== undefined ? body.maximumDiscount : body.maxDiscount;
     const rawMinSpend = body.minimumOrderAmount !== undefined ? body.minimumOrderAmount : (body.minSpend ?? 0);
-    const rawMinEligible = body.minimumEligibleAmount !== undefined ? body.minimumEligibleAmount : (body.minSpend ?? 0);
-    const usageLimit = body.usageLimit;
-    const claimLimit = body.claimLimit;
-    const perCustomerClaimLimit = body.perCustomerClaimLimit ?? body.perCustomerLimit ?? 1;
-    const perCustomerUsageLimit = body.perCustomerUsageLimit ?? body.perCustomerLimit ?? 1;
+    const rawMinEligible = body.minimumEligibleAmount !== undefined ? body.minimumEligibleAmount : rawMinSpend;
+    const usageLimit = parseOptionalPositiveInt(body.usageLimit, 'الحد الأقصى للاستخدام');
+    const claimLimit = parseOptionalPositiveInt(body.claimLimit, 'الحد الأقصى للمطالبة');
+    const perCustomerClaimLimit =
+      parseOptionalPositiveInt(body.perCustomerClaimLimit ?? body.perCustomerLimit, 'حد المطالبة لكل عميل') ?? 1;
+    const perCustomerUsageLimit =
+      parseOptionalPositiveInt(body.perCustomerUsageLimit ?? body.perCustomerLimit, 'حد الاستخدام لكل عميل') ?? 1;
+    const isClaimable =
+      body.isClaimable !== undefined
+        ? Boolean(body.isClaimable)
+        : body.isPublic !== undefined
+        ? Boolean(body.isPublic)
+        : true;
+    const currency = typeof body.currency === 'string' && body.currency.trim()
+      ? body.currency.trim().toUpperCase()
+      : (config.marketplace.currency || 'YER');
     const rawStartAt = body.startAt || body.validFrom;
     const rawEndAt = body.endAt || body.validUntil;
     const productIds = Array.isArray(body.productIds) ? body.productIds : [];
@@ -131,9 +223,19 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
     } catch {
       discountValue = NaN;
     }
-    if (isNaN(discountValue) || discountValue <= 0) {
+    if (Number.isNaN(discountValue) || discountValue <= 0) {
       throw new AppError('قيمة الخصم يجب أن تكون رقماً أكبر من صفر', 400);
     }
+    if (discountType === 'PERCENTAGE' && discountValue > 100) {
+      throw new AppError('نسبة الخصم لا يمكن أن تتجاوز 100%', 400);
+    }
+
+    const maximumDiscount = parseOptionalNonNegativeNumber(rawMaxDiscount, 'الحد الأقصى للخصم');
+    if (maximumDiscount !== undefined && maximumDiscount <= 0) {
+      throw new AppError('الحد الأقصى للخصم يجب أن يكون أكبر من صفر', 400);
+    }
+    const minimumOrderAmount = parseOptionalNonNegativeNumber(rawMinSpend, 'الحد الأدنى للطلب') ?? 0;
+    const minimumEligibleAmount = parseOptionalNonNegativeNumber(rawMinEligible, 'الحد الأدنى للمنتجات المؤهلة') ?? 0;
 
     const startAt = rawStartAt ? new Date(rawStartAt) : new Date();
     const endAt = rawEndAt ? new Date(rawEndAt) : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
@@ -175,18 +277,19 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       ownerId: sellerId,
       sellerId,
       fundingType: 'SELLER',
-      voucherType,
+      voucherType: voucherType as any,
       discountType,
       discountValue,
-      maximumDiscount: rawMaxDiscount ? TaxMath.toNumber(String(rawMaxDiscount)) : undefined,
-      minimumOrderAmount: rawMinSpend ? TaxMath.toNumber(String(rawMinSpend)) : 0,
-      minimumEligibleAmount: rawMinEligible ? TaxMath.toNumber(String(rawMinEligible)) : 0,
-      scopeType,
-      isClaimable: true,
-      usageLimit: usageLimit ? parseInt(usageLimit, 10) : undefined,
-      claimLimit: claimLimit ? parseInt(claimLimit, 10) : undefined,
-      perCustomerClaimLimit: parseInt(perCustomerClaimLimit as any, 10) || 1,
-      perCustomerUsageLimit: parseInt(perCustomerUsageLimit as any, 10) || 1,
+      maximumDiscount,
+      minimumOrderAmount,
+      minimumEligibleAmount,
+      currency,
+      scopeType: scopeType as any,
+      isClaimable,
+      usageLimit,
+      claimLimit,
+      perCustomerClaimLimit,
+      perCustomerUsageLimit,
       startAt,
       endAt,
       status: 'ACTIVE',
@@ -231,7 +334,30 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
 router.patch('/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sellerId = await getSellerId(req.user!.userId);
-    const updated = await VoucherService.updateVoucher(String(req.params.id), req.body, sellerId);
+    const body = req.body || {};
+    const sanitized: Record<string, unknown> = {};
+    if (body.name !== undefined) sanitized.name = String(body.name).trim();
+    if (body.description !== undefined) sanitized.description = body.description;
+    if (body.code !== undefined) sanitized.code = String(body.code).trim().toUpperCase();
+    if (body.discountType !== undefined) {
+      const dt = String(body.discountType).toUpperCase();
+      sanitized.discountType = dt === 'FIXED_AMOUNT' ? 'FIXED' : dt;
+    }
+    if (body.discountValue !== undefined) sanitized.discountValue = TaxMath.toNumber(String(body.discountValue));
+    if (body.maximumDiscount !== undefined) sanitized.maximumDiscount = parseOptionalNonNegativeNumber(body.maximumDiscount, 'الحد الأقصى للخصم');
+    if (body.minimumOrderAmount !== undefined) sanitized.minimumOrderAmount = parseOptionalNonNegativeNumber(body.minimumOrderAmount, 'الحد الأدنى للطلب');
+    if (body.minimumEligibleAmount !== undefined) sanitized.minimumEligibleAmount = parseOptionalNonNegativeNumber(body.minimumEligibleAmount, 'الحد الأدنى للمنتجات المؤهلة');
+    if (body.usageLimit !== undefined) sanitized.usageLimit = parseOptionalPositiveInt(body.usageLimit, 'الحد الأقصى للاستخدام');
+    if (body.claimLimit !== undefined) sanitized.claimLimit = parseOptionalPositiveInt(body.claimLimit, 'الحد الأقصى للمطالبة');
+    if (body.perCustomerClaimLimit !== undefined) sanitized.perCustomerClaimLimit = parseOptionalPositiveInt(body.perCustomerClaimLimit, 'حد المطالبة لكل عميل');
+    if (body.perCustomerUsageLimit !== undefined) sanitized.perCustomerUsageLimit = parseOptionalPositiveInt(body.perCustomerUsageLimit, 'حد الاستخدام لكل عميل');
+    if (body.isClaimable !== undefined || body.isPublic !== undefined) {
+      sanitized.isClaimable = body.isClaimable !== undefined ? Boolean(body.isClaimable) : Boolean(body.isPublic);
+    }
+    if (body.startAt !== undefined || body.validFrom !== undefined) sanitized.startAt = body.startAt || body.validFrom;
+    if (body.endAt !== undefined || body.validUntil !== undefined) sanitized.endAt = body.endAt || body.validUntil;
+
+    const updated = await VoucherService.updateVoucher(String(req.params.id), sanitized, sellerId);
     await invalidateStorefrontCache(sellerId);
     ResponseUtil.success(res, updated, 'تم تعديل القسيمة بنجاح');
   } catch (error) {
@@ -279,7 +405,16 @@ router.post('/:id/disable', async (req: Request, res: Response, next: NextFuncti
 router.get('/:id/analytics', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sellerId = await getSellerId(req.user!.userId);
-    const analytics = await VoucherAnalyticsService.getSellerAnalytics(sellerId, String(req.params.id));
+    const voucherId = String(req.params.id);
+    const voucher = await prisma.voucher.findUnique({
+      where: { id: voucherId },
+      select: { id: true, sellerId: true, ownerId: true },
+    });
+    if (!voucher) throw new AppError('القسيمة غير موجودة', 404);
+    if (voucher.sellerId !== sellerId && voucher.ownerId !== sellerId) {
+      throw new AppError('غير مصرح لك بالوصول إلى تحليلات هذه القسيمة', 403);
+    }
+    const analytics = await VoucherAnalyticsService.getSellerAnalytics(sellerId, voucherId);
     ResponseUtil.success(res, analytics);
   } catch (error) {
     next(error);
@@ -317,6 +452,7 @@ router.post(
           endAt: true,
           discountType: true,
           discountValue: true,
+          currency: true,
           minimumOrderAmount: true,
           sellerId: true,
           ownerId: true,
@@ -369,10 +505,11 @@ router.post(
       recipientUserIds = Array.from(new Set(recipientUserIds)).filter((id) => id !== req.user!.userId);
 
       const storeName = store?.name || 'متجرنا';
+      const currencyLabel = formatCurrencyLabel(voucher.currency);
       const discountText =
         voucher.discountType === 'PERCENTAGE'
           ? `${voucher.discountValue}%`
-          : `${voucher.discountValue} ر.س`;
+          : `${voucher.discountValue} ${currencyLabel}`;
 
       const notificationTitleAr = `هدية حصرية من متجر ${storeName} 🎁`;
       const notificationTitleEn = `Exclusive Gift from ${storeName} 🎁`;
@@ -382,8 +519,14 @@ router.post(
       const notificationBodyEn = `Store ${storeName} gifted you a ${discountText} discount voucher! Use code: ${voucher.code}`;
 
       // Batch grant CustomerVouchers & create Notifications
+      let newlyGrantedCount = 0;
       for (const customerId of recipientUserIds) {
         try {
+          const existingClaim = await prisma.customerVoucher.findUnique({
+            where: { customerId_voucherId: { customerId, voucherId: voucher.id } },
+            select: { id: true },
+          });
+
           // 1. Grant to wallet
           await prisma.customerVoucher.upsert({
             where: { customerId_voucherId: { customerId, voucherId: voucher.id } },
@@ -397,6 +540,7 @@ router.post(
               expiresAt: voucher.endAt,
             },
           });
+          if (!existingClaim) newlyGrantedCount += 1;
 
           // 2. Create in-app notification
           const notif = await prisma.notification.create({
@@ -459,11 +603,13 @@ router.post(
         } catch (_) {}
       }
 
-      // Update claimCount on voucher
-      await prisma.voucher.update({
-        where: { id: voucher.id },
-        data: { claimCount: { increment: recipientUserIds.length } },
-      });
+      // Update claimCount on voucher only for newly granted wallets
+      if (newlyGrantedCount > 0) {
+        await prisma.voucher.update({
+          where: { id: voucher.id },
+          data: { claimCount: { increment: newlyGrantedCount } },
+        });
+      }
 
       await invalidateStorefrontCache(sellerId);
 

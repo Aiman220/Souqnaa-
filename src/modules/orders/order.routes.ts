@@ -157,6 +157,7 @@ router.get('/checkout-payment-methods', async (req: Request, res: Response, next
 router.post('/', checkoutLimiter, async (req: Request, res: Response, next: NextFunction) => {
   let universalReservationId: string | null = null;
   let firstOrderReservationId: string | null = null;
+  let autoCreatedBuyNowReservationId: string | null = null;
   try {
     const {
       addressId,
@@ -317,7 +318,116 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         ? variant.stockQuantity
         : (product.inventory ? Math.max(0, product.inventory.quantity - (product.inventory.reserved || 0)) : 0);
 
-      if (availableStock < buyQty) {
+      let validFlashSale = false;
+      let resolvedFlashSaleItemId: string | null = buyNowItem.flashSaleItemId
+        ? String(buyNowItem.flashSaleItemId)
+        : null;
+      let resolvedReservationId: string | null = buyNowItem.flashSaleReservationId
+        ? String(buyNowItem.flashSaleReservationId)
+        : null;
+      let resolvedFlashSaleUnitPrice: Prisma.Decimal | null = null;
+      const requestedFlashSale = Boolean(
+        buyNowItem.isFlashSale || resolvedFlashSaleItemId || resolvedReservationId
+      );
+
+      if (resolvedReservationId) {
+        const resRecord = await prisma.flashSaleReservation.findUnique({
+          where: { id: resolvedReservationId },
+          include: { flashSaleItem: { include: { campaign: true } } },
+        });
+        const now = new Date();
+        const variantMismatch = resRecord?.flashSaleItem.variantId
+          ? (!variant || resRecord.flashSaleItem.variantId !== variant.id)
+          : Boolean(variant && buyNowItem.variantId && resRecord?.flashSaleItem.variantId);
+
+        if (
+          !resRecord ||
+          resRecord.customerId !== req.user!.userId ||
+          resRecord.status !== 'RESERVED' ||
+          resRecord.expiresAt < now ||
+          resRecord.flashSaleItem.productId !== product.id ||
+          variantMismatch ||
+          resRecord.flashSaleItem.campaign.status !== 'ACTIVE' ||
+          resRecord.flashSaleItem.campaign.startAt > now ||
+          resRecord.flashSaleItem.campaign.endAt < now
+        ) {
+          throw new AppError(
+            `انتهت صلاحية حجز العرض السريع للمنتج: ${product.nameAr}. يرجى إعادة الحجز من صفحة العرض.`,
+            400,
+            'FLASH_SALE_RESERVATION_EXPIRED'
+          );
+        }
+        if (resRecord.quantity < buyQty) {
+          throw new AppError(
+            `الكمية المحجوزة من العرض السريع هي ${resRecord.quantity} فقط. يرجى تعديل الكمية أو إعادة الحجز.`,
+            400,
+            'FLASH_SALE_QUANTITY_MISMATCH'
+          );
+        }
+        validFlashSale = true;
+        resolvedFlashSaleItemId = resRecord.flashSaleItemId;
+        resolvedReservationId = resRecord.id;
+        resolvedFlashSaleUnitPrice = resRecord.unitPrice;
+      } else if (requestedFlashSale) {
+        const now = new Date();
+        const targetFlashItem = resolvedFlashSaleItemId
+          ? await prisma.flashSaleItem.findFirst({
+              where: {
+                id: resolvedFlashSaleItemId,
+                productId: product.id,
+                status: 'ACTIVE',
+                campaign: {
+                  status: 'ACTIVE',
+                  startAt: { lte: now },
+                  endAt: { gt: now },
+                },
+              },
+            })
+          : await prisma.flashSaleItem.findFirst({
+              where: {
+                productId: product.id,
+                variantId: variant ? variant.id : null,
+                status: 'ACTIVE',
+                campaign: {
+                  status: 'ACTIVE',
+                  startAt: { lte: now },
+                  endAt: { gt: now },
+                },
+              },
+            });
+
+        if (!targetFlashItem) {
+          throw new AppError(
+            'عذراً، انتهى العرض الخاطف لهذا المنتج أو غير متاح حالياً',
+            400,
+            'FLASH_SALE_NOT_ACTIVE'
+          );
+        }
+
+        const preExistingHold = await prisma.flashSaleReservation.findFirst({
+          where: {
+            flashSaleItemId: targetFlashItem.id,
+            customerId: req.user!.userId,
+            status: 'RESERVED',
+            expiresAt: { gt: now },
+          },
+          select: { id: true, quantity: true },
+        });
+        const autoReservation = await flashSaleService.reserveStock({
+          flashSaleItemId: targetFlashItem.id,
+          customerId: req.user!.userId,
+          quantity: buyQty,
+        });
+        if (!preExistingHold || preExistingHold.id !== autoReservation.id) {
+          autoCreatedBuyNowReservationId = autoReservation.id;
+        }
+        validFlashSale = true;
+        resolvedFlashSaleItemId = targetFlashItem.id;
+        resolvedReservationId = autoReservation.id;
+        resolvedFlashSaleUnitPrice = autoReservation.unitPrice;
+      }
+
+      if (!validFlashSale && availableStock < buyQty) {
         throw new AppError(`عذراً، الكمية المطلوبة غير متوفرة في المخزون (المتبقي: ${availableStock})`, 400);
       }
 
@@ -330,10 +440,10 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           quantity: buyQty,
           product,
           variant,
-          isFlashSale: false,
-          flashSaleReservationId: null,
-          flashSaleItemId: null,
-          flashSaleUnitPrice: null,
+          isFlashSale: validFlashSale,
+          flashSaleReservationId: validFlashSale ? resolvedReservationId : null,
+          flashSaleItemId: validFlashSale ? resolvedFlashSaleItemId : null,
+          flashSaleUnitPrice: validFlashSale ? resolvedFlashSaleUnitPrice : null,
         },
       ];
     } else {
@@ -570,7 +680,9 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           resRecord.customerId !== req.user!.userId ||
           resRecord.status !== 'RESERVED' ||
           resRecord.expiresAt < new Date() ||
-          resRecord.flashSaleItem.campaign.status !== 'ACTIVE'
+          resRecord.flashSaleItem.campaign.status !== 'ACTIVE' ||
+          resRecord.flashSaleItem.campaign.endAt < new Date() ||
+          resRecord.quantity < item.quantity
         ) {
           throw new AppError(
             `انتهت صلاحية حجز العرض السريع للمنتج: ${item.product.nameAr}. يرجى إعادة الحجز من صفحة العرض.`,
@@ -1400,13 +1512,18 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           subOrderIndex
         );
 
+        const getEffectiveItemPrice = (i: any) =>
+          i.isFlashSale && i.flashSaleUnitPrice != null
+            ? i.flashSaleUnitPrice
+            : (i.variant?.price ?? i.product.price);
+
         const sellerSubtotal = TaxMath.toNumber(
-          TaxMath.sumExact(items.map((i) => TaxMath.multiplyExact(i.variant?.price ?? i.product.price, i.quantity)))
+          TaxMath.sumExact(items.map((i) => TaxMath.multiplyExact(getEffectiveItemPrice(i), i.quantity)))
         );
 
         let totalCommissionAmountDec = TaxMath.toDecimal(0);
         for (const i of items) {
-          const itemTotalDec = TaxMath.multiplyExact(i.variant?.price ?? i.product.price, i.quantity);
+          const itemTotalDec = TaxMath.multiplyExact(getEffectiveItemPrice(i), i.quantity);
           let effectiveRate: Prisma.Decimal | number = defaultCommissionRate;
 
           if (i.product.commissionRate !== null && i.product.commissionRate !== undefined) {
@@ -2250,6 +2367,9 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
     }
     if (firstOrderReservationId) {
       FirstOrderPromotionReservationService.releaseReservation(firstOrderReservationId).catch(() => { });
+    }
+    if (autoCreatedBuyNowReservationId) {
+      flashSaleService.releaseReservation(autoCreatedBuyNowReservationId, req.user?.userId, 'CHECKOUT_FAILED').catch(() => { });
     }
     next(error);
   }

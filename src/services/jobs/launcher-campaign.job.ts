@@ -64,14 +64,16 @@ export class LauncherCampaignScheduler {
       this.baselineInitialized = true;
 
       if (result.reconciledCount > 0 || transitionedApps.size > 0) {
+        const newVersion = await remoteConfigService.bumpConfigVersion();
         remoteConfigService.invalidateCache();
         remoteConfigService.broadcastConfigUpdate({
           action: result.reconciledCount > 0 ? 'RECONCILE_EXPIRED_CAMPAIGNS' : 'CAMPAIGN_SCHEDULE_TRANSITION',
+          version: newVersion,
           reconciled: result.changed,
           apps: Array.from(transitionedApps),
         });
         for (const appType of transitionedApps) {
-          void remoteConfigService.broadcastLauncherIconPush(appType).catch(() => {});
+          void remoteConfigService.broadcastLauncherIconPush(appType, newVersion).catch(() => {});
         }
       }
     } catch (err: any) {

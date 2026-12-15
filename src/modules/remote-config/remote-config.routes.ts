@@ -258,14 +258,15 @@ remoteConfigAdminRoutes.put(
         req.body,
         { id: req.user!.userId, email: req.user!.email }
       );
+      const newVersion = await remoteConfigService.bumpConfigVersion();
       remoteConfigService.invalidateCache();
       remoteConfigService.broadcastConfigUpdate({
         key: `launcher_${appType.toLowerCase()}_${platform.toLowerCase()}`,
         action: 'UPDATE_LAUNCHER_ICON',
-        version: updated.publishedVersion,
+        version: newVersion,
         applicationType: appType,
       });
-      void remoteConfigService.broadcastLauncherIconPush(appType, updated.publishedVersion).catch(() => {});
+      void remoteConfigService.broadcastLauncherIconPush(appType, newVersion).catch(() => {});
       ResponseUtil.success(res, updated, 'تم تحديث إعدادات الأيقونة للمنصة بنجاح.');
     } catch (error) {
       next(error);

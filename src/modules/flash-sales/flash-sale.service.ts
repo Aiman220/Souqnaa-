@@ -855,8 +855,10 @@ export class FlashSaleService {
     const { flashSaleItemId, customerId, quantity, idempotencyKey, cartId, reservationTtlMinutes = 10 } = params;
 
     if (quantity <= 0) {
-      throw new AppError('Quantity must be greater than 0', 400, 'FLASH_SALE_INVALID_QUANTITY');
+      throw new AppError('الكمية المطلوبة يجب أن تكون أكبر من صفر', 400, 'FLASH_SALE_INVALID_QUANTITY');
     }
+
+    const now = new Date();
 
     // 1. Idempotency Check
     if (idempotencyKey) {
@@ -865,11 +867,11 @@ export class FlashSaleService {
       });
       if (existingReservation) {
         if (existingReservation.customerId !== customerId) {
-          throw new AppError('Idempotency key mismatch', 400);
+          throw new AppError('تعارض في مفتاح منع التكرار', 400);
         }
         if (
           existingReservation.status === FlashSaleReservationStatus.RESERVED &&
-          existingReservation.expiresAt > new Date()
+          existingReservation.expiresAt > now
         ) {
           return existingReservation;
         }
@@ -882,18 +884,40 @@ export class FlashSaleService {
       include: { campaign: true },
     });
 
-    if (!item) throw new AppError('Flash sale item not found', 404, 'FLASH_SALE_ITEM_NOT_FOUND');
-    if (item.status !== FlashSaleItemStatus.ACTIVE) {
-      throw new AppError('Flash sale item is not active', 400, 'FLASH_SALE_ITEM_INACTIVE');
+    if (!item) {
+      throw new AppError('منتج العرض الخاطف غير موجود', 404, 'FLASH_SALE_ITEM_NOT_FOUND');
     }
-
-    const now = new Date();
     if (
       item.campaign.status !== FlashSaleStatus.ACTIVE ||
       now < item.campaign.startAt ||
       now > item.campaign.endAt
     ) {
-      throw new AppError('Flash sale campaign is not currently active', 400, 'FLASH_SALE_NOT_ACTIVE');
+      throw new AppError('حملة العرض الخاطف غير نشطة حالياً', 400, 'FLASH_SALE_NOT_ACTIVE');
+    }
+
+    // Reuse an existing active reservation for the same customer & item (prevents
+    // false limit errors when the customer re-taps "حجز وشراء الآن" before expiry)
+    const activeExistingHold = await prisma.flashSaleReservation.findFirst({
+      where: {
+        flashSaleItemId,
+        customerId,
+        status: FlashSaleReservationStatus.RESERVED,
+        expiresAt: { gt: now },
+      },
+      orderBy: { expiresAt: 'desc' },
+    });
+    if (activeExistingHold && activeExistingHold.quantity >= quantity) {
+      if (cartId && !activeExistingHold.cartId) {
+        return await prisma.flashSaleReservation.update({
+          where: { id: activeExistingHold.id },
+          data: { cartId },
+        });
+      }
+      return activeExistingHold;
+    }
+
+    if (item.status !== FlashSaleItemStatus.ACTIVE) {
+      throw new AppError('عذراً، نفدت كمية العرض الخاطف أو المنتج غير متاح حالياً', 400, 'FLASH_SALE_ITEM_INACTIVE');
     }
 
     // 3. Check Customer Purchase Limit
@@ -921,7 +945,7 @@ export class FlashSaleService {
 
     if (totalUserQty > item.perCustomerLimit) {
       throw new AppError(
-        `Purchase limit reached. Maximum allowed per customer: ${item.perCustomerLimit}`,
+        `لقد وصلت للحد الأقصى المسموح لشرائه من هذا العرض (${item.perCustomerLimit})`,
         400,
         'FLASH_SALE_CUSTOMER_LIMIT_REACHED'
       );
@@ -929,23 +953,47 @@ export class FlashSaleService {
 
     // 4. ATOMIC CONDITIONAL SQL UPDATE (Crucial anti-overselling requirement)
     // Decrement remaining, increment reservedStock in a single atomic statement
-    const updatedRows = await prisma.$queryRaw<Array<{
-      id: string;
-      allocatedStock: number;
-      reservedStock: number;
-      soldStock: number;
-      remainingStock: number;
-    }>>`
-      UPDATE "FlashSaleItem"
-      SET 
-        "reservedStock" = "reservedStock" + ${quantity},
-        "remainingStock" = "allocatedStock" - ("reservedStock" + ${quantity}) - "soldStock",
-        "updatedAt" = NOW()
-      WHERE "id" = ${flashSaleItemId}
-        AND ("allocatedStock" - "reservedStock" - "soldStock") >= ${quantity}
-        AND "status" = 'ACTIVE'
-      RETURNING "id", "allocatedStock", "reservedStock", "soldStock", "remainingStock";
-    `;
+    const runAtomicReserve = async () =>
+      prisma.$queryRaw<Array<{
+        id: string;
+        allocatedStock: number;
+        reservedStock: number;
+        soldStock: number;
+        remainingStock: number;
+      }>>`
+        UPDATE "FlashSaleItem"
+        SET 
+          "reservedStock" = "reservedStock" + ${quantity},
+          "remainingStock" = "allocatedStock" - ("reservedStock" + ${quantity}) - "soldStock",
+          "updatedAt" = NOW()
+        WHERE "id" = ${flashSaleItemId}
+          AND ("allocatedStock" - "reservedStock" - "soldStock") >= ${quantity}
+          AND "status" = 'ACTIVE'
+        RETURNING "id", "allocatedStock", "reservedStock", "soldStock", "remainingStock";
+      `;
+
+    let updatedRows = await runAtomicReserve();
+
+    // If stock appears exhausted, flush any expired reservations for this item and retry once
+    if (!updatedRows || updatedRows.length === 0) {
+      const staleForItem = await prisma.flashSaleReservation.findMany({
+        where: {
+          flashSaleItemId,
+          status: FlashSaleReservationStatus.RESERVED,
+          expiresAt: { lt: now },
+        },
+        select: { id: true },
+        take: 50,
+      });
+      if (staleForItem.length > 0) {
+        for (const stale of staleForItem) {
+          try {
+            await this.releaseReservation(stale.id, undefined, 'EXPIRED');
+          } catch (_) {}
+        }
+        updatedRows = await runAtomicReserve();
+      }
+    }
 
     if (!updatedRows || updatedRows.length === 0) {
       // Check if completely sold out to update status
@@ -958,7 +1006,7 @@ export class FlashSaleService {
         this.broadcastItemEvent('flashsale:item:sold_out', { itemId: flashSaleItemId });
       }
       throw new AppError(
-        'The requested flash sale stock is unavailable or has been claimed',
+        'عذراً، نفدت كمية العرض الخاطف المتوفرة أو تم حجزها بالكامل',
         409,
         'FLASH_SALE_STOCK_UNAVAILABLE'
       );

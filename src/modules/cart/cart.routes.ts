@@ -295,7 +295,7 @@ router.post('/items', async (req: Request, res: Response, next: NextFunction) =>
       ? variant.stockQuantity
       : (product.inventory ? Math.max(0, product.inventory.quantity - (product.inventory.reserved || 0)) : 0);
 
-    if (availableStock <= 0) {
+    if (!isFlashSale && !flashSaleItemId && !flashSaleReservationId && availableStock <= 0) {
       throw new AppError('عذراً، هذا المنتج نفد من المخزون', 400);
     }
 
@@ -404,7 +404,7 @@ router.post('/items', async (req: Request, res: Response, next: NextFunction) =>
     });
 
     const targetQuantity = existing ? existing.quantity + reqQty : reqQty;
-    if (availableStock !== null && availableStock !== undefined && targetQuantity > availableStock) {
+    if (!validFlashSale && availableStock !== null && availableStock !== undefined && targetQuantity > availableStock) {
       throw new AppError(`عذراً، لا يمكن إضافة أكثر من ${availableStock} قطع المتوفرة في المخزون`, 400);
     }
 

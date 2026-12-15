@@ -233,6 +233,24 @@ export class RemoteConfigService {
   }
 
   /**
+   * Atomically increments global remote_config_version so clients sending ?version=
+   * always detect branding/launcher icon updates instead of getting stuck on HTTP 304.
+   */
+  public async bumpConfigVersion(): Promise<number> {
+    const versionSetting = await prisma.systemSetting.findUnique({
+      where: { key: 'remote_config_version' },
+    });
+    const currentVersion = versionSetting ? parseInt(versionSetting.value, 10) || 1 : 1;
+    const newVersion = currentVersion + 1;
+    await prisma.systemSetting.upsert({
+      where: { key: 'remote_config_version' },
+      create: { key: 'remote_config_version', value: newVersion.toString(), type: 'number', group: 'remote_config' },
+      update: { value: newVersion.toString() },
+    });
+    return newVersion;
+  }
+
+  /**
    * Dispatches a silent high-priority FCM data push to closed/backgrounded Customer or Seller devices
    * so they immediately switch launcher icons without requiring the user to open the app.
    */
@@ -242,7 +260,7 @@ export class RemoteConfigService {
   ): Promise<void> {
     try {
       const normalizedApp: 'CUSTOMER' | 'SELLER' = appType === 'SELLER' ? 'SELLER' : 'CUSTOMER';
-      const [androidCfg, iosCfg, activeDevices] = await Promise.all([
+      const [androidCfg, iosCfg, activeDevices, versionSetting] = await Promise.all([
         launcherCampaignService.getConfig(normalizedApp, 'ANDROID'),
         launcherCampaignService.getConfig(normalizedApp, 'IOS'),
         prisma.notificationDevice
@@ -255,11 +273,15 @@ export class RemoteConfigService {
             select: { deviceToken: true },
           })
           .catch(() => []),
+        prisma.systemSetting
+          .findUnique({ where: { key: 'remote_config_version' } })
+          .catch(() => null),
       ]);
 
       const now = new Date();
       const androidRes = launcherCampaignService.resolveLauncherIcon(androidCfg, now);
       const iosRes = launcherCampaignService.resolveLauncherIcon(iosCfg, now);
+      const globalConfigVersion = versionSetting ? parseInt(versionSetting.value, 10) || 1 : 1;
 
       const topic =
         normalizedApp === 'SELLER' ? 'souqnaa_config_seller' : 'souqnaa_config_customer';
@@ -276,7 +298,9 @@ export class RemoteConfigService {
         seasonalEnabled: String(Boolean(androidCfg.seasonalEnabled)),
         campaignStartAt: androidCfg.campaignStartAt ? new Date(androidCfg.campaignStartAt).toISOString() : '',
         campaignEndAt: androidCfg.campaignEndAt ? new Date(androidCfg.campaignEndAt).toISOString() : '',
-        publishedVersion: String(versionOverride || androidCfg.publishedVersion || Date.now()),
+        configVersion: String(globalConfigVersion),
+        publishedVersion: String(versionOverride || androidCfg.publishedVersion || globalConfigVersion),
+        serverTsMs: String(now.getTime()),
         timestamp: now.toISOString(),
       };
 
@@ -541,7 +565,10 @@ export class RemoteConfigService {
     }
 
     const launcherTag = launcherConfigs
-      .map((c) => `${c.applicationType}_${c.platform}:${c.publishedVersion}:${c.seasonalEnabled}`)
+      .map((c) => {
+        const resolved = launcherCampaignService.resolveLauncherIcon(c as any, new Date());
+        return `${c.applicationType}_${c.platform}:${c.publishedVersion}:${c.defaultIconId}:${c.seasonalIconId || ''}:${c.seasonalEnabled}:${resolved.activeIconId}`;
+      })
       .join('-');
     const etag = `W/"souqnaa-config-v${version}-${latestUpdate.getTime()}-${launcherTag}"`;
 
@@ -590,7 +617,7 @@ export class RemoteConfigService {
       }
     }
 
-    if (context.clientVersion && context.clientVersion === version) {
+    if (!context.ifNoneMatch && context.clientVersion && context.clientVersion === version) {
       return {
         modified: false,
         configVersion: version,

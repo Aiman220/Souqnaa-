@@ -57,10 +57,11 @@ router.get('/', optionalAuth, async (req: Request, res: Response, next: NextFunc
           include: {
             product: {
               include: {
-                images: { where: { isPrimary: true } },
-                store: { select: { id: true, name: true, logo: true } },
+                images: { orderBy: [{ isPrimary: 'desc' }, { sortOrder: 'asc' }], take: 5 },
+                store: { select: { id: true, sellerId: true, name: true, logo: true, cashOnDeliveryEnabled: true } },
               },
             },
+            variant: true,
           },
         },
       },
@@ -127,11 +128,12 @@ router.get('/active', optionalAuth, async (req: Request, res: Response, next: Ne
           include: {
             product: {
               include: {
-                images: { where: { isPrimary: true } },
-                store: { select: { id: true, name: true, logo: true } },
+                images: { orderBy: [{ isPrimary: 'desc' }, { sortOrder: 'asc' }], take: 5 },
+                store: { select: { id: true, sellerId: true, name: true, logo: true, cashOnDeliveryEnabled: true } },
                 inventory: { select: { quantity: true } },
               },
             },
+            variant: true,
           },
         },
       },
@@ -179,10 +181,11 @@ router.get('/upcoming', optionalAuth, async (req: Request, res: Response, next: 
           include: {
             product: {
               include: {
-                images: { where: { isPrimary: true } },
-                store: { select: { id: true, name: true, logo: true } },
+                images: { orderBy: [{ isPrimary: 'desc' }, { sortOrder: 'asc' }], take: 5 },
+                store: { select: { id: true, sellerId: true, name: true, logo: true, cashOnDeliveryEnabled: true } },
               },
             },
+            variant: true,
           },
         },
       },

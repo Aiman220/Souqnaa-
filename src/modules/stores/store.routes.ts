@@ -10,6 +10,7 @@ import { SellerPerformanceService } from '../seller-performance/seller-performan
 import { StorefrontInvalidatorService } from '../../services/storefront-invalidator.service';
 import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
+import { storageService } from '../../services/storage/storage.service';
 
 const router = Router();
 
@@ -185,15 +186,21 @@ router.get('/', storefrontLimiter, async (req: Request, res: Response, next: Nex
       prisma.store.findMany({
         where,
         include: {
-          _count: { select: { products: { where: { isActive: true } } } },
+          _count: { select: { products: { where: { isActive: true, isSuspended: false } } } },
           enhancement: { select: { followerCount: true, logoMedium: true, logoSmall: true } },
         },
-        orderBy: [{ rating: 'desc' }, { id: 'asc' }],
+        orderBy: [{ isVerified: 'desc' }, { rating: 'desc' }, { createdAt: 'desc' }, { id: 'asc' }],
         skip,
         take: limit,
       }),
     ]);
-    ResponseUtil.paginated(res, stores, total, page, limit);
+    const normalizedStores = stores.map((store) => ({
+      ...store,
+      logo: store.logo ? storageService.normalizeUrl(store.logo) : null,
+      cover: store.cover ? storageService.normalizeUrl(store.cover) : null,
+      productCount: store._count?.products ?? 0,
+    }));
+    ResponseUtil.paginated(res, normalizedStores, total, page, limit);
   } catch (error) {
     next(error);
   }

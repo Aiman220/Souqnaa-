@@ -45,6 +45,7 @@ export interface EmailTemplateData {
   name?: string;
   email?: string;
   otpCode?: string;
+  expiryMinutes?: number;
   verificationUrl?: string;
   resetUrl?: string;
   orderId?: string;
@@ -760,7 +761,22 @@ export const EmailTemplates: Record<
   // 2. Email Verification / OTP
   EMAIL_VERIFICATION: (locale, data) => {
     const isAr = locale === 'ar';
-    const otp = data.otpCode || '123456';
+    const otp = String(data.otpCode || '').trim();
+    if (!otp) {
+      throw new Error('EMAIL_VERIFICATION template requires a real otpCode');
+    }
+    const expiryMinutes =
+      typeof data.expiryMinutes === 'number' && Number.isFinite(data.expiryMinutes) && data.expiryMinutes > 0
+        ? Math.max(1, Math.round(data.expiryMinutes))
+        : 10;
+    const arExpiryLabel =
+      expiryMinutes === 1
+        ? 'دقيقة واحدة'
+        : expiryMinutes === 2
+          ? 'دقيقتين'
+          : expiryMinutes <= 10
+            ? `${expiryMinutes} دقائق`
+            : `${expiryMinutes} دقيقة`;
     const verificationUrl = data.verificationUrl || data.actionUrl;
     const subject = isAr ? `رمز التحقق من سوقناا: ${otp}` : `Your SOUQNAA Verification Code: ${otp}`;
     const { fontStack } = resolveLocaleStrings(locale);
@@ -779,7 +795,7 @@ export const EmailTemplates: Record<
         accentColor: BRAND_COLORS.tealSecondary,
         bgColor: BRAND_COLORS.tealSurface,
         darkClass: 'dm-teal-box',
-        title: isAr ? 'صالح لمدة 15 دقيقة فقط' : 'Valid for 15 Minutes Only',
+        title: isAr ? `صالح لمدة ${arExpiryLabel} فقط` : `Valid for ${expiryMinutes} Minutes Only`,
         subtitle: isAr
           ? 'لا تشارك هذا الرمز مع أي شخص. فريق سوقناا لن يطلب منك هذا الرمز أبداً.'
           : 'Never share this code with anyone. SOUQNAA support will never ask for your OTP.',
@@ -787,8 +803,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `رمز التحقق الخاص بك في سوقناا هو: ${otp} (صالح لمدة 15 دقيقة).`
-      : `Your SOUQNAA verification code is: ${otp} (valid for 15 minutes).`;
+      ? `رمز التحقق الخاص بك في سوقناا هو: ${otp} (صالح لمدة ${arExpiryLabel}).`
+      : `Your SOUQNAA verification code is: ${otp} (valid for ${expiryMinutes} minutes).`;
 
     return {
       subject,
@@ -811,7 +827,19 @@ export const EmailTemplates: Record<
   // 3. Password Reset
   PASSWORD_RESET: (locale, data) => {
     const isAr = locale === 'ar';
-    const otp = data.otpCode;
+    const otp = data.otpCode ? String(data.otpCode).trim() : '';
+    const expiryMinutes =
+      typeof data.expiryMinutes === 'number' && Number.isFinite(data.expiryMinutes) && data.expiryMinutes > 0
+        ? Math.max(1, Math.round(data.expiryMinutes))
+        : 15;
+    const arExpiryLabel =
+      expiryMinutes === 1
+        ? 'دقيقة واحدة'
+        : expiryMinutes === 2
+          ? 'دقيقتين'
+          : expiryMinutes <= 10
+            ? `${expiryMinutes} دقائق`
+            : `${expiryMinutes} دقيقة`;
     const resetUrl = data.resetUrl || data.actionUrl || 'https://souqnaa.com/reset-password';
     const subject = isAr ? 'إعادة تعيين كلمة المرور — سوقناا' : 'Password Reset Request — SOUQNAA';
     const { fontStack } = resolveLocaleStrings(locale);
@@ -824,7 +852,7 @@ export const EmailTemplates: Record<
             : 'We received a request to reset the password for your SOUQNAA account. Use the verification code or button below to continue:'
         }
       </p>
-      ${otp ? renderCodeBox(otp, isAr ? 'رمز استعادة كلمة المرور' : 'RESET CODE', BRAND_COLORS.orangeDark) : ''}
+      ${otp ? renderCodeBox(otp, isAr ? `رمز استعادة كلمة المرور (صالح لمدة ${arExpiryLabel})` : `RESET CODE (VALID FOR ${expiryMinutes} MINUTES)`, BRAND_COLORS.orangeDark) : ''}
       ${renderStatusBanner({
         locale,
         accentColor: BRAND_COLORS.goldAccent,
@@ -837,8 +865,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `طلب إعادة تعيين كلمة المرور في سوقناا.\n${otp ? `الرمز: ${otp}\n` : ''}الرابط: ${resetUrl}`
-      : `SOUQNAA Password Reset Request.\n${otp ? `Code: ${otp}\n` : ''}Link: ${resetUrl}`;
+      ? `طلب إعادة تعيين كلمة المرور في سوقناا.\n${otp ? `الرمز: ${otp} (صالح لمدة ${arExpiryLabel})\n` : ''}الرابط: ${resetUrl}`
+      : `SOUQNAA Password Reset Request.\n${otp ? `Code: ${otp} (valid for ${expiryMinutes} minutes)\n` : ''}Link: ${resetUrl}`;
 
     return {
       subject,

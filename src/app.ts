@@ -654,6 +654,7 @@ export const createApp = (): Application => {
   app.use(`${p}/admin/flash-sales`, adminFlashSaleRoutes);
   app.use(`${p}/vouchers`, customerVoucherRoutes);
   app.use(`${p}/seller/vouchers`, sellerVoucherRoutes);
+  app.use(`${p}/admin/vouchers`, adminVoucherRoutes);
   // Refund, Returns & Disputes System
   app.use(`${p}/customer/refunds`, customerRefundRoutes);
   app.use(`${p}/seller/refunds`, sellerRefundRoutes);
