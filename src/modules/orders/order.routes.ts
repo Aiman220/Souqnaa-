@@ -28,6 +28,7 @@ import { supportedAreasService } from '../locations/supported-areas.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
 import { deliverySlotService } from '../../services/delivery/delivery-slot.service';
 import { flashSaleService } from '../flash-sales/flash-sale.service';
+import { campaignPricingService, ActiveCampaignItemOffer } from '../promotions/services/campaign-pricing.service';
 import { VoucherCalculationService } from '../vouchers/services/voucher-calculation.service';
 import { VoucherRedemptionService } from '../vouchers/services/voucher-redemption.service';
 import { VoucherFundingService } from '../vouchers/services/voucher-funding.service';
@@ -657,6 +658,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
 
     // Group items by seller
     const sellerGroups = new Map<string, typeof orderCheckoutItems>();
+    const resolvedCampaignOfferMap = new Map<string, ActiveCampaignItemOffer>();
     let subtotalDec = TaxMath.toDecimal(0);
     const fallbackSeller = await prisma.seller.findFirst();
 
@@ -666,7 +668,8 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         throw new AppError(`تعذر تحديد المتجر التابع للمنتج: ${item.product.nameAr}`, 400);
       }
 
-      let price = TaxMath.toDecimal(item.variant?.price ?? item.product.price);
+      const basePrice = item.variant?.price ?? item.product.price;
+      let price = TaxMath.toDecimal(basePrice);
 
       // Revalidate Flash Sale reservation at checkout
       if (item.isFlashSale && item.flashSaleReservationId) {
@@ -691,6 +694,24 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           );
         }
         price = TaxMath.toDecimal(resRecord.unitPrice);
+      } else {
+        const preferredCampaignId =
+          isBuyNowFlow && typeof buyNowItem?.campaignId === 'string' && buyNowItem.campaignId.trim().length > 0
+            ? buyNowItem.campaignId.trim()
+            : null;
+        const activeCampaignOffer = await campaignPricingService.resolveActiveOfferForProductItem(
+          item.productId,
+          item.variantId || null,
+          basePrice,
+          { preferredCampaignId, quantity: item.quantity }
+        );
+        if (
+          activeCampaignOffer &&
+          (activeCampaignOffer.purchaseLimit <= 0 || item.quantity <= activeCampaignOffer.purchaseLimit)
+        ) {
+          resolvedCampaignOfferMap.set(item.id, activeCampaignOffer);
+          price = TaxMath.toDecimal(activeCampaignOffer.campaignPrice);
+        }
       }
 
       subtotalDec = TaxMath.addExact(subtotalDec, TaxMath.multiplyExact(price, item.quantity));
@@ -1209,22 +1230,28 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           ? [cart.couponCode]
           : [];
 
-    const cartEvalItems: CartEvaluationItem[] = orderCheckoutItems.map((it) => ({
-      id: it.id,
-      cartItemId: it.id,
-      productId: it.productId,
-      variantId: it.variantId,
-      storeId: it.product.storeId,
-      sellerId: it.product.store?.sellerId || it.product.store?.seller?.id || fallbackSeller?.id || '',
-      categoryId: it.product.categoryId,
-      productNameAr: it.product.nameAr,
-      productNameEn: it.product.nameEn,
-      unitPrice: TaxMath.toNumber(it.variant?.price ?? it.product.price),
-      quantity: it.quantity,
-      totalPrice: TaxMath.multiply(it.variant?.price ?? it.product.price, it.quantity),
-      isFlashSale: it.isFlashSale,
-      flashSaleUnitPrice: it.flashSaleUnitPrice != null ? TaxMath.toNumber(it.flashSaleUnitPrice) : null,
-    }));
+    const cartEvalItems: CartEvaluationItem[] = orderCheckoutItems.map((it) => {
+      const campaignOffer = resolvedCampaignOfferMap.get(it.id);
+      const effectiveBasePrice = campaignOffer
+        ? campaignOffer.campaignPrice
+        : (it.variant?.price ?? it.product.price);
+      return {
+        id: it.id,
+        cartItemId: it.id,
+        productId: it.productId,
+        variantId: it.variantId,
+        storeId: it.product.storeId,
+        sellerId: it.product.store?.sellerId || it.product.store?.seller?.id || fallbackSeller?.id || '',
+        categoryId: it.product.categoryId,
+        productNameAr: it.product.nameAr,
+        productNameEn: it.product.nameEn,
+        unitPrice: TaxMath.toNumber(effectiveBasePrice),
+        quantity: it.quantity,
+        totalPrice: TaxMath.multiply(effectiveBasePrice, it.quantity),
+        isFlashSale: it.isFlashSale,
+        flashSaleUnitPrice: it.flashSaleUnitPrice != null ? TaxMath.toNumber(it.flashSaleUnitPrice) : null,
+      };
+    });
 
     let voucherCalcResult = null;
     let appliedVouchersList: any[] = [];
@@ -1360,9 +1387,14 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
     // SOUQNAA Centralized Production-Grade Tax Engine
     // ==========================================
     const taxCalculationItems = orderCheckoutItems.map((ci) => {
-      let unitPrice = ci.variant?.price ?? ci.product.price;
+      let unitPrice: any = ci.variant?.price ?? ci.product.price;
       if (ci.isFlashSale && ci.flashSaleUnitPrice) {
         unitPrice = ci.flashSaleUnitPrice;
+      } else {
+        const campaignOffer = resolvedCampaignOfferMap.get(ci.id);
+        if (campaignOffer) {
+          unitPrice = campaignOffer.campaignPrice;
+        }
       }
       const itemAllocations = voucherCalcResult?.allocations.filter((a) => a.cartItemId === ci.id) || [];
       const itemVoucherDiscount = TaxMath.toNumber(TaxMath.sumExact(itemAllocations.map((a) => a.discountAmount)));
@@ -1515,7 +1547,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         const getEffectiveItemPrice = (i: any) =>
           i.isFlashSale && i.flashSaleUnitPrice != null
             ? i.flashSaleUnitPrice
-            : (i.variant?.price ?? i.product.price);
+            : (resolvedCampaignOfferMap.get(i.id)?.campaignPrice ?? i.variant?.price ?? i.product.price);
 
         const sellerSubtotal = TaxMath.toNumber(
           TaxMath.sumExact(items.map((i) => TaxMath.multiplyExact(getEffectiveItemPrice(i), i.quantity)))
@@ -1644,8 +1676,9 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
 
         // Create Order Items & Reserve Inventory
         for (const i of items) {
-          let unitPrice = i.variant?.price ?? i.product.price;
+          let unitPrice: any = i.variant?.price ?? i.product.price;
           let flashItemMeta: any = null;
+          let campaignOfferMeta: ActiveCampaignItemOffer | null = null;
 
           if (i.isFlashSale && i.flashSaleReservationId) {
             const resRecord = await prisma.flashSaleReservation.findUnique({
@@ -1655,6 +1688,12 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
             if (resRecord && resRecord.status === 'RESERVED') {
               unitPrice = resRecord.unitPrice;
               flashItemMeta = resRecord.flashSaleItem;
+            }
+          } else {
+            const resolvedCamp = resolvedCampaignOfferMap.get(i.id) || null;
+            if (resolvedCamp) {
+              unitPrice = resolvedCamp.campaignPrice;
+              campaignOfferMeta = resolvedCamp;
             }
           }
 
@@ -1667,6 +1706,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
 
           const itemIsDigital = isItemDigital(i);
 
+          const hasUnitDiscount = Boolean(i.isFlashSale || campaignOfferMeta);
           const createdOrderItem = await tx.orderItem.create({
             data: {
               sellerOrderId: sellerOrder.id,
@@ -1682,19 +1722,34 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
               fulfillmentType: itemIsDigital ? 'DIGITAL' : 'PHYSICAL',
               digitalFulfillmentStatus: itemIsDigital ? 'PENDING' : null,
               isFlashSale: i.isFlashSale ?? false,
-              campaignId: flashItemMeta?.campaignId || null,
+              campaignId: flashItemMeta?.campaignId || campaignOfferMeta?.campaignId || null,
               flashSaleItemId: i.flashSaleItemId || null,
               originalPrice,
               flashSalePrice: i.isFlashSale ? unitPrice : null,
-              discountType: flashItemMeta?.discountType || null,
-              discountValue: flashItemMeta?.discountValue || null,
-              discountAmount: i.isFlashSale
+              discountType: flashItemMeta?.discountType || (campaignOfferMeta ? 'CAMPAIGN' : null),
+              discountValue: flashItemMeta?.discountValue || (campaignOfferMeta ? campaignOfferMeta.discountPercent : null),
+              discountAmount: hasUnitDiscount
                 ? TaxMath.multiply(TaxMath.nonNegativeExact(TaxMath.subtractExact(originalPrice, unitPrice)), i.quantity)
                 : 0,
-              allocatedStock: flashItemMeta?.allocatedStock || null,
+              allocatedStock: flashItemMeta?.allocatedStock || (campaignOfferMeta ? campaignOfferMeta.campaignStock : null),
             },
           });
           orderItemMap.set(i.id, createdOrderItem.id);
+
+          if (campaignOfferMeta) {
+            const committed = await campaignPricingService.commitDirectCampaignSale(
+              tx,
+              campaignOfferMeta.campaignProductId,
+              i.quantity
+            );
+            if (!committed) {
+              throw new AppError(
+                `عذراً، نفدت كمية عرض الحملة للمنتج: ${i.product.nameAr}. يرجى إعادة المحاولة.`,
+                400,
+                'CAMPAIGN_STOCK_EXHAUSTED'
+              );
+            }
+          }
 
           if (itemIsDigital) {
             await tx.digitalFulfillment.create({
@@ -3236,9 +3291,10 @@ function resolveDeliveryMethodDetails(so: any, parentOrder?: any): {
 
 router.get('/', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = req.query.page ? Math.max(1, parseInt(req.query.page as string, 10) || 1) : undefined;
-    const limit = req.query.limit ? Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20)) : undefined;
-    const skip = page && limit ? (page - 1) * limit : undefined;
+    const page = req.query.page ? Math.max(1, parseInt(req.query.page as string, 10) || 1) : 1;
+    // Enforce safe upper bound even when caller omits `limit` to prevent unbounded memory/IO scans
+    const limit = req.query.limit ? Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20)) : 100;
+    const skip = (page - 1) * limit;
     const status = req.query.status as string | undefined;
     const filter = req.query.filter as string | undefined;
 

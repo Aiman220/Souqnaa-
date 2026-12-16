@@ -38,6 +38,11 @@ export interface GuestCartItemOutput {
   stock: number;
   isFlashSale: boolean;
   flashSaleReservationId?: string | null;
+  isCampaignOffer?: boolean;
+  campaignId?: string | null;
+  campaignProductId?: string | null;
+  campaignName?: string | null;
+  campaignPurchaseLimit?: number | null;
   warning?: string | null;
 }
 

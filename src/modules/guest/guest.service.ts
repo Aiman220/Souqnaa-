@@ -6,6 +6,7 @@ import { AppError } from '../../middleware/error.middleware';
 import { deliveryQuoteService } from '../../services/delivery/delivery-quote.service';
 import { supportedAreasService } from '../locations/supported-areas.service';
 import { TaxMath } from '../tax/tax.math';
+import { campaignPricingService } from '../promotions/services/campaign-pricing.service';
 import {
   GuestSessionInfo,
   GuestCartValidationRequest,
@@ -150,6 +151,26 @@ export class GuestService {
         isFlashSaleActive = true;
       }
 
+      // Check for active approved CampaignProduct offer when not in Flash Sale
+      let activeCampaignOffer = null;
+      if (!isFlashSaleActive) {
+        activeCampaignOffer = await campaignPricingService.resolveActiveOfferForProductItem(
+          product.id,
+          variant?.id || null,
+          unitPrice,
+          { quantity: effectiveQuantity, now }
+        );
+        if (
+          activeCampaignOffer &&
+          (activeCampaignOffer.purchaseLimit <= 0 || effectiveQuantity <= activeCampaignOffer.purchaseLimit)
+        ) {
+          unitPrice = TaxMath.toDecimal(activeCampaignOffer.campaignPrice);
+          compareAtPrice = TaxMath.toDecimal(activeCampaignOffer.originalPrice);
+        } else {
+          activeCampaignOffer = null;
+        }
+      }
+
       // Check if price changed from last known local price
       if (
         item.lastKnownPrice !== undefined &&
@@ -202,6 +223,11 @@ export class GuestService {
         stock: availableStock,
         isFlashSale: isFlashSaleActive,
         flashSaleReservationId: isFlashSaleActive ? activeFlashSaleItem?.id : null,
+        isCampaignOffer: Boolean(activeCampaignOffer),
+        campaignId: activeCampaignOffer?.campaignId ?? null,
+        campaignProductId: activeCampaignOffer?.campaignProductId ?? null,
+        campaignName: activeCampaignOffer?.campaignName ?? null,
+        campaignPurchaseLimit: activeCampaignOffer?.purchaseLimit ?? null,
       };
 
       storeMap[storeId].items.push(itemOutput);
@@ -277,8 +303,18 @@ export class GuestService {
       if (!product) continue;
 
       const variant = item.variantId ? product.variants.find(v => v.id === item.variantId) : null;
-      const currentPrice = TaxMath.toDecimal(variant ? variant.price : product.price);
-      const compareAtPrice = variant ? variant.compareAtPrice : product.compareAtPrice;
+      const basePrice = TaxMath.toDecimal(variant ? variant.price : product.price);
+      let currentPrice = basePrice;
+      let compareAtPrice = variant ? variant.compareAtPrice : product.compareAtPrice;
+      const activeCampaignOffer = await campaignPricingService.resolveActiveOfferForProductItem(
+        product.id,
+        variant?.id || null,
+        basePrice
+      );
+      if (activeCampaignOffer) {
+        currentPrice = TaxMath.toDecimal(activeCampaignOffer.campaignPrice);
+        compareAtPrice = TaxMath.toDecimal(activeCampaignOffer.originalPrice);
+      }
       const addedPrice = item.addedPrice && Number.isFinite(Number(item.addedPrice)) && Number(item.addedPrice) > 0
         ? TaxMath.toDecimal(item.addedPrice)
         : currentPrice;

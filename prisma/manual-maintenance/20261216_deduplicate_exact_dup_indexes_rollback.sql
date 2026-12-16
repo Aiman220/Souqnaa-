@@ -1,0 +1,98 @@
+-- ROLLBACK: Recreate dropped non-unique duplicate indexes (if ever desired).
+
+-- Restore "User_email_idx" (verify column list against "User_email_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"User_email_key"'::regclass); -- suffix hint: email
+-- Restore "User_phone_idx" (verify column list against "User_phone_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"User_phone_key"'::regclass); -- suffix hint: phone
+-- Restore "Store_slug_idx" (verify column list against "Store_slug_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Store_slug_key"'::regclass); -- suffix hint: slug
+-- Restore "DeliveryQuoteSnapshot_sellerOrderId_idx" (verify column list against "DeliveryQuoteSnapshot_sellerOrderId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"DeliveryQuoteSnapshot_sellerOrderId_key"'::regclass); -- suffix hint: sellerOrderId
+-- Restore "Category_slug_idx" (verify column list against "Category_slug_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Category_slug_key"'::regclass); -- suffix hint: slug
+-- Restore "Brand_slug_idx" (verify column list against "Brand_slug_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Brand_slug_key"'::regclass); -- suffix hint: slug
+-- Restore "Product_slug_idx" (verify column list against "Product_slug_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Product_slug_key"'::regclass); -- suffix hint: slug
+-- Restore "Order_orderNumber_idx" (verify column list against "Order_orderNumber_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Order_orderNumber_key"'::regclass); -- suffix hint: orderNumber
+-- Restore "Order_orderSequence_idx" (verify column list against "Order_orderSequence_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Order_orderSequence_key"'::regclass); -- suffix hint: orderSequence
+-- Restore "Order_idempotencyKey_idx" (verify column list against "Order_idempotencyKey_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Order_idempotencyKey_key"'::regclass); -- suffix hint: idempotencyKey
+-- Restore "SellerOrder_sellerOrderNumber_idx" (verify column list against "SellerOrder_sellerOrderNumber_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"SellerOrder_sellerOrderNumber_key"'::regclass); -- suffix hint: sellerOrderNumber
+-- Restore "Coupon_code_idx" (verify column list against "Coupon_code_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Coupon_code_key"'::regclass); -- suffix hint: code
+-- Restore "Voucher_normalizedCode_idx" (verify column list against "Voucher_normalizedCode_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Voucher_normalizedCode_key"'::regclass); -- suffix hint: normalizedCode
+-- Restore "ShippingPromotion_code_idx" (verify column list against "ShippingPromotion_code_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"ShippingPromotion_code_key"'::regclass); -- suffix hint: code
+-- Restore "ReviewSellerResponse_reviewId_idx" (verify column list against "ReviewSellerResponse_reviewId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"ReviewSellerResponse_reviewId_key"'::regclass); -- suffix hint: reviewId
+-- Restore "ProductRatingSummary_productId_idx" (verify column list against "ProductRatingSummary_productId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"ProductRatingSummary_productId_key"'::regclass); -- suffix hint: productId
+-- Restore "Message_clientMessageId_idx" (verify column list against "Message_clientMessageId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Message_clientMessageId_key"'::regclass); -- suffix hint: clientMessageId
+-- Restore "NotificationTemplate_code_idx" (verify column list against "NotificationTemplate_code_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"NotificationTemplate_code_key"'::regclass); -- suffix hint: code
+-- Restore "CodFinancialObligation_obligationNumber_idx" (verify column list against "CodFinancialObligation_obligationNumber_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"CodFinancialObligation_obligationNumber_key"'::regclass); -- suffix hint: obligationNumber
+-- Restore "SellerRiskProfile_sellerId_idx" (verify column list against "SellerRiskProfile_sellerId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"SellerRiskProfile_sellerId_key"'::regclass); -- suffix hint: sellerId
+-- Restore "ReconciliationRun_runNumber_idx" (verify column list against "ReconciliationRun_runNumber_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"ReconciliationRun_runNumber_key"'::regclass); -- suffix hint: runNumber
+-- Restore "SystemSetting_key_idx" (verify column list against "SystemSetting_key_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"SystemSetting_key_key"'::regclass); -- suffix hint: key
+-- Restore "LauncherIconConfig_applicationType_platform_idx" (verify column list against "LauncherIconConfig_applicationType_platform_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"LauncherIconConfig_applicationType_platform_key"'::regclass); -- suffix hint: applicationType_platform
+-- Restore "StoreEnhancement_storeId_idx" (verify column list against "StoreEnhancement_storeId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"StoreEnhancement_storeId_key"'::regclass); -- suffix hint: storeId
+-- Restore "BannerPlacement_key_idx" (verify column list against "BannerPlacement_key_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"BannerPlacement_key_key"'::regclass); -- suffix hint: key
+-- Restore "SellerPromotionPayment_idempotencyKey_idx" (verify column list against "SellerPromotionPayment_idempotencyKey_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"SellerPromotionPayment_idempotencyKey_key"'::regclass); -- suffix hint: idempotencyKey
+-- Restore "RefundExecutionLock_refundId_idx" (verify column list against "RefundExecutionLock_refundId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"RefundExecutionLock_refundId_key"'::regclass); -- suffix hint: refundId
+-- Restore "WalletAccount_userId_idx" (verify column list against "WalletAccount_userId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"WalletAccount_userId_key"'::regclass); -- suffix hint: userId
+-- Restore "UserRecommendationProfile_userId_idx" (verify column list against "UserRecommendationProfile_userId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"UserRecommendationProfile_userId_key"'::regclass); -- suffix hint: userId
+-- Restore "UserRecommendationProfile_sessionId_idx" (verify column list against "UserRecommendationProfile_sessionId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"UserRecommendationProfile_sessionId_key"'::regclass); -- suffix hint: sessionId
+-- Restore "RecommendationCache_cacheKey_idx" (verify column list against "RecommendationCache_cacheKey_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"RecommendationCache_cacheKey_key"'::regclass); -- suffix hint: cacheKey
+-- Restore "RecommendationModel_modelVersion_idx" (verify column list against "RecommendationModel_modelVersion_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"RecommendationModel_modelVersion_key"'::regclass); -- suffix hint: modelVersion
+-- Restore "RecommendationExperiment_experimentName_idx" (verify column list against "RecommendationExperiment_experimentName_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"RecommendationExperiment_experimentName_key"'::regclass); -- suffix hint: experimentName
+-- Restore "SupportTicket_ticketNumber_idx" (verify column list against "SupportTicket_ticketNumber_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"SupportTicket_ticketNumber_key"'::regclass); -- suffix hint: ticketNumber
+-- Restore "RewardAccount_customerId_idx" (verify column list against "RewardAccount_customerId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"RewardAccount_customerId_key"'::regclass); -- suffix hint: customerId
+-- Restore "RewardAccount_referralCode_idx" (verify column list against "RewardAccount_referralCode_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"RewardAccount_referralCode_key"'::regclass); -- suffix hint: referralCode
+-- Restore "CoinTransaction_idempotencyKey_idx" (verify column list against "CoinTransaction_idempotencyKey_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"CoinTransaction_idempotencyKey_key"'::regclass); -- suffix hint: idempotencyKey
+-- Restore "CoinReservation_idempotencyKey_idx" (verify column list against "CoinReservation_idempotencyKey_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"CoinReservation_idempotencyKey_key"'::regclass); -- suffix hint: idempotencyKey
+-- Restore "ReferralRecord_refereeId_idx" (verify column list against "ReferralRecord_refereeId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"ReferralRecord_refereeId_key"'::regclass); -- suffix hint: refereeId
+-- Restore "FeatureFlag_key_idx" (verify column list against "FeatureFlag_key_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"FeatureFlag_key_key"'::regclass); -- suffix hint: key
+-- Restore "Settlement_settlementNumber_idx" (verify column list against "Settlement_settlementNumber_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"Settlement_settlementNumber_key"'::regclass); -- suffix hint: settlementNumber
+-- Restore "FinancialStatement_statementNumber_idx" (verify column list against "FinancialStatement_statementNumber_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"FinancialStatement_statementNumber_key"'::regclass); -- suffix hint: statementNumber
+-- Restore "FinancialStatement_settlementId_idx" (verify column list against "FinancialStatement_settlementId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"FinancialStatement_settlementId_key"'::regclass); -- suffix hint: settlementId
+-- Restore "AnalyticsSnapshot_snapshotNumber_idx" (verify column list against "AnalyticsSnapshot_snapshotNumber_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"AnalyticsSnapshot_snapshotNumber_key"'::regclass); -- suffix hint: snapshotNumber
+-- Restore "CustomerMembership_userId_idx" (verify column list against "CustomerMembership_userId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"CustomerMembership_userId_key"'::regclass); -- suffix hint: userId
+-- Restore "seller_performance_sellerId_idx" (verify column list against "seller_performance_sellerId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"seller_performance_sellerId_key"'::regclass); -- suffix hint: sellerId
+-- Restore "customer_cod_profiles_customerId_idx" (verify column list against "customer_cod_profiles_customerId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"customer_cod_profiles_customerId_key"'::regclass); -- suffix hint: customerId
+-- Restore "customer_cod_qualifying_orders_orderId_idx" (verify column list against "customer_cod_qualifying_orders_orderId_key" via pg_get_indexdef before running)
+-- SELECT pg_get_indexdef('"customer_cod_qualifying_orders_orderId_key"'::regclass); -- suffix hint: orderId

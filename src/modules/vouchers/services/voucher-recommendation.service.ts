@@ -1,4 +1,5 @@
 import { prisma } from '../../../database/prisma';
+import { config } from '../../../config';
 import { CartEvaluationItem, VoucherCalculationResult } from '../voucher.types';
 import { VoucherCalculationService } from './voucher-calculation.service';
 import { VoucherValidationService } from './voucher-validation.service';
@@ -30,7 +31,12 @@ export class VoucherRecommendationService {
     alternatives: RecommendedVoucherOption[];
     bestCalculation: VoucherCalculationResult | null;
   }> {
-    const { customerId, items, shippingFee = 0, currency = 'SAR' } = params;
+    const {
+      customerId,
+      items,
+      shippingFee = 0,
+      currency = config.marketplace.currency || 'YER',
+    } = params;
     const now = new Date();
 
     // 1. Fetch available active candidate vouchers

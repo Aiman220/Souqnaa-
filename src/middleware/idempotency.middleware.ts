@@ -50,16 +50,30 @@ export async function idempotencyMiddleware(req: Request, res: Response, next: N
     res.setHeader('X-Idempotency-Status', 'ACQUIRED');
     res.setHeader('X-Idempotency-Key', idempotencyKey);
 
-    // Intercept response to record result once completed successfully
+    // Intercept response to record result on 2xx or release lock on error/non-2xx
+    let finalized = false;
     const originalJson = res.json.bind(res);
     res.json = (body: any): Response => {
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        redis.completeIdempotency(idempotencyKey, body, 86400).catch((err) => {
-          console.warn('[Idempotency] Failed to cache completion result:', err?.message);
-        });
+      if (!finalized) {
+        finalized = true;
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          redis.completeIdempotency(idempotencyKey, body, 86400).catch((err) => {
+            console.warn('[Idempotency] Failed to cache completion result:', err?.message);
+          });
+        } else {
+          // Allow safe retries when the mutation failed validation or errored transiently
+          redis.releaseIdempotency(idempotencyKey).catch(() => {});
+        }
       }
       return originalJson(body);
     };
+
+    res.on('close', () => {
+      if (!finalized && !res.writableEnded) {
+        finalized = true;
+        redis.releaseIdempotency(idempotencyKey).catch(() => {});
+      }
+    });
 
     next();
   } catch (error) {

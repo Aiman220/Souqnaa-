@@ -9,6 +9,7 @@ import { SellerFinancialRiskService } from '../commission/seller-financial-risk.
 import { CartAbandonmentJob } from '../../services/jobs/cart-abandonment.job';
 import { cartAbandonmentService } from './abandonment/cart-abandonment.service';
 import { FlashSaleService } from '../flash-sales/flash-sale.service';
+import { campaignPricingService } from '../promotions/services/campaign-pricing.service';
 import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
 import { MoneyUtil } from '../../utils/money.util';
@@ -80,12 +81,26 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
       }
     }
 
+    // Batch resolve active CampaignProduct offers to eliminate N+1 queries
+    const campaignPricingMap = await campaignPricingService.resolveActiveOffersForProducts(
+      cart.items.map((i) => ({
+        id: i.product.id,
+        price: i.product.price,
+        variants: i.variant ? [{ id: i.variant.id, price: i.variant.price }] : [],
+      })),
+      { now }
+    );
+    const resolvedCartCampaignOfferMap = new Map<string, any>();
+
     let subtotal = 0;
     for (const item of cart.items) {
       const storeId = item.product.storeId;
-      let unitPrice = item.variant?.price ?? item.product.price;
+      const basePrice = item.variant?.price ?? item.product.price;
+      let unitPrice: any = basePrice;
+      let compareAtPrice: any = item.variant?.compareAtPrice ?? item.product.compareAtPrice ?? null;
       let isFlashSaleActive = false;
       let reservationExpired = false;
+      let activeCampaignOffer: any = null;
 
       // Flash Sale revalidation from batch cache
       if (item.isFlashSale && item.flashSaleReservationId) {
@@ -110,6 +125,23 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
               flashSaleItemId: null,
             },
           }).catch(console.error);
+        }
+      }
+
+      if (!isFlashSaleActive) {
+        const prodCampaignPricing = campaignPricingMap.get(item.product.id);
+        const candidateOffer = item.variant?.id
+          ? (prodCampaignPricing?.variantOffers.get(item.variant.id) ?? null)
+          : (prodCampaignPricing?.productOffer ?? null);
+        if (
+          candidateOffer &&
+          candidateOffer.availableStock >= item.quantity &&
+          (candidateOffer.purchaseLimit <= 0 || item.quantity <= candidateOffer.purchaseLimit)
+        ) {
+          unitPrice = candidateOffer.campaignPrice;
+          compareAtPrice = candidateOffer.originalPrice;
+          activeCampaignOffer = candidateOffer;
+          resolvedCartCampaignOfferMap.set(item.id, candidateOffer);
         }
       }
 
@@ -147,6 +179,16 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
         sellingUnit: item.product?.sellingUnit || 'PIECE',
         unitDimensionsJson: item.product?.unitDimensionsJson || null,
         unitPrice: TaxMath.toNumber(unitPrice),
+        compareAtPrice: compareAtPrice != null ? TaxMath.toNumber(compareAtPrice) : null,
+        originalPrice: activeCampaignOffer ? activeCampaignOffer.originalPrice : TaxMath.toNumber(basePrice),
+        discountPercent: activeCampaignOffer ? activeCampaignOffer.discountPercent : null,
+        isCampaignOffer: Boolean(activeCampaignOffer),
+        campaignProductId: activeCampaignOffer?.campaignProductId ?? null,
+        campaignId: activeCampaignOffer?.campaignId ?? null,
+        campaignName: activeCampaignOffer?.campaignName ?? null,
+        campaignEndsAt: activeCampaignOffer?.campaignEndAt ?? null,
+        campaignAvailableStock: activeCampaignOffer?.availableStock ?? null,
+        campaignPurchaseLimit: activeCampaignOffer?.purchaseLimit ?? null,
         itemTotal,
         isFlashSale: isFlashSaleActive,
         reservationExpired,
@@ -159,9 +201,14 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
 
     // Calculate authoritative tax preview for cart
     const taxCalculationItems = cart.items.map((ci) => {
-      let unitPrice = ci.variant?.price ?? ci.product.price;
+      let unitPrice: any = ci.variant?.price ?? ci.product.price;
       if (ci.isFlashSale && ci.flashSaleUnitPrice) {
         unitPrice = ci.flashSaleUnitPrice;
+      } else {
+        const campaignOffer = resolvedCartCampaignOfferMap.get(ci.id);
+        if (campaignOffer) {
+          unitPrice = campaignOffer.campaignPrice;
+        }
       }
       return {
         id: ci.id,

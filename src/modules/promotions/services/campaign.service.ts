@@ -1725,7 +1725,7 @@ class CampaignService {
 
     return prisma.$transaction(async (tx) => {
       const cp = await tx.campaignProduct.findUnique({ where: { id: campaignProductId } });
-      if (!cp || cp.status !== 'APPROVED') {
+      if (!cp || (cp.status !== 'APPROVED' && cp.status !== 'ACTIVE')) {
         throw new AppError('منتج الحملة غير متوفر للطلب', 400);
       }
       const available = cp.campaignStock - cp.reservedStock - cp.soldStock;

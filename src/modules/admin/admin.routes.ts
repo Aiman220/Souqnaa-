@@ -231,26 +231,55 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
         _sum: { total: true },
         _count: { id: true },
       }),
-      prisma.sellerOrder.findMany({
-        where: {
-          status: {
-            in: [
-              SellerOrderStatus.CANCELLED_BY_CUSTOMER,
-              SellerOrderStatus.CANCELLED_BY_SELLER,
-              SellerOrderStatus.REJECTED_BY_SELLER,
-              SellerOrderStatus.CANCELLED_BY_ADMIN,
-            ],
-          },
-        },
-        select: {
-          orderId: true,
-          subtotal: true,
-          customerDeliveryCharge: true,
-          deliveryFee: true,
-          taxAmount: true,
-          voucherDiscountAmount: true,
-        },
-      }),
+      prisma.$queryRaw<Array<{
+        cancelled_order_count: number;
+        cancelled_total_exact: string;
+      }>>`
+        WITH cancelled_parents AS (
+          SELECT id, total
+          FROM "Order"
+          WHERE status IN (
+            'CANCELLED_BY_CUSTOMER'::"OrderStatus",
+            'CANCELLED_BY_SELLER'::"OrderStatus",
+            'REJECTED_BY_SELLER'::"OrderStatus",
+            'CANCELLED_BY_ADMIN'::"OrderStatus"
+          )
+        ),
+        cancelled_seller_orders AS (
+          SELECT "orderId",
+                 GREATEST(
+                   0::numeric,
+                   subtotal
+                   + COALESCE("customerDeliveryCharge", "deliveryFee", 0)
+                   + COALESCE("taxAmount", 0)
+                   - COALESCE("voucherDiscountAmount", 0)
+                 ) AS value_exact
+          FROM "SellerOrder"
+          WHERE status IN (
+            'CANCELLED_BY_CUSTOMER'::"SellerOrderStatus",
+            'CANCELLED_BY_SELLER'::"SellerOrderStatus",
+            'REJECTED_BY_SELLER'::"SellerOrderStatus",
+            'CANCELLED_BY_ADMIN'::"SellerOrderStatus"
+          )
+        ),
+        distinct_ids AS (
+          SELECT id AS order_id FROM cancelled_parents
+          UNION
+          SELECT "orderId" AS order_id FROM cancelled_seller_orders
+        )
+        SELECT
+          (SELECT count(*)::int FROM distinct_ids) AS cancelled_order_count,
+          (
+            COALESCE((SELECT sum(total) FROM cancelled_parents), 0::numeric)
+            + COALESCE((
+                SELECT sum(cso.value_exact)
+                FROM cancelled_seller_orders cso
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM cancelled_parents cp WHERE cp.id = cso."orderId"
+                )
+              ), 0::numeric)
+          )::text AS cancelled_total_exact
+      `,
       RefundMetricsService.getCompletedRefundAmount(),
       prisma.order.aggregate({ _sum: { total: true } }),
       prisma.sellerOrder.aggregate({ _sum: { commissionAmount: true } }),
@@ -307,46 +336,11 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
       }).catch(() => []),
     ]);
 
-    const cancelledParentOrders = await prisma.order.findMany({
-      where: {
-        status: {
-          in: [
-            OrderStatus.CANCELLED_BY_CUSTOMER,
-            OrderStatus.CANCELLED_BY_SELLER,
-            OrderStatus.REJECTED_BY_SELLER,
-            OrderStatus.CANCELLED_BY_ADMIN,
-          ],
-        },
-      },
-      select: { id: true, total: true },
-    });
-    const cancelledParentIds = new Set(cancelledParentOrders.map((order) => order.id));
-    const cancelledSellerValues = new Map<string, Prisma.Decimal>();
-    for (const order of totalCancelledSellerOrders) {
-      const value = TaxMath.nonNegativeExact(
-        TaxMath.subtractExact(
-          TaxMath.addExact(
-            TaxMath.addExact(order.subtotal, order.customerDeliveryCharge ?? order.deliveryFee ?? 0),
-            order.taxAmount ?? 0
-          ),
-          order.voucherDiscountAmount ?? 0
-        )
-      );
-      cancelledSellerValues.set(
-        order.orderId,
-        TaxMath.addExact(cancelledSellerValues.get(order.orderId) ?? 0, value)
-      );
-    }
-    let totalCancelledAmount = Array.from(cancelledSellerValues.entries())
-      .filter(([orderId]) => !cancelledParentIds.has(orderId))
-      .reduce((sum, [, amount]) => TaxMath.addExact(sum, amount), new Prisma.Decimal(0));
-    for (const order of cancelledParentOrders) {
-      totalCancelledAmount = TaxMath.addExact(totalCancelledAmount, order.total);
-    }
-    const totalCancelledOrderCount = new Set([
-      ...cancelledParentIds,
-      ...cancelledSellerValues.keys(),
-    ]).size;
+    const cancelledAggRow = Array.isArray(totalCancelledSellerOrders)
+      ? totalCancelledSellerOrders[0]
+      : undefined;
+    const totalCancelledAmount = new Prisma.Decimal(cancelledAggRow?.cancelled_total_exact || '0');
+    const totalCancelledOrderCount = Number(cancelledAggRow?.cancelled_order_count || 0);
 
     ResponseUtil.success(res, {
       kpis: {
@@ -824,20 +818,54 @@ router.put('/customers/:id', async (req: Request, res: Response, next: NextFunct
 router.delete('/customers/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
-    const existing = await prisma.user.findUnique({
-      where: { id },
-      include: { _count: { select: { orders: true } } },
-    });
+    const [
+      existing,
+      orderCount,
+      depositCount,
+      withdrawalCount,
+      refundCount,
+      sellerCount,
+      walletAccount,
+    ] = await Promise.all([
+      prisma.user.findUnique({ where: { id } }),
+      prisma.order.count({ where: { userId: id } }),
+      prisma.walletDeposit.count({ where: { userId: id } }),
+      prisma.customerWalletWithdrawal.count({ where: { userId: id } }),
+      prisma.refundRequest.count({ where: { customerId: id } }),
+      prisma.seller.count({ where: { userId: id } }),
+      prisma.walletAccount.findUnique({
+        where: { userId: id },
+        select: { id: true, availableBalance: true, pendingBalance: true },
+      }),
+    ]);
     if (!existing) throw new AppError('حساب العميل غير موجود', 404);
 
-    // If customer has orders, soft-delete / deactivate to preserve historical integrity
-    if (existing._count.orders > 0) {
+    let walletHistoryCount = 0;
+    if (walletAccount) {
+      const [ledgerCount, txCount] = await Promise.all([
+        prisma.walletLedgerEntry.count({ where: { walletAccountId: walletAccount.id } }),
+        prisma.walletTransaction.count({ where: { walletAccountId: walletAccount.id } }),
+      ]);
+      walletHistoryCount = ledgerCount + txCount;
+    }
+
+    // Soft-delete / deactivate if ANY order, wallet ledger, deposit, withdrawal, refund, or seller link exists
+    const hasFinancialHistory =
+      orderCount > 0 ||
+      depositCount > 0 ||
+      withdrawalCount > 0 ||
+      refundCount > 0 ||
+      sellerCount > 0 ||
+      walletHistoryCount > 0 ||
+      Boolean(walletAccount && (Number(walletAccount.availableBalance) > 0 || Number(walletAccount.pendingBalance) > 0));
+
+    if (hasFinancialHistory) {
       await prisma.user.update({
         where: { id },
         data: { isActive: false },
       });
-      await logAdminAction(req.user?.userId, 'CUSTOMER_SOFT_DELETED', 'customers', { id, reason: 'Had orders, deactivated' }, req);
-      ResponseUtil.success(res, null, 'نظراً لوجود طلبات سابقة مرتبطة بالعميل، تم إيقاف الحساب وأرشفته للحفاظ على سجلات الفواتير');
+      await logAdminAction(req.user?.userId, 'CUSTOMER_SOFT_DELETED', 'customers', { id, reason: 'Had financial/order records, deactivated' }, req);
+      ResponseUtil.success(res, null, 'نظراً لوجود طلبات أو سجلات مالية مرتبطة بالعميل، تم إيقاف الحساب وأرشفته للحفاظ على السجلات المالية');
     } else {
       await prisma.user.delete({ where: { id } });
       await logAdminAction(req.user?.userId, 'CUSTOMER_DELETED', 'customers', { id }, req);

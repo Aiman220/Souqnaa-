@@ -1,5 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { prisma } from '../../../database/prisma';
+import { config } from '../../../config';
 import { authenticate, optionalAuth } from '../../../middleware/auth.middleware';
 import { ResponseUtil } from '../../../utils/response.util';
 import { AppError } from '../../../middleware/error.middleware';
@@ -7,7 +8,69 @@ import { VoucherService } from '../voucher.service';
 import { VoucherClaimService } from '../services/voucher-claim.service';
 import { VoucherCalculationService } from '../services/voucher-calculation.service';
 import { VoucherRecommendationService } from '../services/voucher-recommendation.service';
-import { CartEvaluationItem } from '../voucher.types';
+import { VoucherValidationService } from '../services/voucher-validation.service';
+import { TaxMath } from '../../tax/tax.math';
+import {
+  CartEvaluationItem,
+  VoucherErrorCode,
+  VOUCHER_ERROR_MESSAGES,
+} from '../voucher.types';
+
+async function enrichEvaluationItems(rawItems: any[]): Promise<CartEvaluationItem[]> {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) return [];
+  const productIds = Array.from(
+    new Set(rawItems.map((it) => String(it?.productId || '')).filter(Boolean))
+  );
+  const products =
+    productIds.length > 0
+      ? await prisma.product.findMany({
+          where: { id: { in: productIds } },
+          select: {
+            id: true,
+            storeId: true,
+            categoryId: true,
+            nameAr: true,
+            nameEn: true,
+            store: { select: { sellerId: true } },
+          },
+        })
+      : [];
+  const productMap = new Map(products.map((p) => [p.id, p]));
+
+  return rawItems.map((it, idx) => {
+    const prod = productMap.get(String(it?.productId || ''));
+    const unitPrice = TaxMath.toNumber(it?.unitPrice ?? 0);
+    const quantity = Math.max(1, parseInt(String(it?.quantity ?? 1), 10) || 1);
+    const flashSaleUnitPrice =
+      it?.flashSaleUnitPrice !== undefined && it?.flashSaleUnitPrice !== null
+        ? TaxMath.toNumber(it.flashSaleUnitPrice)
+        : null;
+    const effectivePrice =
+      Boolean(it?.isFlashSale) && flashSaleUnitPrice !== null
+        ? flashSaleUnitPrice
+        : unitPrice;
+    const resolvedSellerId =
+      prod?.store?.sellerId ||
+      (it?.sellerId && it.sellerId !== 'seller' ? String(it.sellerId) : '');
+
+    return {
+      id: String(it?.id || it?.cartItemId || `${it?.productId || 'item'}_${idx}`),
+      cartItemId: it?.cartItemId ? String(it.cartItemId) : undefined,
+      productId: String(it?.productId || ''),
+      variantId: it?.variantId ? String(it.variantId) : null,
+      storeId: String(it?.storeId || prod?.storeId || ''),
+      sellerId: resolvedSellerId,
+      categoryId: it?.categoryId || prod?.categoryId || null,
+      productNameAr: String(it?.productNameAr || prod?.nameAr || ''),
+      productNameEn: String(it?.productNameEn || prod?.nameEn || ''),
+      unitPrice,
+      quantity,
+      totalPrice: TaxMath.multiply(effectivePrice, quantity),
+      isFlashSale: Boolean(it?.isFlashSale),
+      flashSaleUnitPrice,
+    };
+  });
+}
 
 const router = Router();
 
@@ -124,7 +187,10 @@ router.post('/validate', optionalAuth, async (req: Request, res: Response, next:
     if (!code) throw new AppError('رمز القسيمة مطلوب', 400);
 
     const customerId = (req as any).user?.userId;
-    const voucher = await VoucherService.validateCode(code, customerId, items);
+    const enrichedItems = Array.isArray(items) && items.length > 0
+      ? await enrichEvaluationItems(items)
+      : undefined;
+    const voucher = await VoucherService.validateCode(code, customerId, enrichedItems);
     ResponseUtil.success(res, voucher, 'القسيمة صالحة للاستخدام');
   } catch (error) {
     next(error);
@@ -134,27 +200,71 @@ router.post('/validate', optionalAuth, async (req: Request, res: Response, next:
 // POST /api/v1/vouchers/calculate — Calculate discounts for cart
 router.post('/calculate', optionalAuth, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { voucherCodes = [], shippingFee = 0, items = [], currency = 'SAR' } = req.body;
+    const {
+      voucherCodes = [],
+      shippingFee = 0,
+      items = [],
+      currency = config.marketplace.currency || 'YER',
+    } = req.body;
     const customerId = (req as any).user?.userId;
+    const enrichedItems = await enrichEvaluationItems(items);
 
-    // Resolve vouchers from codes
-    const vouchers = await prisma.voucher.findMany({
-      where: {
-        code: { in: voucherCodes.map((c: string) => c.trim()) },
-      },
-      include: {
-        products: true,
-        categories: true,
-      },
-    });
+    const requestedCodes: string[] = Array.isArray(voucherCodes)
+      ? Array.from(
+          new Set(
+            voucherCodes
+              .map((c: unknown) => String(c ?? '').trim())
+              .filter((c: string) => c.length > 0)
+          )
+        )
+      : [];
+
+    const normalizedPairs = requestedCodes.map((raw) => ({
+      raw,
+      normalized: VoucherValidationService.normalizeCode(raw),
+    }));
+    const uniqueNormalized = Array.from(
+      new Set(normalizedPairs.map((p) => p.normalized).filter(Boolean))
+    );
+
+    const vouchers =
+      uniqueNormalized.length > 0
+        ? await prisma.voucher.findMany({
+            where: {
+              normalizedCode: { in: uniqueNormalized },
+            },
+            include: {
+              products: true,
+              categories: true,
+              seller: { include: { stores: { select: { id: true, name: true, logo: true } } } },
+            },
+          })
+        : [];
+
+    const foundNormalizedSet = new Set(vouchers.map((v) => v.normalizedCode));
+    const missingRejected = normalizedPairs
+      .filter((p) => !foundNormalizedSet.has(p.normalized))
+      .map((p) => {
+        const meta = VOUCHER_ERROR_MESSAGES[VoucherErrorCode.VOUCHER_NOT_FOUND];
+        return {
+          code: p.raw.toUpperCase(),
+          reasonCode: VoucherErrorCode.VOUCHER_NOT_FOUND,
+          reasonAr: meta.ar,
+          reasonEn: meta.en,
+        };
+      });
 
     const result = await VoucherCalculationService.calculateCartDiscounts({
       customerId,
-      items,
-      shippingFee,
+      items: enrichedItems,
+      shippingFee: Math.max(0, TaxMath.toNumber(shippingFee ?? 0)),
       vouchers,
       currency,
     });
+
+    if (missingRejected.length > 0) {
+      result.rejectedVouchers = [...missingRejected, ...result.rejectedVouchers];
+    }
 
     ResponseUtil.success(res, result);
   } catch (error) {
@@ -165,13 +275,18 @@ router.post('/calculate', optionalAuth, async (req: Request, res: Response, next
 // POST /api/v1/vouchers/recommend-best — Automatic best voucher engine
 router.post('/recommend-best', optionalAuth, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { items = [], shippingFee = 0, currency = 'SAR' } = req.body;
+    const {
+      items = [],
+      shippingFee = 0,
+      currency = config.marketplace.currency || 'YER',
+    } = req.body;
     const customerId = (req as any).user?.userId;
+    const enrichedItems = await enrichEvaluationItems(items);
 
     const result = await VoucherRecommendationService.recommendBestVouchers({
       customerId,
-      items,
-      shippingFee,
+      items: enrichedItems,
+      shippingFee: Math.max(0, TaxMath.toNumber(shippingFee ?? 0)),
       currency,
     });
 

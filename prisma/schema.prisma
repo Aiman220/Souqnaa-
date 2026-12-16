@@ -729,6 +729,8 @@ model UserRole {
   role   Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
 
   @@id([userId, roleId])
+
+  @@index([roleId])
 }
 
 model RolePermission {
@@ -738,6 +740,8 @@ model RolePermission {
   permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
 
   @@id([roleId, permissionId])
+
+  @@index([permissionId])
 }
 
 model Customer {
@@ -1036,6 +1040,10 @@ model Address {
 
   @@index([userId])
   @@index([cityId])
+
+  @@index([storeId])
+  @@index([districtId])
+  @@index([neighborhoodId])
 }
 
 // ==========================================
@@ -1527,6 +1535,8 @@ model Category {
 
   @@index([slug])
   @@index([parentId])
+
+  @@index([isActive, sortOrder])
 }
 
 model Brand {
@@ -1759,6 +1769,8 @@ model CartItem {
   @@index([cartId, productId, variantId])
   @@index([flashSaleItemId])
   @@index([flashSaleReservationId])
+
+  @@index([variantId])
 }
 
 // ==========================================
@@ -1853,6 +1865,8 @@ model Order {
   @@index([userId, status, createdAt(sort: Desc)])
   @@index([status, createdAt(sort: Desc)])
   @@index([createdAt(sort: Desc)])
+
+  @@index([deliveryAddressId])
 }
 
 
@@ -1925,6 +1939,9 @@ model SellerOrder {
   @@index([sellerId, status])
   @@index([sellerId, status, createdAt(sort: Desc)])
   @@index([status, createdAt(sort: Desc)])
+
+  @@index([deliveryMethodId])
+  @@index([createdAt(sort: Desc)])
 }
 
 model SellerOrderPrintLog {
@@ -2313,6 +2330,8 @@ model VoucherProduct {
   @@unique([voucherId, productId, variantId])
   @@index([voucherId])
   @@index([productId])
+
+  @@index([variantId])
 }
 
 model VoucherCategory {
@@ -2497,6 +2516,8 @@ model PromotionUsage {
   @@index([shippingPromotionId])
   @@index([orderId])
   @@index([status])
+
+  @@index([reservationId])
 }
 
 model PromotionEligibilityAudit {
@@ -2791,6 +2812,8 @@ model FlashSaleSellerSubmission {
   @@index([sellerId])
   @@index([productId])
   @@index([status])
+
+  @@index([variantId])
 }
 
 model FlashSaleReservation {
@@ -3002,6 +3025,8 @@ model ReviewHelpfulVote {
 
   @@unique([reviewId, userId])
   @@index([reviewId])
+
+  @@index([userId])
 }
 
 model ReviewReport {
@@ -3022,6 +3047,8 @@ model ReviewReport {
   @@unique([reviewId, reporterId])  // one report per reviewer
   @@index([reviewId, status])
   @@index([status, createdAt])
+
+  @@index([reporterId])
 }
 
 model ReviewModerationHistory {
@@ -3183,6 +3210,8 @@ model Notification {
   @@index([userId, isRead])
   @@index([userId, createdAt(sort: Desc)])
   @@index([userId, recipientType, createdAt(sort: Desc)])
+
+  @@index([recipientType, isRead, createdAt(sort: Desc)])
 }
 
 model NotificationDevice {
@@ -3299,6 +3328,9 @@ model NotificationDelivery {
   @@index([recipientId])
   @@index([status])
   @@index([channel])
+
+  @@index([deviceId])
+  @@index([status, createdAt(sort: Desc)])
 }
 
 model NotificationAuditLog {
@@ -3411,6 +3443,9 @@ model Withdrawal {
   @@index([sellerId])
   @@index([status])
   @@index([createdAt])
+
+  @@index([savedWalletId])
+  @@index([status, createdAt(sort: Desc)])
 }
 
 enum DepositStatus {
@@ -3455,6 +3490,9 @@ model WalletDeposit {
   @@index([userType])
   @@index([status])
   @@index([createdAt])
+
+  @@index([reviewedByAdminId])
+  @@index([status, createdAt(sort: Desc)])
 }
 
 enum OutstandingStatus {
@@ -3548,6 +3586,11 @@ model CodFinancialObligation {
   @@index([obligationNumber])
   @@index([createdAt])
   @@index([sellerId, status])
+
+  @@index([orderId])
+  @@index([depositId])
+  @@index([outstandingId])
+  @@index([verifiedByAdminId])
 }
 
 enum SellerRiskTier {
@@ -3803,6 +3846,8 @@ model Dispute {
   @@index([status])
   @@index([orderId])
   @@index([createdAt(sort: Desc)])
+
+  @@index([status, createdAt(sort: Desc)])
 }
 
 model AuditLog {
@@ -4287,6 +4332,8 @@ model PromotionalBanner {
   @@index([priority])
   @@index([displayOrder])
   @@index([isActive])
+
+  @@index([deepLinkId])
 }
 
 model BannerTranslation {
@@ -4404,6 +4451,8 @@ model CampaignAttribution {
   @@index([bannerId])
   @@index([customerId])
   @@index([orderId])
+
+  @@index([placementId])
 }
 
 model BannerFrequencyCap {
@@ -4476,6 +4525,8 @@ model CampaignProduct {
   @@index([storeId])
   @@index([productId])
   @@index([status])
+
+  @@index([variantId])
 }
 
 // Mega Campaign participating sellers
@@ -4494,6 +4545,8 @@ model CampaignSeller {
   @@unique([campaignId, sellerId])
   @@index([campaignId])
   @@index([sellerId])
+
+  @@index([storeId])
 }
 
 // ==========================================
@@ -4642,6 +4695,8 @@ model SellerPromotion {
   @@index([startAt, endAt])
   @@index([status])
   @@index([createdAt])
+
+  @@index([packageId])
 }
 
 /// Links a seller promotion to specific products or stores.
@@ -4970,6 +5025,9 @@ model RefundRequest {
   @@index([createdAt])
   @@index([customerId, createdAt(sort: Desc)])
   @@index([sellerId, status, createdAt(sort: Desc)])
+
+  @@index([reasonId])
+  @@index([status, createdAt(sort: Desc)])
 }
 
 model SellerRefundDecision {
@@ -5075,6 +5133,9 @@ model CustomerWalletWithdrawal {
   @@index([userId])
   @@index([status])
   @@index([createdAt])
+
+  @@index([savedWalletId])
+  @@index([assignedAdminId])
 }
 
 model WalletAccount {
@@ -5105,6 +5166,7 @@ model WalletLedgerEntry {
   balanceAfter    Decimal  @db.Decimal(24, 2)
   referenceType   String         // REFUND, MANUAL_TRANSFER, ADJUSTMENT, WITHDRAWAL
   referenceId     String?
+  idempotencyKey  String?        @unique
   status          WalletTxStatus @default(COMPLETED)
   description     String?
   createdAt       DateTime       @default(now())
@@ -5114,6 +5176,9 @@ model WalletLedgerEntry {
   @@index([walletAccountId])
   @@index([referenceType, referenceId])
   @@index([createdAt])
+
+  @@index([createdBy])
+  @@index([walletAccountId, status, createdAt(sort: Desc)])
 }
 
 model WalletTransaction {
@@ -5171,6 +5236,9 @@ model ManualWalletTransferRequest {
   @@index([status])
   @@index([walletProvider])
   @@index([createdAt])
+
+  @@index([assignedAdminId])
+  @@index([verifiedByAdminId])
 }
 
 model TransferProof {
@@ -5206,6 +5274,9 @@ model RefundRequestItem {
 
   @@index([refundRequestId])
   @@index([orderItemId])
+
+  @@index([productId])
+  @@index([variantId])
 }
 
 model RefundEvidence {
@@ -5282,6 +5353,9 @@ model FinancialTransaction {
   @@index([sellerId])
   @@index([type])
   @@index([createdAt])
+
+  @@index([type, createdAt(sort: Desc)])
+  @@index([sellerId, createdAt(sort: Desc)])
 }
 
 model RefundSnapshot {
@@ -5622,6 +5696,8 @@ model SupportConversation {
   @@index([createdAt])
   @@index([requesterId])
   @@index([status, priority, createdAt])
+
+  @@index([categoryId])
 }
 
 model SupportTicket {
@@ -5660,6 +5736,8 @@ model SupportTicket {
   @@index([relatedOrderId])
   @@index([relatedSellerOrderId])
   @@index([relatedProductId])
+
+  @@index([categoryId])
 }
 
 model SupportCategory {
@@ -5684,6 +5762,8 @@ model SupportCategory {
 
   @@index([active])
   @@index([requesterType])
+
+  @@index([departmentId])
 }
 
 model SupportDepartment {
@@ -5765,6 +5845,11 @@ model SupportConversationTransfer {
   createdAt         DateTime            @default(now())
 
   @@index([conversationId])
+
+  @@index([fromAgentId])
+  @@index([toAgentId])
+  @@index([fromDepartmentId])
+  @@index([toDepartmentId])
 }
 
 model SupportQuickReply {
@@ -5818,6 +5903,8 @@ model SupportRating {
   @@index([conversationId])
   @@index([ticketId])
   @@index([rating])
+
+  @@index([userId])
 }
 
 model SupportSlaPolicy {
@@ -6129,6 +6216,8 @@ model CustomerMissionProgress {
 
   @@unique([customerId, missionId])
   @@index([customerId, completed])
+
+  @@index([missionId])
 }
 
 /// Daily Check-in claim records (§24, §25, §26)
@@ -6300,6 +6389,8 @@ model FeatureFlagAuditLog {
   @@index([featureKey])
   @@index([changedBy])
   @@index([createdAt])
+
+  @@index([featureFlagId])
 }
 
 // ==========================================
@@ -7131,6 +7222,8 @@ model MembershipOverride {
   @@index([userId])
   @@index([overrideTierId])
   @@index([isActive])
+
+  @@index([membershipId])
 }
 
 model MembershipAuditLog {
@@ -7153,6 +7246,9 @@ model MembershipAuditLog {
   @@index([actorId])
   @@index([changeType])
   @@index([createdAt])
+
+  @@index([previousTierId])
+  @@index([newTierId])
 }
 
 // ==========================================
@@ -7479,6 +7575,8 @@ model SellerPerformanceSnapshot {
   @@index([calculatedAt(sort: Desc)])
   @@index([sellerId, calculatedAt(sort: Desc)])
   @@map("seller_performance_snapshots")
+
+  @@index([sellerPerformanceId])
 }
 
 model SellerPerformanceEvent {

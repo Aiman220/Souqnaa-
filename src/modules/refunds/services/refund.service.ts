@@ -606,9 +606,7 @@ export class RefundService {
   static async sellerAccept(refundId: string, sellerUserId: string, reason?: string) {
     const updated = await prisma.$transaction(async (tx) => {
       // Concurrency control: acquire database row lock on the refund record to prevent racing decisions
-      try {
-        await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refundId);
-      } catch (_) {}
+      await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "RefundRequest" WHERE "id" = ${refundId} FOR UPDATE`;
 
       const refund = await tx.refundRequest.findUnique({
         where: { id: refundId },
@@ -798,9 +796,7 @@ export class RefundService {
 
     const updated = await prisma.$transaction(async (tx) => {
       // Concurrency control: acquire database row lock on the refund record to prevent racing decisions
-      try {
-        await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refundId);
-      } catch (_) {}
+      await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "RefundRequest" WHERE "id" = ${refundId} FOR UPDATE`;
 
       const refund = await tx.refundRequest.findUnique({
         where: { id: refundId },
@@ -1040,9 +1036,7 @@ export class RefundService {
 
     const updated = await prisma.$transaction(async (tx) => {
       // Concurrency control: acquire database row lock on the refund record to prevent racing decisions
-      try {
-        await tx.$executeRawUnsafe(`SELECT id FROM "RefundRequest" WHERE id = $1 FOR UPDATE`, refundId);
-      } catch (_) {}
+      await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "RefundRequest" WHERE "id" = ${refundId} FOR UPDATE`;
 
       const refund = await tx.refundRequest.findUnique({
         where: { id: refundId },

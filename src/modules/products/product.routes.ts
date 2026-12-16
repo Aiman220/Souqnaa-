@@ -368,7 +368,11 @@ router.get('/:id', storefrontLimiter, optionalAuth, async (req: Request, res: Re
       }
     }
     const locale = req.headers['accept-language']?.includes('en') ? 'en' : 'ar';
-    const formatted = await formatProductWithCampaign(product, locale);
+    const preferredCampaignId =
+      typeof req.query.campaignId === 'string' && req.query.campaignId.trim().length > 0
+        ? req.query.campaignId.trim()
+        : null;
+    const formatted = await formatProductWithCampaign(product, locale, preferredCampaignId);
 
     const isCityDiscoveryActive = await RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery', {
       userId: (req as any).user?.userId,

@@ -7,12 +7,42 @@ export interface RedisHealthStatus {
   latencyMs: number;
   mode: 'upstash_redis' | 'local_redis' | 'memory_fallback';
   connected: boolean;
+  fallbackActive?: boolean;
+  restConfigured?: boolean;
+  restReachable?: boolean;
   error?: string;
+}
+
+export interface RedisCacheMetrics {
+  hits: number;
+  misses: number;
+  l1Hits: number;
+  l2Hits: number;
+  errors: number;
+  fallbacks: number;
+  memoryCacheEntries: number;
+  maxMemoryCacheEntries: number;
 }
 
 export interface LockResult {
   acquired: boolean;
   token: string;
+}
+
+const MAX_MEMORY_CACHE_ENTRIES = 5000;
+const L1_MAX_TTL_MS = 30_000;
+const ERROR_LOG_THROTTLE_MS = 60_000;
+
+/**
+ * Financial state MUST NEVER be cached as authoritative data in Redis/memory.
+ * Cache invalidation keys (e.g. `order_summary:*`) are fine to delete, and
+ * `idempotency:`/`lock:` namespaces are coordination primitives, not balances.
+ */
+const FORBIDDEN_FINANCIAL_CACHE_KEY_RE = /^(wallet|balance|ledger|settlement|seller_balance|payout|refund_amount|financial_tx):/i;
+
+function escapeGlobToRegex(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp('^' + escaped + '$');
 }
 
 class RedisService {
@@ -22,6 +52,47 @@ class RedisService {
   private memoryCache = new Map<string, { value: string; expiry: number }>();
   private memorySets = new Map<string, Set<string>>();
   private memoryCounters = new Map<string, number>();
+  private lastErrorLogAt = 0;
+  private metrics = { hits: 0, misses: 0, l1Hits: 0, l2Hits: 0, errors: 0, fallbacks: 0 };
+
+  private logThrottledError(context: string, message: string): void {
+    this.metrics.errors++;
+    const now = Date.now();
+    if (now - this.lastErrorLogAt >= ERROR_LOG_THROTTLE_MS) {
+      this.lastErrorLogAt = now;
+      console.warn(`[Redis] ${context}: ${message}`);
+    }
+  }
+
+  private setMemoryEntry(key: string, value: string, expiryMs: number): void {
+    if (this.memoryCache.size >= MAX_MEMORY_CACHE_ENTRIES && !this.memoryCache.has(key)) {
+      const now = Date.now();
+      for (const [k, v] of this.memoryCache) {
+        if (v.expiry > 0 && v.expiry <= now) this.memoryCache.delete(k);
+        if (this.memoryCache.size < MAX_MEMORY_CACHE_ENTRIES) break;
+      }
+      if (this.memoryCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
+        const oldestKey = this.memoryCache.keys().next().value;
+        if (oldestKey !== undefined) this.memoryCache.delete(oldestKey);
+      }
+    }
+    this.memoryCache.set(key, { value, expiry: expiryMs });
+  }
+
+  /**
+   * Builds a namespaced cache key using the configured environment prefix.
+   */
+  buildKey(...parts: string[]): string {
+    const prefix = config.redis.keyPrefix || 'souqna:';
+    const normalized = prefix.endsWith(':') ? prefix : `${prefix}:`;
+    return `${normalized}${parts.join(':')}`;
+  }
+
+  private assertNotFinancialCacheKey(key: string): void {
+    if (FORBIDDEN_FINANCIAL_CACHE_KEY_RE.test(key)) {
+      throw new Error(`[Redis] Refusing to cache authoritative financial state under key "${key}"`);
+    }
+  }
 
   constructor() {
     try {
@@ -58,8 +129,9 @@ class RedisService {
         console.warn(`[Redis] Server not reachable (${err.message}). Using in-memory cache fallback.`);
       });
 
-      this.client.on('error', () => {
+      this.client.on('error', (err) => {
         this.isConnected = false;
+        this.logThrottledError('connection error', err?.message || 'unknown');
       });
 
       this.client.on('connect', () => {
@@ -77,10 +149,13 @@ class RedisService {
   // ── String / JSON ─────────────────────────────────────────────────────────
 
   async get(key: string): Promise<string | null> {
+    this.assertNotFinancialCacheKey(key);
     // 1. Check L1 in-memory cache first (0ms latency, eliminates transatlantic network hops)
     const item = this.memoryCache.get(key);
     if (item) {
       if (item.expiry === 0 || Date.now() < item.expiry) {
+        this.metrics.hits++;
+        this.metrics.l1Hits++;
         return item.value;
       }
       this.memoryCache.delete(key);
@@ -89,22 +164,39 @@ class RedisService {
     // 2. Fetch from Redis (L2) if connected
     if (this.isConnected && this.client) {
       try {
-        const val = await this.client.get(key);
+        const [val, ttlSec] = await Promise.all([
+          this.client.get(key),
+          this.client.ttl(key).catch(() => -1),
+        ]);
         if (val !== null) {
-          // Cache in L1 memory for up to 30s to make subsequent queries instant
-          this.memoryCache.set(key, { value: val, expiry: Date.now() + 30000 });
+          this.metrics.hits++;
+          this.metrics.l2Hits++;
+          // Respect shorter Redis TTLs so L1 never serves expired values past L2 expiration
+          const l1Ms = ttlSec > 0 ? Math.min(ttlSec * 1000, L1_MAX_TTL_MS) : L1_MAX_TTL_MS;
+          this.setMemoryEntry(key, val, Date.now() + l1Ms);
+          return val;
         }
-        return val;
-      } catch (_) {}
+        this.metrics.misses++;
+        return null;
+      } catch (err: any) {
+        this.logThrottledError('get failed', err?.message || 'unknown');
+      }
+    } else {
+      this.metrics.fallbacks++;
     }
 
+    this.metrics.misses++;
     return null;
   }
 
   async set(key: string, value: string, ttlSeconds = 0): Promise<void> {
-    // 1. Update L1 in-memory cache immediately (0ms)
-    const expiry = ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : 0;
-    this.memoryCache.set(key, { value, expiry });
+    this.assertNotFinancialCacheKey(key);
+    // 1. Update bounded L1 in-memory cache immediately (cap L1 TTL to L1_MAX_TTL_MS when L2 is active)
+    const effectiveL1Ms = ttlSeconds > 0
+      ? (this.isConnected ? Math.min(ttlSeconds * 1000, L1_MAX_TTL_MS) : ttlSeconds * 1000)
+      : (this.isConnected ? L1_MAX_TTL_MS : 0);
+    const expiry = effectiveL1Ms > 0 ? Date.now() + effectiveL1Ms : 0;
+    this.setMemoryEntry(key, value, expiry);
 
     // 2. Write through to Redis (L2)
     if (this.isConnected && this.client) {
@@ -115,7 +207,11 @@ class RedisService {
           await this.client.set(key, value);
         }
         return;
-      } catch (_) {}
+      } catch (err: any) {
+        this.logThrottledError('set failed', err?.message || 'unknown');
+      }
+    } else {
+      this.metrics.fallbacks++;
     }
   }
 
@@ -213,8 +309,8 @@ class RedisService {
    * Clears matching keys from L1 memory and uses Redis SCAN stream for L2.
    */
   async delPattern(pattern: string): Promise<void> {
-    // 1. Invalidate matching L1 memory keys
-    const regexPattern = new RegExp('^' + pattern.replace(/\*/g, '.*') + '$');
+    // 1. Invalidate matching L1 memory keys with properly escaped glob-to-regex conversion
+    const regexPattern = escapeGlobToRegex(pattern);
     for (const key of this.memoryCache.keys()) {
       if (regexPattern.test(key)) {
         this.memoryCache.delete(key);
@@ -551,10 +647,17 @@ class RedisService {
             return { isFirstAttempt: false, status: 'COMPLETED' };
           }
         }
-      } catch (_) {}
+      } catch (err: any) {
+        this.logThrottledError('acquireIdempotency failed', err?.message || 'unknown');
+        if (config.env !== 'development' && config.env !== 'test') {
+          throw new Error('Shared Redis is unavailable for idempotency state');
+        }
+      }
+    } else if (config.env !== 'development' && config.env !== 'test') {
+      throw new Error('Shared Redis is unavailable for idempotency state');
     }
 
-    // In-memory fallback
+    // In-memory fallback (isolated development/test environments only)
     const existing = this.memoryCache.get(key);
     const now = Date.now();
     if (existing && (existing.expiry === 0 || existing.expiry > now)) {
@@ -566,7 +669,7 @@ class RedisService {
       }
     }
 
-    this.memoryCache.set(key, { value: initialPayload, expiry: now + ttlSeconds * 1000 });
+    this.setMemoryEntry(key, initialPayload, now + ttlSeconds * 1000);
     return { isFirstAttempt: true, status: 'PENDING' };
   }
 
@@ -580,18 +683,70 @@ class RedisService {
   ): Promise<void> {
     const key = `idempotency:${idempotencyKey}`;
     const payload = JSON.stringify({ status: 'COMPLETED', completedAt: Date.now(), result });
-    await this.set(key, payload, ttlSeconds);
+    await this.setAuthoritative(key, payload, ttlSeconds);
+  }
+
+  /**
+   * Release a pending idempotency key after a non-2xx or aborted request so retries succeed.
+   */
+  async releaseIdempotency(idempotencyKey: string): Promise<void> {
+    const key = `idempotency:${idempotencyKey}`;
+    await this.deleteAuthoritative(key);
   }
 
   // ── Observability & Health Check ──────────────────────────────────────────
 
+  getCacheMetrics(): RedisCacheMetrics {
+    return {
+      ...this.metrics,
+      memoryCacheEntries: this.memoryCache.size,
+      maxMemoryCacheEntries: MAX_MEMORY_CACHE_ENTRIES,
+    };
+  }
+
+  /**
+   * Verifies Upstash Redis REST API connectivity if configured (non-blocking, 3s timeout).
+   */
+  async pingRest(): Promise<{ configured: boolean; reachable: boolean; latencyMs: number; error?: string }> {
+    const restUrl = process.env.UPSTASH_REDIS_REST_URL?.trim();
+    const restToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+    if (!restUrl || !restToken) {
+      return { configured: false, reachable: false, latencyMs: 0 };
+    }
+    const start = Date.now();
+    try {
+      const response = await fetch(`${restUrl.replace(/\/$/, '')}/ping`, {
+        headers: { Authorization: `Bearer ${restToken}` },
+        signal: AbortSignal.timeout(3000),
+      });
+      return {
+        configured: true,
+        reachable: response.ok,
+        latencyMs: Date.now() - start,
+        ...(response.ok ? {} : { error: `HTTP ${response.status}` }),
+      };
+    } catch (err: any) {
+      return {
+        configured: true,
+        reachable: false,
+        latencyMs: Date.now() - start,
+        error: err?.cause?.code || err?.message || 'unreachable',
+      };
+    }
+  }
+
   /**
    * Ping Redis to test connectivity and measure round-trip latency.
+   * Accurately reports ok=false when Redis is unreachable (memory fallback active)
+   * so readiness endpoints report degraded cache state instead of false healthy.
    */
   async ping(): Promise<RedisHealthStatus> {
     const start = Date.now();
     const isUpstash = Boolean(
       (config.redis.url || config.redis.host || '').includes('upstash.io')
+    );
+    const restConfigured = Boolean(
+      process.env.UPSTASH_REDIS_REST_URL?.trim() && process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
     );
     const mode = this.isConnected
       ? (isUpstash ? 'upstash_redis' : 'local_redis')
@@ -606,6 +761,8 @@ class RedisService {
           latencyMs,
           mode,
           connected: true,
+          fallbackActive: false,
+          restConfigured,
         };
       } catch (err: any) {
         return {
@@ -613,16 +770,20 @@ class RedisService {
           latencyMs: Date.now() - start,
           mode: 'memory_fallback',
           connected: false,
+          fallbackActive: true,
+          restConfigured,
           error: err.message,
         };
       }
     }
 
     return {
-      ok: true,
+      ok: false,
       latencyMs: 0,
       mode: 'memory_fallback',
       connected: false,
+      fallbackActive: true,
+      restConfigured,
       error: 'Redis offline; memory fallback active',
     };
   }

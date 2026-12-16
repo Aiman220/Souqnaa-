@@ -81,7 +81,9 @@ export class QueueService {
           host: config.redis.host,
           port: config.redis.port,
           password: config.redis.password,
-          tls: config.redis.tls ? { rejectUnauthorized: false } : undefined,
+          tls: config.redis.tls
+            ? { rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false' }
+            : undefined,
           maxRetriesPerRequest: null,
         };
   }

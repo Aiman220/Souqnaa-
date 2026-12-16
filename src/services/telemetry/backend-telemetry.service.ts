@@ -8,6 +8,13 @@
  * - Bounded memory usage via a fixed-size rolling reservoir (max 1000 items).
  */
 
+export interface SlowQuerySample {
+  durationMs: number;
+  query: string;
+  target: string;
+  timestamp: string;
+}
+
 export interface PerformanceSnapshot {
   timestamp: string;
   uptimeSeconds: number;
@@ -30,7 +37,9 @@ export interface PerformanceSnapshot {
   database: {
     totalQueries: number;
     slowQueries: number;
+    failedQueries: number;
     avgQueryDurationMs: number;
+    recentSlowQueries: SlowQuerySample[];
   };
   payloadBytes: {
     totalResponseBytes: number;
@@ -61,7 +70,10 @@ export class BackendTelemetryService {
   // Database metrics
   private totalDbQueries = 0;
   private slowDbQueries = 0;
+  private failedDbQueries = 0;
   private totalDbDurationMs = 0;
+  private readonly recentSlowQueries: SlowQuerySample[] = [];
+  private readonly MAX_SLOW_QUERY_SAMPLES = 50;
 
   // Bandwidth & Payload
   private totalResponseBytes = 0;
@@ -117,12 +129,22 @@ export class BackendTelemetryService {
   /**
    * Records a database query executed by Prisma.
    */
-  public recordDbQuery(durationMs: number, isSlow = false): void {
+  public recordDbQuery(durationMs: number, isSlow = false, sample?: SlowQuerySample): void {
     this.totalDbQueries++;
     this.totalDbDurationMs += durationMs;
     if (isSlow) {
       this.slowDbQueries++;
+      if (sample) {
+        if (this.recentSlowQueries.length >= this.MAX_SLOW_QUERY_SAMPLES) {
+          this.recentSlowQueries.shift();
+        }
+        this.recentSlowQueries.push(sample);
+      }
     }
+  }
+
+  public recordDbError(): void {
+    this.failedDbQueries++;
   }
 
   /**
@@ -202,7 +224,9 @@ export class BackendTelemetryService {
       database: {
         totalQueries: this.totalDbQueries,
         slowQueries: this.slowDbQueries,
+        failedQueries: this.failedDbQueries,
         avgQueryDurationMs: avgDbDuration,
+        recentSlowQueries: [...this.recentSlowQueries],
       },
       payloadBytes: {
         totalResponseBytes: this.totalResponseBytes,
@@ -224,7 +248,9 @@ export class BackendTelemetryService {
     this.latencies.length = 0;
     this.totalDbQueries = 0;
     this.slowDbQueries = 0;
+    this.failedDbQueries = 0;
     this.totalDbDurationMs = 0;
+    this.recentSlowQueries.length = 0;
     this.socketReconnects = 0;
     this.duplicateSocketInitsPrevented = 0;
   }

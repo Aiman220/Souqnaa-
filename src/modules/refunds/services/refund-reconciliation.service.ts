@@ -51,100 +51,116 @@ export class RefundReconciliationService {
   }> {
     const anomalies: ReconciliationAnomaly[] = [];
 
-    // 1. Check all completed refunds
-    const completedRefunds = await prisma.refundRequest.findMany({
-      where: {
-        status: { in: [RefundStatus.REFUND_COMPLETED, RefundStatus.REFUNDED] },
-      },
-      include: {
-        order: { include: { payment: true } },
-        manualTransfer: { include: { proofs: true } },
-        walletTransactions: true,
-        executionLock: true,
-      },
-    });
+    // 1. Check all completed refunds in bounded cursor batches (eliminates unbounded load & N+1 query)
+    const BATCH_SIZE = 200;
+    let cursorId: string | undefined;
+    let totalRefundsChecked = 0;
+    const orderRefundTotals = new Map<string, ReturnType<typeof TaxMath.toDecimal>>();
+    const orderMeta = new Map<string, { orderNumber: string; total: ReturnType<typeof TaxMath.toDecimal> }>();
+    const orderIdsFlagged = new Set<string>();
 
-    for (const r of completedRefunds) {
-      const hasWalletCredit = r.walletTransactions.some(
-        (wt) => wt.type === WalletTxType.REFUND_CREDIT && wt.status === WalletTxStatus.COMPLETED
-      );
-      const hasCompletedManualTransfer =
-        r.manualTransfer && r.manualTransfer.status === ManualTransferStatus.COMPLETED;
+    while (true) {
+      const batch = await prisma.refundRequest.findMany({
+        where: {
+          status: { in: [RefundStatus.REFUND_COMPLETED, RefundStatus.REFUNDED] },
+        },
+        include: {
+          order: { include: { payment: true } },
+          manualTransfer: { include: { proofs: true } },
+          walletTransactions: true,
+          executionLock: true,
+        },
+        orderBy: { id: 'asc' },
+        take: BATCH_SIZE,
+        ...(cursorId ? { skip: 1, cursor: { id: cursorId } } : {}),
+      });
 
-      // Completed refund must have an execution record
-      if (!hasWalletCredit && !hasCompletedManualTransfer) {
-        anomalies.push({
-          type: 'REFUND_WITHOUT_EXECUTION',
-          severity: 'CRITICAL',
-          refundId: r.id,
-          refundNumber: r.refundNumber,
-          orderId: r.orderId,
-          orderNumber: r.order.orderNumber,
-          descriptionAr: `طلب الاسترجاع #${r.refundNumber} مسجل كمكتمل، ولكن لا يوجد قيد إيداع في محفظة العميل أو حوالة يدوية مكتملة`,
-          descriptionEn: `Refund #${r.refundNumber} is marked completed but has neither wallet credit nor completed manual transfer`,
-          details: { refundStatus: r.status, requestedAmount: r.requestedAmount, approvedAmount: r.approvedAmount },
-        });
-      }
+      if (batch.length === 0) break;
+      totalRefundsChecked += batch.length;
+      cursorId = batch[batch.length - 1].id;
 
-      // Check manual transfer proof & reference integrity
-      if (r.manualTransfer && r.manualTransfer.status === ManualTransferStatus.COMPLETED) {
-        if (!r.manualTransfer.proofs || r.manualTransfer.proofs.length === 0) {
-          anomalies.push({
-            type: 'MANUAL_TRANSFER_MISSING_PROOF',
-            severity: 'CRITICAL',
-            refundId: r.id,
-            refundNumber: r.refundNumber,
-            orderId: r.orderId,
-            orderNumber: r.order.orderNumber,
-            descriptionAr: `التحويل اليدوي للطلب #${r.refundNumber} مكتمل بدون إرفاق سند أو إشعار بنكي رسمي`,
-            descriptionEn: `Manual transfer for refund #${r.refundNumber} was marked completed without official proof attached`,
-            details: { transferId: r.manualTransfer.id, walletProvider: r.manualTransfer.walletProvider },
-          });
-        }
-        if (!r.manualTransfer.externalTransactionReference) {
-          anomalies.push({
-            type: 'MANUAL_TRANSFER_MISSING_REFERENCE',
-            severity: 'HIGH',
-            refundId: r.id,
-            refundNumber: r.refundNumber,
-            orderId: r.orderId,
-            orderNumber: r.order.orderNumber,
-            descriptionAr: `التحويل اليدوي للطلب #${r.refundNumber} مكتمل بدون رقم مرجع الحوالة البنكية`,
-            descriptionEn: `Manual transfer for refund #${r.refundNumber} was completed without external reference number`,
-            details: { transferId: r.manualTransfer.id },
-          });
-        }
-      }
-
-      // Check total refunded on order vs order total
-      if (r.order) {
-        const allCompletedForOrder = await prisma.refundRequest.findMany({
-          where: {
-            orderId: r.orderId,
-            status: { in: [RefundStatus.REFUND_COMPLETED, RefundStatus.REFUNDED] },
-          },
-          select: { approvedAmount: true, requestedAmount: true },
-        });
-
-        const totalRefundedSum = TaxMath.sumExact(
-          allCompletedForOrder.map((ref) => ref.approvedAmount ?? ref.requestedAmount)
+      for (const r of batch) {
+        const hasWalletCredit = r.walletTransactions.some(
+          (wt) => wt.type === WalletTxType.REFUND_CREDIT && wt.status === WalletTxStatus.COMPLETED
         );
+        const hasCompletedManualTransfer =
+          r.manualTransfer && r.manualTransfer.status === ManualTransferStatus.COMPLETED;
 
-        if (totalRefundedSum.greaterThan(TaxMath.addExact(r.order.total, '0.01'))) {
-          const totalRefundedNum = TaxMath.toNumber(totalRefundedSum);
-          const orderTotalNum = TaxMath.toNumber(r.order.total);
+        if (!hasWalletCredit && !hasCompletedManualTransfer) {
           anomalies.push({
-            type: 'REFUND_EXCEEDS_ORDER_TOTAL',
+            type: 'REFUND_WITHOUT_EXECUTION',
             severity: 'CRITICAL',
             refundId: r.id,
             refundNumber: r.refundNumber,
             orderId: r.orderId,
             orderNumber: r.order.orderNumber,
-            descriptionAr: `إجمالي المبالغ المستردة (${totalRefundedNum}) يتجاوز إجمالي قيمة الطلب الأصلية (${orderTotalNum})`,
-            descriptionEn: `Total refunded amount (${totalRefundedNum}) exceeds captured order total (${orderTotalNum})`,
-            details: { totalRefundedSum: totalRefundedNum, orderTotal: orderTotalNum },
+            descriptionAr: `طلب الاسترجاع #${r.refundNumber} مسجل كمكتمل، ولكن لا يوجد قيد إيداع في محفظة العميل أو حوالة يدوية مكتملة`,
+            descriptionEn: `Refund #${r.refundNumber} is marked completed but has neither wallet credit nor completed manual transfer`,
+            details: { refundStatus: r.status, requestedAmount: r.requestedAmount, approvedAmount: r.approvedAmount },
           });
         }
+
+        if (r.manualTransfer && r.manualTransfer.status === ManualTransferStatus.COMPLETED) {
+          if (!r.manualTransfer.proofs || r.manualTransfer.proofs.length === 0) {
+            anomalies.push({
+              type: 'MANUAL_TRANSFER_MISSING_PROOF',
+              severity: 'CRITICAL',
+              refundId: r.id,
+              refundNumber: r.refundNumber,
+              orderId: r.orderId,
+              orderNumber: r.order.orderNumber,
+              descriptionAr: `التحويل اليدوي للطلب #${r.refundNumber} مكتمل بدون إرفاق سند أو إشعار بنكي رسمي`,
+              descriptionEn: `Manual transfer for refund #${r.refundNumber} was marked completed without official proof attached`,
+              details: { transferId: r.manualTransfer.id, walletProvider: r.manualTransfer.walletProvider },
+            });
+          }
+          if (!r.manualTransfer.externalTransactionReference) {
+            anomalies.push({
+              type: 'MANUAL_TRANSFER_MISSING_REFERENCE',
+              severity: 'HIGH',
+              refundId: r.id,
+              refundNumber: r.refundNumber,
+              orderId: r.orderId,
+              orderNumber: r.order.orderNumber,
+              descriptionAr: `التحويل اليدوي للطلب #${r.refundNumber} مكتمل بدون رقم مرجع الحوالة البنكية`,
+              descriptionEn: `Manual transfer for refund #${r.refundNumber} was completed without external reference number`,
+              details: { transferId: r.manualTransfer.id },
+            });
+          }
+        }
+
+        // Accumulate refunded sum per order in-memory across batches (zero N+1)
+        if (r.order) {
+          const prev = orderRefundTotals.get(r.orderId) ?? TaxMath.toDecimal(0);
+          orderRefundTotals.set(r.orderId, TaxMath.addExact(prev, r.approvedAmount ?? r.requestedAmount));
+          if (!orderMeta.has(r.orderId)) {
+            orderMeta.set(r.orderId, {
+              orderNumber: r.order.orderNumber,
+              total: TaxMath.toDecimal(r.order.total),
+            });
+          }
+        }
+      }
+
+      if (batch.length < BATCH_SIZE) break;
+    }
+
+    // Evaluate accumulated refund totals vs captured order totals
+    for (const [orderId, totalRefundedSum] of orderRefundTotals.entries()) {
+      const meta = orderMeta.get(orderId);
+      if (meta && !orderIdsFlagged.has(orderId) && totalRefundedSum.greaterThan(TaxMath.addExact(meta.total, '0.01'))) {
+        orderIdsFlagged.add(orderId);
+        const totalRefundedNum = TaxMath.toNumber(totalRefundedSum);
+        const orderTotalNum = TaxMath.toNumber(meta.total);
+        anomalies.push({
+          type: 'REFUND_EXCEEDS_ORDER_TOTAL',
+          severity: 'CRITICAL',
+          orderId,
+          orderNumber: meta.orderNumber,
+          descriptionAr: `إجمالي المبالغ المستردة (${totalRefundedNum}) يتجاوز إجمالي قيمة الطلب الأصلية (${orderTotalNum})`,
+          descriptionEn: `Total refunded amount (${totalRefundedNum}) exceeds captured order total (${orderTotalNum})`,
+          details: { totalRefundedSum: totalRefundedNum, orderTotal: orderTotalNum },
+        });
       }
     }
 
@@ -221,7 +237,7 @@ export class RefundReconciliationService {
 
     return {
       timestamp: new Date(),
-      totalRefundsChecked: completedRefunds.length,
+      totalRefundsChecked,
       anomaliesFound: anomalies.length,
       anomalies,
     };

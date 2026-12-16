@@ -18,6 +18,7 @@
     "security:test": "ts-node tests/security-hardening.test.ts",
     "security:remediation": "ts-node tests/security-remediation.test.ts",
     "infra:validate": "ts-node scripts/validate-infrastructure.ts",
+    "db:health": "ts-node scripts/db-health-check.ts",
     "test:infra": "ts-node tests/cloudflare-upstash-infrastructure.test.ts",
     "bootstrap:admin": "ts-node scripts/bootstrap-admin.ts",
     "test:performance": "ts-node tests/seller-performance.test.ts && ts-node tests/seller-performance-security.test.ts",

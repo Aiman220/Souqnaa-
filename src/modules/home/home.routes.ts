@@ -2,7 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { prisma } from '../../database/prisma';
 import { redis } from '../../database/redis';
 import { ResponseUtil } from '../../utils/response.util';
-import { formatProductForClient, formatProductsForClient } from '../../utils/product-formatter.util';
+import { formatProductForClient, formatProductsWithCampaigns } from '../../utils/product-formatter.util';
 import { storageService } from '../../services/storage/storage.service';
 import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
@@ -202,12 +202,17 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
       })
       .filter((campaign) => campaign.products.length > 0);
 
-    const featuredProducts = formatProductsForClient(
-      rawFeaturedProducts.filter((p) => isStoreAllowed(p.storeId || (p.store as any)?.id))
-    );
-    const bestSellers = formatProductsForClient(
-      rawBestSellers.filter((p) => isStoreAllowed(p.storeId || (p.store as any)?.id))
-    );
+    const locale = req.headers['accept-language']?.includes('en') ? 'en' : 'ar';
+    const [featuredProducts, bestSellers] = await Promise.all([
+      formatProductsWithCampaigns(
+        rawFeaturedProducts.filter((p) => isStoreAllowed(p.storeId || (p.store as any)?.id)),
+        locale
+      ),
+      formatProductsWithCampaigns(
+        rawBestSellers.filter((p) => isStoreAllowed(p.storeId || (p.store as any)?.id)),
+        locale
+      ),
+    ]);
 
     const normalizedBanners = banners.map((b) => ({
       ...b,

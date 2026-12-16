@@ -18,7 +18,7 @@ import { appVersionGate } from './middleware/app-version.middleware';
 import { trafficProtectionService } from './services/traffic-protection.service';
 import { authenticate } from './middleware/auth.middleware';
 import { requireAdmin } from './middleware/rbac.middleware';
-import { prisma } from './database/prisma';
+import { prisma, getDatabaseHealthSnapshot } from './database/prisma';
 import { redis } from './database/redis';
 
 // Routes
@@ -571,6 +571,8 @@ export const createApp = (): Application => {
         cache: {
           status: redisHealth.ok ? 'healthy' : 'degraded',
           mode: redisHealth.mode,
+          connected: redisHealth.connected,
+          fallbackActive: Boolean(redisHealth.fallbackActive),
           latencyMs: redisHealth.latencyMs,
           critical: false,
         },
@@ -586,11 +588,52 @@ export const createApp = (): Application => {
     res.setHeader('Cache-Control', 'no-store, private');
     res.json({
       success: true,
-      data: backendTelemetry.getSnapshot(),
+      data: {
+        ...backendTelemetry.getSnapshot(),
+        cache: redis.getCacheMetrics(),
+      },
     });
   };
   app.get('/telemetry/metrics', telemetryHandler);
   app.get(`${config.apiPrefix}/telemetry/metrics`, telemetryHandler);
+
+  // Admin-only deep PostgreSQL & Redis diagnostics (connections, locks, bloat, slow queries, WAL)
+  app.get(
+    `${config.apiPrefix}/telemetry/database`,
+    authenticate,
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store, private');
+      try {
+        const forceRefresh = req.query.refresh === 'true';
+        const [dbHealth, redisHealth, restHealth] = await Promise.all([
+          getDatabaseHealthSnapshot(forceRefresh),
+          redis.ping(),
+          redis.pingRest(),
+        ]);
+        res.json({
+          success: true,
+          data: {
+            database: dbHealth,
+            redis: {
+              ...redisHealth,
+              rest: restHealth,
+              metrics: redis.getCacheMetrics(),
+            },
+            appTelemetry: backendTelemetry.getSnapshot().database,
+          },
+          requestId: req.requestId,
+        });
+      } catch (err: any) {
+        res.status(500).json({
+          success: false,
+          message: 'Failed to collect database health snapshot',
+          error: config.env === 'production' ? undefined : err?.message,
+          requestId: req.requestId,
+        });
+      }
+    }
+  );
 
   // Maintenance Configuration Route (§22, §64)
   app.get(`${config.apiPrefix}/config/maintenance`, (req: Request, res: Response) => {

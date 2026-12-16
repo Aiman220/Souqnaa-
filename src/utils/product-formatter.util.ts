@@ -192,33 +192,85 @@ async function getCampaignBadgeService(): Promise<any> {
   return _cachedCampaignBadgeService;
 }
 
-/**
- * High-performance batch product formatter that resolves active campaign presentation badges.
- */
-export async function formatProductsWithCampaigns(products: any[], locale = 'ar'): Promise<any[]> {
-  if (!Array.isArray(products) || products.length === 0) return [];
-  try {
-    const badgeService = await getCampaignBadgeService();
-    const presentationMap = await badgeService.batchResolveCampaignPresentations(products, locale);
-    return formatProductsForClient(products, presentationMap);
-  } catch (err) {
-    console.error('[formatProductsWithCampaigns] Failed to resolve badges, falling back without badges:', err);
-    return formatProductsForClient(products);
+let _cachedCampaignPricingService: any = null;
+async function getCampaignPricingService(): Promise<any> {
+  if (!_cachedCampaignPricingService) {
+    const mod = await import('../modules/promotions/services/campaign-pricing.service');
+    _cachedCampaignPricingService = mod.campaignPricingService;
   }
+  return _cachedCampaignPricingService;
 }
 
 /**
- * Single product formatter that resolves active campaign presentation badge.
+ * High-performance batch product formatter that resolves active campaign presentation badges
+ * and authoritative active CampaignProduct pricing.
  */
-export async function formatProductWithCampaign(product: any, locale = 'ar'): Promise<any> {
+export async function formatProductsWithCampaigns(
+  products: any[],
+  locale = 'ar',
+  preferredCampaignId?: string | null
+): Promise<any[]> {
+  if (!Array.isArray(products) || products.length === 0) return [];
+  let formatted: any[];
+  try {
+    const badgeService = await getCampaignBadgeService();
+    const presentationMap = await badgeService.batchResolveCampaignPresentations(products, locale);
+    formatted = formatProductsForClient(products, presentationMap);
+  } catch (err) {
+    console.error('[formatProductsWithCampaigns] Failed to resolve badges, falling back without badges:', err);
+    formatted = formatProductsForClient(products);
+  }
+
+  try {
+    const pricingService = await getCampaignPricingService();
+    const pricingMap = await pricingService.resolveActiveOffersForProducts(products, {
+      preferredCampaignId,
+    });
+    if (pricingMap && pricingMap.size > 0) {
+      formatted = formatted.map((item) =>
+        pricingService.applyCampaignPricingToFormattedProduct(item, pricingMap.get(item.id))
+      );
+    }
+  } catch (err) {
+    console.error('[formatProductsWithCampaigns] Failed to resolve campaign pricing, keeping base prices:', err);
+  }
+
+  return formatted;
+}
+
+/**
+ * Single product formatter that resolves active campaign presentation badge
+ * and authoritative active CampaignProduct pricing.
+ */
+export async function formatProductWithCampaign(
+  product: any,
+  locale = 'ar',
+  preferredCampaignId?: string | null
+): Promise<any> {
   if (!product) return null;
+  let formatted: any;
   try {
     const badgeService = await getCampaignBadgeService();
     const presentationMap = await badgeService.batchResolveCampaignPresentations([product], locale);
     const pres = presentationMap.get(product.id) || null;
-    return formatProductForClient(product, pres);
+    formatted = formatProductForClient(product, pres);
   } catch (err) {
     console.error('[formatProductWithCampaign] Failed to resolve badge, falling back without badge:', err);
-    return formatProductForClient(product);
+    formatted = formatProductForClient(product);
   }
+
+  try {
+    const pricingService = await getCampaignPricingService();
+    const pricingMap = await pricingService.resolveActiveOffersForProducts([product], {
+      preferredCampaignId,
+    });
+    const resolved = pricingMap?.get(product.id);
+    if (resolved) {
+      formatted = pricingService.applyCampaignPricingToFormattedProduct(formatted, resolved);
+    }
+  } catch (err) {
+    console.error('[formatProductWithCampaign] Failed to resolve campaign pricing, keeping base price:', err);
+  }
+
+  return formatted;
 }

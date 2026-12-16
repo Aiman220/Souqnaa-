@@ -235,30 +235,47 @@ export class SellerFinancialRiskService {
     automaticDebtRecoveryEnabled: true,
   };
 
+  private static thresholdsCache: { data: FinancialRiskThresholds; expiresAt: number } | null = null;
+  private static readonly THRESHOLDS_CACHE_TTL_MS = 30_000;
+
+  private static parseFinitePositive(raw: string | undefined, fallback: number): number {
+    if (raw === undefined || raw === null || raw.trim() === '') return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  }
+
+  /**
+   * Invalidates cached risk thresholds (call after admin updates risk settings).
+   */
+  public static invalidateThresholdsCache(): void {
+    this.thresholdsCache = null;
+  }
+
   /**
    * Retrieves authoritative marketplace risk thresholds from Remote Config / DB
+   * with a 30-second cache and single batched query (eliminates 8 per-check queries).
    */
   public static async getRiskThresholds(): Promise<FinancialRiskThresholds> {
+    if (this.thresholdsCache && Date.now() < this.thresholdsCache.expiresAt) {
+      return this.thresholdsCache.data;
+    }
+
     try {
-      const [
-        warningSetting,
-        criticalSetting,
-        blockSetting,
-        unblockSetting,
-        baseReserveSetting,
-        holdingDaysSetting,
-        maxReserveSetting,
-        maxExposureSetting,
-      ] = await Promise.all([
-        prisma.systemSetting.findUnique({ where: { key: 'seller_outstanding_warning_threshold' } }),
-        prisma.systemSetting.findUnique({ where: { key: 'seller_outstanding_critical_threshold' } }),
-        prisma.systemSetting.findUnique({ where: { key: 'seller_outstanding_block_threshold' } }),
-        prisma.systemSetting.findUnique({ where: { key: 'seller_outstanding_unblock_threshold' } }),
-        prisma.systemSetting.findUnique({ where: { key: 'seller_base_reserve_percentage' } }),
-        prisma.systemSetting.findUnique({ where: { key: 'seller_reserve_holding_days' } }),
-        prisma.systemSetting.findUnique({ where: { key: 'seller_max_reserve_percentage' } }),
-        prisma.systemSetting.findUnique({ where: { key: 'seller_max_exposure_limit' } }),
-      ]);
+      const settingKeys = [
+        'seller_outstanding_warning_threshold',
+        'seller_outstanding_critical_threshold',
+        'seller_outstanding_block_threshold',
+        'seller_outstanding_unblock_threshold',
+        'seller_base_reserve_percentage',
+        'seller_reserve_holding_days',
+        'seller_max_reserve_percentage',
+        'seller_max_exposure_limit',
+      ];
+      const rows = await prisma.systemSetting.findMany({
+        where: { key: { in: settingKeys } },
+        select: { key: true, value: true },
+      });
+      const settingMap = new Map(rows.map((r) => [r.key, r.value]));
 
       const isBlockingActive = await remoteConfigService.isFeatureActive('seller_outstanding_blocking_enabled');
       const isWarningActive = await remoteConfigService.isFeatureActive('seller_outstanding_warning_enabled');
@@ -268,23 +285,25 @@ export class SellerFinancialRiskService {
       const isWithdrawalRestriction = await remoteConfigService.isFeatureActive('seller_withdrawal_restriction_enabled');
       const isAutoDebtRecovery = await remoteConfigService.isFeatureActive('seller_automatic_debt_recovery_enabled');
 
-      return {
-        warningThreshold: warningSetting ? parseFloat(warningSetting.value) : this.DEFAULT_THRESHOLDS.warningThreshold,
-        criticalThreshold: criticalSetting ? parseFloat(criticalSetting.value) : this.DEFAULT_THRESHOLDS.criticalThreshold,
-        blockThreshold: blockSetting ? parseFloat(blockSetting.value) : this.DEFAULT_THRESHOLDS.blockThreshold,
-        unblockThreshold: unblockSetting ? parseFloat(unblockSetting.value) : this.DEFAULT_THRESHOLDS.unblockThreshold,
+      const resolved: FinancialRiskThresholds = {
+        warningThreshold: this.parseFinitePositive(settingMap.get('seller_outstanding_warning_threshold'), this.DEFAULT_THRESHOLDS.warningThreshold),
+        criticalThreshold: this.parseFinitePositive(settingMap.get('seller_outstanding_critical_threshold'), this.DEFAULT_THRESHOLDS.criticalThreshold),
+        blockThreshold: this.parseFinitePositive(settingMap.get('seller_outstanding_block_threshold'), this.DEFAULT_THRESHOLDS.blockThreshold),
+        unblockThreshold: this.parseFinitePositive(settingMap.get('seller_outstanding_unblock_threshold'), this.DEFAULT_THRESHOLDS.unblockThreshold),
         blockingEnabled: isBlockingActive,
         warningEnabled: isWarningActive,
         autoUnblockEnabled: isAutoUnblockActive,
         partialDepositEnabled: isPartialActive,
-        baseReservePercentage: baseReserveSetting ? parseFloat(baseReserveSetting.value) : this.DEFAULT_THRESHOLDS.baseReservePercentage,
-        reserveHoldingDays: holdingDaysSetting ? parseInt(holdingDaysSetting.value, 10) : this.DEFAULT_THRESHOLDS.reserveHoldingDays,
-        maxReservePercentage: maxReserveSetting ? parseFloat(maxReserveSetting.value) : this.DEFAULT_THRESHOLDS.maxReservePercentage,
-        maxExposureLimit: maxExposureSetting ? parseFloat(maxExposureSetting.value) : this.DEFAULT_THRESHOLDS.maxExposureLimit,
+        baseReservePercentage: this.parseFinitePositive(settingMap.get('seller_base_reserve_percentage'), this.DEFAULT_THRESHOLDS.baseReservePercentage),
+        reserveHoldingDays: Math.max(0, Math.trunc(this.parseFinitePositive(settingMap.get('seller_reserve_holding_days'), this.DEFAULT_THRESHOLDS.reserveHoldingDays))),
+        maxReservePercentage: this.parseFinitePositive(settingMap.get('seller_max_reserve_percentage'), this.DEFAULT_THRESHOLDS.maxReservePercentage),
+        maxExposureLimit: this.parseFinitePositive(settingMap.get('seller_max_exposure_limit'), this.DEFAULT_THRESHOLDS.maxExposureLimit),
         autoPauseNewOrders: isAutoPauseOrders,
         withdrawalRestrictionEnabled: isWithdrawalRestriction,
         automaticDebtRecoveryEnabled: isAutoDebtRecovery,
       };
+      this.thresholdsCache = { data: resolved, expiresAt: Date.now() + this.THRESHOLDS_CACHE_TTL_MS };
+      return resolved;
     } catch (_) {
       return this.DEFAULT_THRESHOLDS;
     }

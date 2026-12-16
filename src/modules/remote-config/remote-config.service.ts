@@ -81,7 +81,7 @@ export class RemoteConfigService {
     cachedAt: number;
   } | null = null;
 
-  private readonly CACHE_TTL_MS = 5000; // 5-second in-memory cache to handle heavy traffic
+  private readonly CACHE_TTL_MS = 30000; // 30-second in-memory cache; mutations invalidate immediately and broadcast via WebSocket
 
   public static getInstance(): RemoteConfigService {
     if (!RemoteConfigService.instance) {
@@ -271,6 +271,8 @@ export class RemoteConfigService {
               platform: { in: ['ANDROID', 'IOS'] },
             },
             select: { deviceToken: true },
+            orderBy: { lastSeenAt: 'desc' },
+            take: 5000, // Safety bound; FCM topic broadcast reaches all subscribed devices beyond cap
           })
           .catch(() => []),
         prisma.systemSetting

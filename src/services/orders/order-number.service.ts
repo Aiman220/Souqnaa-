@@ -37,11 +37,11 @@ export class OrderNumberService {
       `);
       const maxSeq = Number(maxSeqResult?.[0]?.max_seq ?? 0);
 
-      // 3. Set the sequence value to maxSeq if sequence is lower than maxSeq
+      // 3. Set the sequence value to maxSeq if sequence is lower than maxSeq (parameterized)
       if (maxSeq > 0) {
-        await prisma.$executeRawUnsafe(`
-          SELECT setval('order_number_seq', ${maxSeq}, true);
-        `);
+        await prisma.$executeRaw`
+          SELECT setval('order_number_seq', ${Math.trunc(maxSeq)}::bigint, true);
+        `;
       }
 
       // 4. Ensure OrderCounter record exists as sync fallback
