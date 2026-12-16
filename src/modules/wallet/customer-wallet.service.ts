@@ -1,5 +1,4 @@
 import { prisma } from '../../database/prisma';
-import { redisService } from '../../database/redis';
 import { AppError } from '../../middleware/error.middleware';
 import { WalletTxType, WalletTxStatus, NotificationType, Prisma } from '@prisma/client';
 import { notificationEventBus } from '../notifications/services/event-bus';
@@ -703,6 +702,10 @@ export class CustomerWalletService {
     }
 
     const runner = async (tx: any) => {
+      // Transaction-scoped PostgreSQL advisory lock serializes concurrent debits per customer
+      // without requiring Redis. Automatically released on commit/rollback.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('wallet:debit:' || ${customerId}))`;
+
       const account = await this.getOrCreateAccount(customerId, tx);
       const availableForOrder = TaxMath.subtractExact(account.availableBalance, account.pendingBalance);
       const debitAmountDec = TaxMath.toDecimal(amount);
@@ -800,19 +803,10 @@ export class CustomerWalletService {
       };
     };
 
-    const lock = await redisService.acquireLock(`wallet:debit:${customerId}`, 10);
-    if (!lock.acquired) {
-      throw new AppError('عملية دفع أخرى قيد المعالجة لمحفظتك حالياً. يرجى الانتظار لحظات.', 409, 'WALLET_CONCURRENT_TRANSACTION');
-    }
-
-    try {
-      if (txClient) {
-        return await runner(txClient);
-      } else {
-        return await prisma.$transaction(runner);
-      }
-    } finally {
-      await redisService.releaseLock(`wallet:debit:${customerId}`, lock.token);
+    if (txClient) {
+      return await runner(txClient);
+    } else {
+      return await prisma.$transaction(runner);
     }
   }
 
@@ -849,6 +843,10 @@ export class CustomerWalletService {
     }
 
     const runner = async (tx: any) => {
+      // Transaction-scoped PostgreSQL advisory lock serializes concurrent debits per customer
+      // without requiring Redis. Automatically released on commit/rollback.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('wallet:debit:' || ${customerId}))`;
+
       const account = await this.getOrCreateAccount(customerId, tx);
 
       // Check idempotency for this exact order refund

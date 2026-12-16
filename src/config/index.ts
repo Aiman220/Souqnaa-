@@ -116,16 +116,26 @@ export const config = {
     url: process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/souqna_db?schema=public',
   },
 
-  redis: {
-    url: process.env.REDIS_URL || process.env.UPSTASH_REDIS_URL || undefined,
-    host: process.env.REDIS_HOST || 'localhost',
-    port: parseInt(process.env.REDIS_PORT || '6379', 10),
-    password: process.env.REDIS_PASSWORD || process.env.REDIS_TOKEN || process.env.UPSTASH_REDIS_TOKEN || undefined,
-    tls: process.env.REDIS_TLS === 'true' ||
-      ((process.env.REDIS_URL || process.env.UPSTASH_REDIS_URL || '').startsWith('rediss://')) ||
-      ((process.env.REDIS_HOST || '').includes('upstash.io')),
-    keyPrefix: process.env.REDIS_KEY_PREFIX || `souqna:${process.env.NODE_ENV || 'development'}:`,
-  },
+  redis: (() => {
+    const explicitUrl = process.env.REDIS_URL?.trim() || process.env.UPSTASH_REDIS_URL?.trim() || undefined;
+    const explicitHost = process.env.REDIS_HOST?.trim() || undefined;
+    const isProd = (process.env.NODE_ENV || 'development') === 'production';
+    const configured = Boolean(explicitUrl || explicitHost);
+    const enabled = process.env.REDIS_ENABLED === 'false' ? false : (configured || !isProd);
+    return {
+      enabled,
+      configured,
+      url: explicitUrl,
+      // Never silently fall back to localhost:6379 in production when Redis is unconfigured
+      host: explicitHost || (isProd ? '' : 'localhost'),
+      port: parseInt(process.env.REDIS_PORT || '6379', 10),
+      password: process.env.REDIS_PASSWORD || process.env.REDIS_TOKEN || process.env.UPSTASH_REDIS_TOKEN || undefined,
+      tls: process.env.REDIS_TLS === 'true' ||
+        ((explicitUrl || '').startsWith('rediss://')) ||
+        ((explicitHost || '').includes('upstash.io')),
+      keyPrefix: process.env.REDIS_KEY_PREFIX || `souqna:${process.env.NODE_ENV || 'development'}:`,
+    };
+  })(),
 
   jwt: {
     get secret(): string {

@@ -351,9 +351,8 @@ export async function recomputeRatingSummary(tx: PrismaTx, productId: string): P
 export async function invalidateReviewCache(productId: string): Promise<void> {
   try {
     await Promise.all([
-      redisService.del(`reviews:summary:${productId}`),
-      redisService.delPattern(`reviews:list:${productId}:*`),
-      redisService.del(`recommendations:product_page:${productId}`),
+      redisService.delMany(`reviews:summary:${productId}`, `recommendations:product_page:${productId}`),
+      redisService.bumpCacheVersion(`reviews:list:${productId}`),
     ]);
   } catch (_) {}
 }
@@ -712,10 +711,11 @@ export interface ListReviewsOptions {
 export async function listReviews(opts: ListReviewsOptions) {
   const limit = Math.min(opts.limit ?? 20, 50);
 
-  // Check public cache for unpaginated product review listings
+  // Check public cache for unpaginated product review listings (versioned key — O(1) invalidation)
   const isPublicProductListing = Boolean(opts.productId && !opts.userId && !opts.sellerId && !opts.cursor);
+  const listVer = isPublicProductListing ? await redisService.getCacheVersion(`reviews:list:${opts.productId}`) : '1';
   const cacheKey = isPublicProductListing
-    ? `reviews:list:${opts.productId}:${opts.sort || 'NEWEST'}:${limit}:${opts.rating || 'all'}:${opts.verified !== undefined ? opts.verified : 'all'}:${opts.withMedia ? 'media' : 'all'}`
+    ? `reviews:list:${opts.productId}:v${listVer}:${opts.sort || 'NEWEST'}:${limit}:${opts.rating || 'all'}:${opts.verified !== undefined ? opts.verified : 'all'}:${opts.withMedia ? 'media' : 'all'}`
     : null;
 
   if (cacheKey) {

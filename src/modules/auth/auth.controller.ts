@@ -3,9 +3,9 @@ import bcrypt from 'bcryptjs';
 import { prisma } from '../../database/prisma';
 import { redis } from '../../database/redis';
 import { JwtUtil } from '../../utils/jwt.util';
-import { rotateRefreshTokenAtomically } from '../../utils/refresh-rotation.util';
 import { createOAuthSessionKey } from '../../utils/auth-session.util';
 import { consumeSingleUseOAuthState, signSingleUseOAuthState } from '../../utils/oauth-state.util';
+import { AuthStateService, DEFAULT_SESSION_TTL_SECONDS } from './auth-state.service';
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { UserRoleType, SellerStatus, MembershipStatus, MembershipAuditChangeType } from '@prisma/client';
@@ -181,15 +181,15 @@ export class AuthController {
         role: user.role,
       });
 
-      // Save refresh token in Redis
-      await redis.setAuthoritative(`refresh:${user.id}`, tokens.refreshToken, 7 * 24 * 3600);
-      await redis.setAuthoritative(`active_session:${user.id}`, tokens.sessionId, 7 * 24 * 3600);
+      // Persist authoritative session & hashed refresh token in PostgreSQL
+      await AuthStateService.createSession({
+        userId: user.id,
+        sessionId: tokens.sessionId,
+        refreshToken: tokens.refreshToken,
+        ttlSeconds: DEFAULT_SESSION_TTL_SECONDS,
+      });
 
-      let isPhoneVerified = false;
-      if (user.phone) {
-        const phoneVerifiedInRedis = await redis.get(`phone_verified:${user.phone}`);
-        isPhoneVerified = phoneVerifiedInRedis === '1';
-      }
+      const isPhoneVerified = AuthStateService.isPhoneVerifiedRecord(user);
 
       const sanitizedUser = AuthController.sanitizeUser(user, {
         isPhoneVerified,
@@ -300,15 +300,15 @@ export class AuthController {
         role: user.role,
       });
 
-      // Rotate / store refresh token in Redis
-      await redis.setAuthoritative(`refresh:${user.id}`, tokens.refreshToken, 7 * 24 * 3600);
-      await redis.setAuthoritative(`active_session:${user.id}`, tokens.sessionId, 7 * 24 * 3600);
+      // Persist authoritative session & hashed refresh token in PostgreSQL
+      await AuthStateService.createSession({
+        userId: user.id,
+        sessionId: tokens.sessionId,
+        refreshToken: tokens.refreshToken,
+        ttlSeconds: DEFAULT_SESSION_TTL_SECONDS,
+      });
 
-      let isPhoneVerified = false;
-      if (user.phone) {
-        const phoneVerifiedInRedis = await redis.get(`phone_verified:${user.phone}`);
-        isPhoneVerified = phoneVerifiedInRedis === '1';
-      }
+      const isPhoneVerified = AuthStateService.isPhoneVerifiedRecord(user);
 
       const sanitizedUser = AuthController.sanitizeUser(user, {
         isPhoneVerified,
@@ -331,8 +331,8 @@ export class AuthController {
       const { refreshToken } = req.body;
       const payload = JwtUtil.verifyRefreshToken(refreshToken);
 
-      const activeSession = await redis.getAuthoritative(`active_session:${payload.userId}`);
-      if (!payload.sid || !activeSession || activeSession !== payload.sid) throw new AppError('Invalid or revoked refresh token.', 401);
+      const isSessionValid = await AuthStateService.isSessionActive(payload.userId, payload.sid, payload.iat);
+      if (!payload.sid || !isSessionValid) throw new AppError('Invalid or revoked refresh token.', 401);
 
       const user = await prisma.user.findUnique({
         where: { id: payload.userId },
@@ -346,7 +346,7 @@ export class AuthController {
         const { AdminSessionService } = await import('../admin/admin-session.service');
         const isRevoked = await AdminSessionService.isSessionRevoked(user.id, payload.iat);
         if (isRevoked) {
-          await redis.del(`refresh:${user.id}`);
+          await AuthStateService.revokeSession(user.id, payload.sid, 'ADMIN_REVOKE');
           throw new AppError('الجلسة ملغاة أو منتهية الصلاحية. يرجى تسجيل الدخول مجدداً.', 401, 'SESSION_REVOKED');
         }
       }
@@ -358,17 +358,18 @@ export class AuthController {
         sid: payload.sid,
       });
 
-      const rotated = await rotateRefreshTokenAtomically(
-        redis.compareAndSetAuthoritative.bind(redis), user.id, refreshToken, newTokens.refreshToken, 7 * 24 * 3600
-      );
-      if (!rotated) throw new AppError('Refresh token has already been used or revoked.', 401, 'REFRESH_TOKEN_REPLAYED');
-      await redis.setAuthoritative(`active_session:${user.id}`, newTokens.sessionId, 7 * 24 * 3600);
-
-      let isPhoneVerified = false;
-      if (user.phone) {
-        const phoneVerifiedInRedis = await redis.get(`phone_verified:${user.phone}`);
-        isPhoneVerified = phoneVerifiedInRedis === '1';
+      const rotation = await AuthStateService.rotateRefreshToken({
+        userId: user.id,
+        sessionId: payload.sid,
+        currentRefreshToken: refreshToken,
+        nextRefreshToken: newTokens.refreshToken,
+        ttlSeconds: DEFAULT_SESSION_TTL_SECONDS,
+      });
+      if (!rotation.rotated) {
+        throw new AppError('Refresh token has already been used or revoked.', 401, 'REFRESH_TOKEN_REPLAYED');
       }
+
+      const isPhoneVerified = AuthStateService.isPhoneVerifiedRecord(user);
 
       const adminRbac = await AuthController.getAdminRbacFields(user);
       const sanitizedUser = AuthController.sanitizeUser(user, {
@@ -390,10 +391,7 @@ export class AuthController {
   static async logout(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       if (req.user) {
-        await Promise.all([
-          redis.deleteAuthoritative(`refresh:${req.user.userId}`),
-          redis.deleteAuthoritative(`active_session:${req.user.userId}`),
-        ]);
+        await AuthStateService.revokeSession(req.user.userId, req.user.sid, 'LOGOUT');
       }
       ResponseUtil.success(res, null, 'Logged out successfully');
     } catch (error) {
@@ -496,11 +494,8 @@ export class AuthController {
         data: { passwordHash },
       });
 
-      // Revoke the authoritative access session and refresh token.
-      await Promise.all([
-        redis.deleteAuthoritative(`active_session:${user.id}`),
-        redis.deleteAuthoritative(`refresh:${user.id}`),
-      ]);
+      // Revoke all authoritative PostgreSQL sessions & refresh tokens durably.
+      await AuthStateService.revokeAllUserSessions(user.id, 'PASSWORD_RESET');
       try {
         const { SocketService } = await import('../../services/websocket/socket.service');
         SocketService.get()?.disconnectUser(user.id);
@@ -552,11 +547,7 @@ export class AuthController {
         } catch (_) {}
       }
 
-      let isPhoneVerified = false;
-      if (user.phone) {
-        const phoneVerifiedInRedis = await redis.get(`phone_verified:${user.phone}`);
-        isPhoneVerified = phoneVerifiedInRedis === '1';
-      }
+      const isPhoneVerified = AuthStateService.isPhoneVerifiedRecord(user);
 
       const adminRbac = await AuthController.getAdminRbacFields(user);
       const sanitizedUser = AuthController.sanitizeUser(user, {
@@ -605,10 +596,9 @@ export class AuthController {
             throw new AppError('البريد الإلكتروني مسجل مسبقاً بحساب آخر', 409);
           }
           dataToUpdate.email = cleanEmail;
-          const isOtpVerified = await redis.getAuthoritative(`otp_verified:${cleanEmail}`);
-          if (isOtpVerified === '1') {
+          const otpVerifiedToken = await AuthStateService.consumeTempToken('otp_verified', cleanEmail);
+          if (otpVerifiedToken) {
             dataToUpdate.isVerified = true;
-            await redis.deleteAuthoritative(`otp_verified:${cleanEmail}`);
           } else {
             dataToUpdate.isVerified = false;
           }
@@ -624,10 +614,11 @@ export class AuthController {
             throw new AppError('رقم الهاتف غير صالح', 400);
           }
           const currentUser = await prisma.user.findUnique({ where: { id: userId } });
-          const isPhoneOtpVerified = await redis.getAuthoritative(`otp_verified:${cleanPhone}`);
-          if (isPhoneOtpVerified === '1') {
-            await redis.deleteAuthoritative(`otp_verified:${cleanPhone}`);
-            await redis.setAuthoritative(`phone_verified:${cleanPhone}`, '1', 31536000);
+          const phoneOtpVerifiedToken = await AuthStateService.consumeTempToken('otp_verified', cleanPhone);
+          if (phoneOtpVerifiedToken) {
+            dataToUpdate.phoneVerifiedAt = new Date();
+          } else if (cleanPhone !== currentUser?.phone) {
+            dataToUpdate.phoneVerifiedAt = null;
           }
           if (cleanPhone !== currentUser?.phone) {
             const existingPhone = await prisma.user.findFirst({
@@ -652,11 +643,7 @@ export class AuthController {
         data: dataToUpdate,
       });
 
-      let isPhoneVerified = false;
-      if (updatedUser.phone) {
-        const phoneVerifiedInRedis = await redis.get(`phone_verified:${updatedUser.phone}`);
-        isPhoneVerified = phoneVerifiedInRedis === '1';
-      }
+      const isPhoneVerified = AuthStateService.isPhoneVerifiedRecord(updatedUser);
 
       const adminRbac = await AuthController.getAdminRbacFields(updatedUser);
       const sanitizedUser = AuthController.sanitizeUser(updatedUser, {
@@ -706,9 +693,9 @@ export class AuthController {
       // Handle Universal Web OAuth pre-verified session exchange
       if (typeof credential === 'string' && credential.startsWith('session_')) {
         const sessionKey = credential.replace('session_', '');
-        const cached = await redis.getAndDeleteAuthoritative(`social_session_verified:${sessionKey}`);
-        if (cached) {
-          const result = JSON.parse(cached);
+        const tokenRecord = await AuthStateService.consumeTempToken('social_session_verified', sessionKey);
+        if (tokenRecord?.payloadJson) {
+          const result = JSON.parse(tokenRecord.payloadJson);
           const message = result.isNewAccount
             ? 'تم إنشاء الحساب بنجاح عبر تسجيل الدخول الاجتماعي'
             : 'تم تسجيل الدخول بنجاح';
@@ -823,8 +810,13 @@ export class AuthController {
 
       const state = AuthController.signOAuthState(oauthState);
 
-      // OAuth state is single-use and must be held in shared Redis.
-      await redis.setAuthoritative(`oauth_state:${state}`, JSON.stringify(oauthState), 1200);
+      // OAuth state is single-use and persisted durably in PostgreSQL.
+      await AuthStateService.storeTempToken({
+        namespace: 'oauth_state',
+        rawKey: state,
+        payloadJson: JSON.stringify(oauthState),
+        ttlSeconds: 1200,
+      });
 
       // Resolve callback URL dynamically
       const protocol = req.headers['x-forwarded-proto'] || req.protocol;
@@ -882,7 +874,10 @@ export class AuthController {
     return consumeSingleUseOAuthState(
       stateStr,
       config.jwt.secret || 'souqna-oauth-state-secret-2026',
-      (state) => redis.getAndDeleteAuthoritative(`oauth_state:${state}`)
+      async (state) => {
+        const record = await AuthStateService.consumeTempToken('oauth_state', state);
+        return record?.payloadJson ?? null;
+      }
     );
   }
 
@@ -915,10 +910,10 @@ export class AuthController {
       }
 
       // 1. If this session was ALREADY successfully verified (e.g. browser refreshed or duplicate request):
-      const existingVerified = await redis.get(`social_session_verified:${oauthState.sessionKey}`);
-      if (existingVerified) {
+      const existingVerifiedRecord = await AuthStateService.peekTempToken('social_session_verified', oauthState.sessionKey);
+      if (existingVerifiedRecord?.payloadJson) {
         try {
-          const result = JSON.parse(existingVerified);
+          const result = JSON.parse(existingVerifiedRecord.payloadJson);
           res.send(renderOAuthResultHtml(
             true,
             'تم تسجيل الدخول بنجاح!',
@@ -932,17 +927,14 @@ export class AuthController {
         } catch (_) {}
       }
 
-      try {
-        await redis.del(`oauth_state:${state}`);
-      } catch (_) {}
-
       if (error) {
         const isCancelled = error === 'access_denied' || error.includes('cancel');
-        await redis.set(
-          `social_session:${oauthState.sessionKey}`,
-          JSON.stringify({ status: isCancelled ? 'cancelled' : 'error', error: error_description || error }),
-          300
-        );
+        await AuthStateService.storeTempToken({
+          namespace: 'social_session',
+          rawKey: oauthState.sessionKey,
+          payloadJson: JSON.stringify({ status: isCancelled ? 'cancelled' : 'error', error: error_description || error }),
+          ttlSeconds: 300,
+        });
         res.send(renderOAuthResultHtml(
           false,
           isCancelled ? 'تم إلغاء عملية تسجيل الدخول' : (error_description || error),
@@ -968,33 +960,29 @@ export class AuthController {
         return;
       }
 
-      // 2. Concurrency check on the authorization code to prevent racing duplicate requests
-      const codeLockKey = `oauth_code_in_flight:${code}`;
-      try {
-        const inFlight = await redis.get(codeLockKey);
-        if (inFlight) {
-          // Another concurrent request is currently exchanging this code. Wait for it to complete.
-          for (let i = 0; i < 6; i++) {
-            await new Promise((resolve) => setTimeout(resolve, 500));
-            const cached = await redis.get(`social_session_verified:${oauthState.sessionKey}`);
-            if (cached) {
-              const result = JSON.parse(cached);
-              res.send(renderOAuthResultHtml(
-                true,
-                'تم تسجيل الدخول بنجاح!',
-                oauthState.sessionKey,
-                result.accessToken,
-                result.refreshToken,
-                oauthState.role,
-                providerParam
-              ));
-              return;
-            }
+      // 2. Atomic PostgreSQL concurrency check on the authorization code to prevent racing duplicate requests
+      const codeBucketKey = `oauth_code:${AuthStateService.hashLookupKey(code)}`;
+      const codeAttempt = await AuthStateService.incrementBucket(codeBucketKey, 15);
+      if (codeAttempt.count > 1) {
+        // Another concurrent request is currently exchanging this code. Wait for it to complete.
+        for (let i = 0; i < 6; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          const cachedRec = await AuthStateService.peekTempToken('social_session_verified', oauthState.sessionKey);
+          if (cachedRec?.payloadJson) {
+            const result = JSON.parse(cachedRec.payloadJson);
+            res.send(renderOAuthResultHtml(
+              true,
+              'تم تسجيل الدخول بنجاح!',
+              oauthState.sessionKey,
+              result.accessToken,
+              result.refreshToken,
+              oauthState.role,
+              providerParam
+            ));
+            return;
           }
-        } else {
-          await redis.set(codeLockKey, '1', 15);
         }
-      } catch (_) {}
+      }
 
       // Compute callbackUrl matching authorize
       const protocol = req.headers['x-forwarded-proto'] || req.protocol;
@@ -1033,9 +1021,9 @@ export class AuthController {
           console.error('[Facebook OAuth Token Error]', errData);
           const fbMsg = errData?.error?.message || errData?.message || 'فشل تبادل رمز الدخول مع مزود Facebook.';
           if (typeof fbMsg === 'string' && fbMsg.includes('authorization code has been used')) {
-            const cached = await redis.get(`social_session_verified:${oauthState.sessionKey}`);
-            if (cached) {
-              const result = JSON.parse(cached);
+            const cachedRec = await AuthStateService.peekTempToken('social_session_verified', oauthState.sessionKey);
+            if (cachedRec?.payloadJson) {
+              const result = JSON.parse(cachedRec.payloadJson);
               res.send(renderOAuthResultHtml(
                 true,
                 'تم تسجيل الدخول بنجاح!',
@@ -1065,17 +1053,22 @@ export class AuthController {
         platform: oauthState.platform,
       });
 
-      // Cache verified session for client poll and exchange
-      await redis.set(
-        `social_session:${oauthState.sessionKey}`,
-        JSON.stringify({ status: 'success', data: result }),
-        1800
-      );
-      await redis.set(
-        `social_session_verified:${oauthState.sessionKey}`,
-        JSON.stringify(result),
-        1800
-      );
+      // Persist verified session in PostgreSQL for client poll and single-use exchange
+      await Promise.all([
+        AuthStateService.storeTempToken({
+          namespace: 'social_session',
+          rawKey: oauthState.sessionKey,
+          payloadJson: JSON.stringify({ status: 'success', data: result }),
+          ttlSeconds: 1800,
+        }),
+        AuthStateService.storeTempToken({
+          namespace: 'social_session_verified',
+          rawKey: oauthState.sessionKey,
+          userId: result.user?.id ?? null,
+          payloadJson: JSON.stringify(result),
+          ttlSeconds: 1800,
+        }),
+      ]);
 
       res.send(renderOAuthResultHtml(
         true,
@@ -1090,14 +1083,15 @@ export class AuthController {
       console.error('[Social OAuth Callback Error]', error);
       if (oauthState?.sessionKey) {
         try {
-          const currentSession = await redis.get(`social_session:${oauthState.sessionKey}`);
-          const parsed = currentSession ? JSON.parse(currentSession) : null;
+          const currentSession = await AuthStateService.peekTempToken('social_session', oauthState.sessionKey);
+          const parsed = currentSession?.payloadJson ? JSON.parse(currentSession.payloadJson) : null;
           if (parsed?.status !== 'success') {
-            await redis.set(
-              `social_session:${oauthState.sessionKey}`,
-              JSON.stringify({ status: 'error', error: error.message || 'حدث خطأ أثناء إتمام تسجيل الدخول' }),
-              300
-            );
+            await AuthStateService.storeTempToken({
+              namespace: 'social_session',
+              rawKey: oauthState.sessionKey,
+              payloadJson: JSON.stringify({ status: 'error', error: error.message || 'حدث خطأ أثناء إتمام تسجيل الدخول' }),
+              ttlSeconds: 300,
+            });
           }
         } catch (_) {}
       }
@@ -1116,26 +1110,28 @@ export class AuthController {
   static async getSocialSession(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       res.setHeader('Cache-Control', 'no-store, private');
-      const { sessionKey } = req.params;
+      const sessionKey = Array.isArray(req.params.sessionKey)
+        ? req.params.sessionKey[0]
+        : String(req.params.sessionKey || '');
       if (!sessionKey) {
         throw new AppError('Session key is required.', 400);
       }
 
-      const cached = await redis.get(`social_session:${sessionKey}`);
-      if (!cached) {
+      const sessionRec = await AuthStateService.peekTempToken('social_session', sessionKey);
+      if (!sessionRec?.payloadJson) {
         ResponseUtil.success(res, { status: 'pending' }, 'Session is waiting for completion');
         return;
       }
 
-      const parsed = JSON.parse(cached);
+      const parsed = JSON.parse(sessionRec.payloadJson);
       if (parsed.status === 'success') {
-        await redis.del(`social_session:${sessionKey}`);
+        await AuthStateService.deleteTempToken('social_session', sessionKey);
         ResponseUtil.success(res, { status: 'success' }, 'Social login completed successfully');
       } else if (parsed.status === 'cancelled') {
-        await redis.del(`social_session:${sessionKey}`);
+        await AuthStateService.deleteTempToken('social_session', sessionKey);
         ResponseUtil.success(res, { status: 'cancelled' }, 'User cancelled login');
       } else {
-        await redis.del(`social_session:${sessionKey}`);
+        await AuthStateService.deleteTempToken('social_session', sessionKey);
         throw new AppError(parsed.error || 'فشل تسجيل الدخول الاجتماعي', 400);
       }
     } catch (error) {
@@ -1145,9 +1141,16 @@ export class AuthController {
 
   static async cancelSocialSession(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const { sessionKey } = req.params;
+      const sessionKey = Array.isArray(req.params.sessionKey)
+        ? req.params.sessionKey[0]
+        : String(req.params.sessionKey || '');
       if (sessionKey) {
-        await redis.set(`social_session:${sessionKey}`, JSON.stringify({ status: 'cancelled' }), 60);
+        await AuthStateService.storeTempToken({
+          namespace: 'social_session',
+          rawKey: sessionKey,
+          payloadJson: JSON.stringify({ status: 'cancelled' }),
+          ttlSeconds: 60,
+        });
       }
       ResponseUtil.success(res, null, 'Session cancelled');
     } catch (error) {
@@ -1288,11 +1291,7 @@ export class AuthController {
         data: { isActive: false },
       });
 
-      try {
-        await redis.del(`refresh:${userId}`);
-      } catch (redisErr) {
-        console.warn('[DeleteAccount] Redis delete error:', redisErr);
-      }
+      await AuthStateService.revokeAllUserSessions(userId, 'ACCOUNT_DEACTIVATED');
 
       await prisma.auditLog.create({
         data: {

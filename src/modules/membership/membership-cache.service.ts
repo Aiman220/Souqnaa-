@@ -38,11 +38,12 @@ export class MembershipCacheService {
   }
 
   /**
-   * Get cached customer membership summary.
+   * Get cached customer membership summary (versioned key allows O(1) global invalidation).
    */
   public static async getCustomerSummary(userId: string): Promise<any | null> {
     try {
-      const key = `${this.CUSTOMER_PREFIX}${userId}`;
+      const ver = await redis.getCacheVersion('membership:customer');
+      const key = `${this.CUSTOMER_PREFIX}v${ver}:${userId}`;
       const data = await redis.get(key);
       if (!data) return null;
       return JSON.parse(data);
@@ -56,7 +57,8 @@ export class MembershipCacheService {
    */
   public static async setCustomerSummary(userId: string, summary: any): Promise<void> {
     try {
-      const key = `${this.CUSTOMER_PREFIX}${userId}`;
+      const ver = await redis.getCacheVersion('membership:customer');
+      const key = `${this.CUSTOMER_PREFIX}v${ver}:${userId}`;
       await redis.set(key, JSON.stringify(summary), this.DEFAULT_TTL_SECONDS);
     } catch (_) {}
   }
@@ -66,23 +68,20 @@ export class MembershipCacheService {
    */
   public static async invalidateCustomer(userId: string): Promise<void> {
     try {
-      const key = `${this.CUSTOMER_PREFIX}${userId}`;
-      await redis.del(key);
+      const ver = await redis.getCacheVersion('membership:customer');
+      await redis.delMany(`${this.CUSTOMER_PREFIX}v${ver}:${userId}`, `${this.CUSTOMER_PREFIX}${userId}`);
     } catch (_) {}
   }
 
   /**
-   * Invalidate all tiers and all customer membership caches.
+   * Invalidate all tiers and all customer membership caches in O(1) without SCAN/KEYS.
    */
   public static async invalidateAll(): Promise<void> {
     try {
-      await redis.del(this.TIERS_KEY);
-      if (typeof (redis as any).keys === 'function') {
-        const keys = await (redis as any).keys(`${this.CUSTOMER_PREFIX}*`);
-        if (keys && keys.length > 0) {
-          await (redis.del as any)(...keys);
-        }
-      }
+      await Promise.all([
+        redis.del(this.TIERS_KEY),
+        redis.bumpCacheVersion('membership:customer'),
+      ]);
     } catch (_) {}
   }
 }

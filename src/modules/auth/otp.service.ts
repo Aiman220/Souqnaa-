@@ -1,6 +1,6 @@
 import crypto from 'crypto';
-import { redis } from '../../database/redis';
 import { prisma } from '../../database/prisma';
+import { AuthStateService } from './auth-state.service';
 import { config, resolveEmailConfig, resolveSmsConfig } from '../../config';
 import { AppError } from '../../middleware/error.middleware';
 import { smtpEmailProvider } from '../notifications/providers/email.provider';
@@ -82,18 +82,62 @@ export class OtpService {
     return EMAIL_REGEX.test(String(email || '').trim().toLowerCase());
   }
 
-  private async getAuthoritativeJson<T>(key: string): Promise<T | null> {
-    const raw = await redis.getAuthoritative(key);
-    if (!raw) return null;
-    try {
-      return JSON.parse(raw) as T;
-    } catch {
-      return null;
+  private async atomicIncrementOtpAttempts(
+    challengeId: string,
+    effectiveMaxAttempts: number
+  ): Promise<number> {
+    const rows = await prisma.$queryRaw<Array<{ attempts: number }>>`
+      UPDATE "otp_challenges"
+      SET "attempts" = "attempts" + 1,
+          "status" = CASE
+            WHEN "attempts" + 1 >= ${effectiveMaxAttempts} THEN 'LOCKED'
+            ELSE "status"
+          END,
+          "invalidatedAt" = CASE
+            WHEN "attempts" + 1 >= ${effectiveMaxAttempts} THEN NOW()
+            ELSE "invalidatedAt"
+          END,
+          "updatedAt" = NOW()
+      WHERE "id" = ${challengeId}
+        AND "status" = 'PENDING'
+      RETURNING "attempts";
+    `;
+    if (rows && rows.length > 0) {
+      return Number(rows[0].attempts);
     }
+    return effectiveMaxAttempts;
   }
 
-  private async setAuthoritativeJson(key: string, value: unknown, ttlSeconds: number): Promise<void> {
-    await redis.setAuthoritative(key, JSON.stringify(value), ttlSeconds);
+  private async getActiveChallengeByKey(challengeKey: string): Promise<StoredHashedOtpRecord | null> {
+    const dbChallenge = await prisma.otpChallenge.findFirst({
+      where: {
+        challengeKey,
+        status: 'PENDING',
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!dbChallenge) return null;
+    return {
+      challengeId: dbChallenge.id,
+      otpHash: dbChallenge.otpHash,
+      otpSalt: dbChallenge.otpSalt,
+      expiresAt: dbChallenge.expiresAt.getTime(),
+      maxAttempts: dbChallenge.maxAttempts,
+    };
+  }
+
+  private cooldownBucketKey(type: string, cleanTarget: string): string {
+    return `otp_cooldown:${type}:${this.hashTarget(cleanTarget)}`;
+  }
+
+  private async getRemainingCooldownSeconds(cooldownKey: string, fallbackSeconds: number): Promise<number | null> {
+    const bucket = await AuthStateService.getActiveBucket(cooldownKey);
+    const activeUntil = bucket?.lockedUntil ?? bucket?.windowEndsAt;
+    if (!activeUntil || activeUntil.getTime() <= Date.now()) {
+      return null;
+    }
+    const remaining = Math.ceil((activeUntil.getTime() - Date.now()) / 1000);
+    return remaining > 0 ? remaining : fallbackSeconds;
   }
 
   private hashResetToken(token: string): string {
@@ -245,15 +289,12 @@ export class OtpService {
     const cfg = otpCfg.rateLimits;
     const targetHash = this.hashTarget(params.target);
 
-    // Global daily OTP sending cap (when > 0)
+    // Global daily OTP sending cap (atomic PostgreSQL bucket)
     if (otpCfg.dailySendingLimit > 0) {
       const dayBucket = new Date().toISOString().slice(0, 10);
       const dailyKey = `otp_rl:daily:${dayBucket}`;
-      const dailyCount = await redis.incr(dailyKey);
-      if (dailyCount === 1) {
-        await redis.expire(dailyKey, 86400);
-      }
-      if (dailyCount > otpCfg.dailySendingLimit) {
+      const dailyBucket = await AuthStateService.incrementBucket(dailyKey, 86400);
+      if (dailyBucket.count > otpCfg.dailySendingLimit) {
         throw new AppError(
           params.locale === 'ar'
             ? 'تم بلوغ الحد اليومي الأقصى لإرسال رموز التحقق مؤقتاً.'
@@ -264,13 +305,10 @@ export class OtpService {
       }
     }
 
-    // Per-phone / per-target configurable window limiter
+    // Per-phone / per-target configurable window limiter (atomic PostgreSQL bucket)
     const phoneRlKey = `otp_rl:target:${params.type}:${targetHash}`;
-    const phoneCount = await redis.incr(phoneRlKey);
-    if (phoneCount === 1) {
-      await redis.expire(phoneRlKey, cfg.perPhoneWindowSeconds);
-    }
-    if (phoneCount > cfg.perPhoneMaxRequests) {
+    const phoneBucket = await AuthStateService.incrementBucket(phoneRlKey, cfg.perPhoneWindowSeconds);
+    if (phoneBucket.count > cfg.perPhoneMaxRequests) {
       throw new AppError(
         params.locale === 'ar'
           ? 'تجاوزت الحد الأقصى لطلبات رمز التحقق لهذا الرقم. يرجى المحاولة لاحقاً.'
@@ -280,16 +318,13 @@ export class OtpService {
       );
     }
 
-    // Per-IP configurable window limiter
+    // Per-IP configurable window limiter (atomic PostgreSQL bucket)
     const cleanIp = (params.requestIp || '').trim();
     if (cleanIp) {
       const ipHash = crypto.createHash('sha256').update(cleanIp).digest('hex').slice(0, 32);
       const ipRlKey = `otp_rl:ip:${ipHash}`;
-      const ipCount = await redis.incr(ipRlKey);
-      if (ipCount === 1) {
-        await redis.expire(ipRlKey, cfg.perIpWindowSeconds);
-      }
-      if (ipCount > cfg.perIpMaxRequests) {
+      const ipBucket = await AuthStateService.incrementBucket(ipRlKey, cfg.perIpWindowSeconds);
+      if (ipBucket.count > cfg.perIpMaxRequests) {
         throw new AppError(
           params.locale === 'ar'
             ? 'تجاوزت الحد المسموح لطلبات التحقق من عنوان الشبكة. يرجى المحاولة لاحقاً.'
@@ -338,16 +373,15 @@ export class OtpService {
       });
     }
 
-    // 2. Enforce resend cooldown (default 60 seconds)
+    // 2. Enforce resend cooldown (default 60 seconds, PostgreSQL-authoritative)
     const otpCfg = resolveSmsConfig().otp;
-    const cooldownKey = `otp_cooldown:${type}:${cleanTarget}`;
-    const inCooldown = await redis.getAuthoritative(cooldownKey);
-    if (inCooldown) {
-      const ttl = await redis.ttl(cooldownKey);
+    const cooldownKey = this.cooldownBucketKey(type, cleanTarget);
+    const remainingCooldown = await this.getRemainingCooldownSeconds(cooldownKey, otpCfg.cooldownSeconds);
+    if (remainingCooldown !== null) {
       throw new AppError(
         locale === 'ar'
-          ? `تجاوزت الحد المسموح لإعادة إرسال الرمز. يرجى الانتظار ${ttl > 0 ? ttl : otpCfg.cooldownSeconds} ثانية.`
-          : `Rate limit exceeded. Please wait ${ttl > 0 ? ttl : otpCfg.cooldownSeconds} seconds before requesting a new code.`,
+          ? `تجاوزت الحد المسموح لإعادة إرسال الرمز. يرجى الانتظار ${remainingCooldown} ثانية.`
+          : `Rate limit exceeded. Please wait ${remainingCooldown} seconds before requesting a new code.`,
         429,
         'OTP_COOLDOWN_ACTIVE'
       );
@@ -388,48 +422,33 @@ export class OtpService {
       ? crypto.createHash('sha256').update(requestIp.trim()).digest('hex').slice(0, 32)
       : undefined;
 
-    const storedRecord: StoredHashedOtpRecord = {
-      challengeId,
-      otpHash,
-      otpSalt,
-      expiresAt: expiresAtMs,
-      maxAttempts,
-    };
-
-    // 5. Persist hashed challenge in PostgreSQL (superseding prior pending challenges) & Redis
-    try {
-      await prisma.otpChallenge.updateMany({
-        where: { challengeKey, status: 'PENDING' },
-        data: { status: 'SUPERSEDED', invalidatedAt: new Date() },
-      });
-      await prisma.otpChallenge.create({
-        data: {
-          id: challengeId,
-          challengeKey,
-          targetHash,
-          maskedTarget,
-          channel: isEmail ? 'EMAIL' : 'SMS',
-          purpose: type,
-          carrier: carrier || null,
-          otpHash,
-          otpSalt,
-          attempts: 0,
-          maxAttempts,
-          status: 'PENDING',
-          lastIdempotencyKey: idempotencyKey || `otp_challenge_${challengeId}`,
-          correlationId: correlationId || null,
-          requestIpHash: requestIpHash || null,
-          expiresAt,
-          resendAvailableAt,
-        },
-      });
-    } catch (_) {
-      // Safe fallback when DB is unavailable in isolated unit tests
-    }
-
-    await this.setAuthoritativeJson(`otp:${type}:${cleanTarget}`, storedRecord, expirySeconds);
-    await redis.deleteAuthoritative(`otp_attempts:${type}:${cleanTarget}`);
-    await redis.setAuthoritative(cooldownKey, '1', cooldownSeconds);
+    // 5. Persist hashed challenge authoritatively in PostgreSQL (superseding prior pending challenges)
+    await prisma.otpChallenge.updateMany({
+      where: { challengeKey, status: 'PENDING' },
+      data: { status: 'SUPERSEDED', invalidatedAt: new Date() },
+    });
+    await prisma.otpChallenge.create({
+      data: {
+        id: challengeId,
+        challengeKey,
+        targetHash,
+        maskedTarget,
+        channel: isEmail ? 'EMAIL' : 'SMS',
+        purpose: type,
+        carrier: carrier || null,
+        otpHash,
+        otpSalt,
+        attempts: 0,
+        maxAttempts,
+        status: 'PENDING',
+        lastIdempotencyKey: idempotencyKey || `otp_challenge_${challengeId}`,
+        correlationId: correlationId || null,
+        requestIpHash: requestIpHash || null,
+        expiresAt,
+        resendAvailableAt,
+      },
+    });
+    await AuthStateService.setLockBucket(cooldownKey, cooldownSeconds);
 
     // Never log plaintext OTP codes or credentials
     console.log(
@@ -459,15 +478,12 @@ export class OtpService {
       if (!delivery.success) {
         if (!delivery.ambiguous) {
           await Promise.all([
-            redis.deleteAuthoritative(`otp:${type}:${cleanTarget}`),
-            redis.deleteAuthoritative(cooldownKey),
-          ]);
-          try {
-            await prisma.otpChallenge.updateMany({
+            prisma.otpChallenge.updateMany({
               where: { id: challengeId },
               data: { status: 'FAILED', invalidatedAt: new Date() },
-            });
-          } catch (_) {}
+            }),
+            AuthStateService.deleteBucket(cooldownKey),
+          ]);
         }
         throw this.mapEmailDeliveryFailure(delivery, locale);
       }
@@ -499,15 +515,12 @@ export class OtpService {
       // Roll back OTP & cooldown only when dispatch definitively did not accept/send.
       if (!delivery.ambiguous) {
         await Promise.all([
-          redis.deleteAuthoritative(`otp:${type}:${cleanTarget}`),
-          redis.deleteAuthoritative(cooldownKey),
-        ]);
-        try {
-          await prisma.otpChallenge.updateMany({
+          prisma.otpChallenge.updateMany({
             where: { id: challengeId },
             data: { status: 'FAILED', invalidatedAt: new Date() },
-          });
-        } catch (_) {}
+          }),
+          AuthStateService.deleteBucket(cooldownKey),
+        ]);
       }
 
       const errCode = delivery.errorCode || 'PROVIDER_UNAVAILABLE';
@@ -570,8 +583,8 @@ export class OtpService {
   }
 
   /**
-   * Verifies the submitted OTP against its salted cryptographic hash in authoritative Redis/DB.
-   * For type='reset_password', consumes the OTP and issues a single-use resetToken.
+   * Verifies the submitted OTP against its salted cryptographic hash in authoritative PostgreSQL.
+   * For type='reset_password', atomically consumes the OTP and issues a single-use resetToken.
    */
   async verifyOtp(target: string, code: string, type: string, locale: LocaleCode = 'ar'): Promise<boolean> {
     const result = await this.verifyOtpChallenge(target, code, type, locale);
@@ -587,13 +600,10 @@ export class OtpService {
     const cleanTarget = this.normalizeTarget(target);
     const isResetPassword = type === 'reset_password';
     const hashType = isResetPassword ? 'pwd_reset' : type;
-    const key = isResetPassword ? `pwd_reset:${cleanTarget}` : `otp:${type}:${cleanTarget}`;
-    const attemptsKey = isResetPassword
-      ? `pwd_reset_attempts:${cleanTarget}`
-      : `otp_attempts:${type}:${cleanTarget}`;
     const otpCfg = resolveSmsConfig().otp;
     const MAX_OTP_ATTEMPTS = otpCfg.maxAttempts;
     const challengeKey = `${type}:${this.hashTarget(cleanTarget)}`;
+    const cooldownKey = this.cooldownBucketKey(type, cleanTarget);
 
     if (isResetPassword && !this.isValidEmail(cleanTarget)) {
       throw new AppError(
@@ -605,48 +615,16 @@ export class OtpService {
       );
     }
 
-    const attempts = parseInt((await redis.getAuthoritative(attemptsKey)) || '0', 10);
-    if (attempts >= MAX_OTP_ATTEMPTS) {
-      await redis.deleteAuthoritative(key);
-      try {
-        await prisma.otpChallenge.updateMany({
-          where: { challengeKey, status: 'PENDING' },
-          data: { status: 'LOCKED', invalidatedAt: new Date() },
-        });
-      } catch (_) {}
-      throw new AppError(
-        locale === 'ar'
-          ? 'تجاوزت الحد المسموح لمحاولات التحقق. يرجى طلب رمز جديد.'
-          : 'Maximum OTP verification attempts exceeded. Please request a new code.',
-        429,
-        isResetPassword ? 'RESET_ATTEMPTS_EXCEEDED' : 'OTP_MAX_ATTEMPTS_EXCEEDED'
-      );
-    }
+    // Load active PENDING challenge authoritatively from PostgreSQL
+    const dbChallenge = await prisma.otpChallenge.findFirst({
+      where: {
+        challengeKey,
+        status: 'PENDING',
+      },
+      orderBy: { createdAt: 'desc' },
+    });
 
-    // Load hashed record from authoritative Redis (with DB fallback if Redis restarted)
-    let storedRecord = await this.getAuthoritativeJson<StoredHashedOtpRecord>(key);
-    if (!storedRecord) {
-      try {
-        const dbChallenge = await prisma.otpChallenge.findFirst({
-          where: {
-            challengeKey,
-            status: 'PENDING',
-          },
-          orderBy: { createdAt: 'desc' },
-        });
-        if (dbChallenge) {
-          storedRecord = {
-            challengeId: dbChallenge.id,
-            otpHash: dbChallenge.otpHash,
-            otpSalt: dbChallenge.otpSalt,
-            expiresAt: dbChallenge.expiresAt.getTime(),
-            maxAttempts: dbChallenge.maxAttempts,
-          };
-        }
-      } catch (_) {}
-    }
-
-    if (!storedRecord) {
+    if (!dbChallenge) {
       throw new AppError(
         locale === 'ar'
           ? 'رمز التحقق منتهي الصلاحية أو غير صحيح. يرجى طلب رمز جديد.'
@@ -656,14 +634,27 @@ export class OtpService {
       );
     }
 
-    if (Date.now() > storedRecord.expiresAt) {
-      await redis.deleteAuthoritative(key);
-      try {
-        await prisma.otpChallenge.updateMany({
-          where: { id: storedRecord.challengeId, status: 'PENDING' },
-          data: { status: 'EXPIRED', invalidatedAt: new Date() },
-        });
-      } catch (_) {}
+    const effectiveMaxAttempts = dbChallenge.maxAttempts || MAX_OTP_ATTEMPTS;
+
+    if (dbChallenge.attempts >= effectiveMaxAttempts) {
+      await prisma.otpChallenge.updateMany({
+        where: { id: dbChallenge.id, status: 'PENDING' },
+        data: { status: 'LOCKED', invalidatedAt: new Date() },
+      });
+      throw new AppError(
+        locale === 'ar'
+          ? 'تجاوزت الحد المسموح لمحاولات التحقق. يرجى طلب رمز جديد.'
+          : 'Maximum OTP verification attempts exceeded. Please request a new code.',
+        429,
+        isResetPassword ? 'RESET_ATTEMPTS_EXCEEDED' : 'OTP_MAX_ATTEMPTS_EXCEEDED'
+      );
+    }
+
+    if (Date.now() > dbChallenge.expiresAt.getTime()) {
+      await prisma.otpChallenge.updateMany({
+        where: { id: dbChallenge.id, status: 'PENDING' },
+        data: { status: 'EXPIRED', invalidatedAt: new Date() },
+      });
       throw new AppError(
         locale === 'ar'
           ? 'رمز التحقق منتهي الصلاحية. يرجى طلب رمز جديد.'
@@ -673,39 +664,18 @@ export class OtpService {
       );
     }
 
-    const effectiveMaxAttempts = storedRecord.maxAttempts || MAX_OTP_ATTEMPTS;
     const normalizedCode = this.normalizeDigits(code);
     const codeLength = otpCfg.codeLength || 6;
     const codePattern = new RegExp(`^\\d{${codeLength}}$`);
     const isValidDigitLength = codePattern.test(normalizedCode);
     const hashMatches = isValidDigitLength
-      ? this.verifyOtpHash(cleanTarget, hashType, normalizedCode, storedRecord.otpSalt, storedRecord.otpHash)
+      ? this.verifyOtpHash(cleanTarget, hashType, normalizedCode, dbChallenge.otpSalt, dbChallenge.otpHash)
       : false;
 
     if (!hashMatches) {
-      const currentAttempts = await redis.incr(attemptsKey);
-      if (currentAttempts === 1) {
-        const ttlSeconds = isResetPassword
-          ? parseInt(process.env.PASSWORD_RESET_EXPIRY_SECONDS || '900', 10)
-          : otpCfg.expirySeconds;
-        await redis.expire(attemptsKey, ttlSeconds);
-      }
-
-      try {
-        await prisma.otpChallenge.updateMany({
-          where: { id: storedRecord.challengeId },
-          data: {
-            attempts: currentAttempts,
-            ...(currentAttempts >= effectiveMaxAttempts
-              ? { status: 'LOCKED', invalidatedAt: new Date() }
-              : {}),
-          },
-        });
-      } catch (_) {}
-
+      const currentAttempts = await this.atomicIncrementOtpAttempts(dbChallenge.id, effectiveMaxAttempts);
       const remainingAttempts = Math.max(0, effectiveMaxAttempts - currentAttempts);
       if (remainingAttempts === 0) {
-        await redis.deleteAuthoritative(key);
         throw new AppError(
           locale === 'ar'
             ? 'تجاوزت الحد المسموح لمحاولات التحقق وتم إبطال الرمز. يرجى طلب رمز جديد.'
@@ -723,56 +693,61 @@ export class OtpService {
       );
     }
 
-    // Clear OTP and attempt counter after successful verification to prevent replay attacks
-    await Promise.all([
-      redis.deleteAuthoritative(key),
-      redis.deleteAuthoritative(attemptsKey),
-      redis.deleteAuthoritative(`otp_cooldown:${type}:${cleanTarget}`),
-    ]);
+    // Atomically consume the challenge to strictly prevent replay attacks under concurrent verify calls
+    const consumed = await prisma.otpChallenge.updateMany({
+      where: {
+        id: dbChallenge.id,
+        status: 'PENDING',
+        attempts: { lt: effectiveMaxAttempts },
+        expiresAt: { gt: new Date() },
+      },
+      data: { status: 'VERIFIED', verifiedAt: new Date() },
+    });
 
-    try {
-      await prisma.otpChallenge.updateMany({
-        where: { id: storedRecord.challengeId },
-        data: { status: 'VERIFIED', verifiedAt: new Date() },
-      });
-    } catch (_) {}
+    if (consumed.count !== 1) {
+      throw new AppError(
+        locale === 'ar'
+          ? 'رمز التحقق منتهي الصلاحية أو مستخدم مسبقاً. يرجى طلب رمز جديد.'
+          : 'OTP code has already been used or expired. Please request a new code.',
+        400,
+        'OTP_EXPIRED_OR_INVALID'
+      );
+    }
 
-    // Password reset: issue single-use reset authorization token (15 minutes TTL)
+    await AuthStateService.deleteBucket(cooldownKey);
+
+    // Password reset: issue single-use reset authorization token (hashed in PostgreSQL, 15 minutes TTL)
     if (isResetPassword) {
       const resetToken = crypto.randomBytes(32).toString('hex');
       const tokenTtl = parseInt(process.env.PASSWORD_RESET_EXPIRY_SECONDS || '900', 10);
-      await this.setAuthoritativeJson(
-        `pwd_reset_verified:${cleanTarget}`,
-        {
-          tokenHash: this.hashResetToken(resetToken),
-          expiresAt: Date.now() + tokenTtl * 1000,
-          challengeId: storedRecord.challengeId,
-        } satisfies StoredVerifiedResetToken,
-        tokenTtl
-      );
+      await AuthStateService.storeTempToken({
+        namespace: 'pwd_reset_verified',
+        rawKey: cleanTarget,
+        payloadHash: this.hashResetToken(resetToken),
+        payloadJson: JSON.stringify({ challengeId: dbChallenge.id }),
+        ttlSeconds: tokenTtl,
+        maxAttempts: effectiveMaxAttempts,
+      });
       return { verified: true, resetToken };
     }
 
-    // Automatically mark user verified if this was a verification OTP
+    // Automatically mark user verified (and persist phoneVerifiedAt for phone OTPs)
     if (type === 'verification' || type === 'phone' || type === 'email') {
-      try {
-        await prisma.user.updateMany({
-          where: { OR: [{ email: cleanTarget.toLowerCase() }, { phone: cleanTarget }] },
-          data: { isVerified: true },
-        });
-      } catch (err) {
-        if (process.env.NODE_ENV !== 'test' || process.env.OTP_ALLOW_OFFLINE_DB_TESTS !== 'true') {
-          throw err;
-        }
+      const isPhoneTarget = type === 'phone' || !cleanTarget.includes('@');
+      const userUpdateData: { isVerified: boolean; phoneVerifiedAt?: Date } = { isVerified: true };
+      if (isPhoneTarget) {
+        userUpdateData.phoneVerifiedAt = new Date();
       }
-      // Store verified OTP token in authoritative Redis for 15 minutes to authorize email/phone profile updates
-      await redis.setAuthoritative(`otp_verified:${cleanTarget.toLowerCase()}`, '1', 900);
-      await redis.setAuthoritative(`otp_verified:${cleanTarget}`, '1', 900);
-
-      // If verifying phone, record permanent verification flag in authoritative Redis (1 year TTL)
-      if (type === 'phone' || !cleanTarget.includes('@')) {
-        await redis.setAuthoritative(`phone_verified:${cleanTarget}`, '1', 31536000);
-      }
+      await prisma.user.updateMany({
+        where: { OR: [{ email: cleanTarget.toLowerCase() }, { phone: cleanTarget }] },
+        data: userUpdateData,
+      });
+      // Store single-use verified OTP token in PostgreSQL for 15 minutes to authorize profile email/phone updates
+      await AuthStateService.storeTempToken({
+        namespace: 'otp_verified',
+        rawKey: cleanTarget.toLowerCase(),
+        ttlSeconds: 900,
+      });
     }
 
     return { verified: true };
@@ -804,15 +779,14 @@ export class OtpService {
     const otpCfg = resolveSmsConfig().otp;
     const cooldownSeconds = otpCfg.cooldownSeconds;
     const expiry = parseInt(process.env.PASSWORD_RESET_EXPIRY_SECONDS || '900', 10); // 15 mins
-    const cooldownKey = `otp_cooldown:reset_password:${cleanEmail}`;
+    const cooldownKey = this.cooldownBucketKey('reset_password', cleanEmail);
 
-    const inCooldown = await redis.getAuthoritative(cooldownKey);
-    if (inCooldown) {
-      const ttl = await redis.ttl(cooldownKey);
+    const remainingCooldown = await this.getRemainingCooldownSeconds(cooldownKey, cooldownSeconds);
+    if (remainingCooldown !== null) {
       throw new AppError(
         locale === 'ar'
-          ? `يرجى الانتظار ${ttl > 0 ? ttl : cooldownSeconds} ثانية قبل طلب رمز جديد.`
-          : `Please wait ${ttl > 0 ? ttl : cooldownSeconds} seconds before requesting a new reset code.`,
+          ? `يرجى الانتظار ${remainingCooldown} ثانية قبل طلب رمز جديد.`
+          : `Please wait ${remainingCooldown} seconds before requesting a new reset code.`,
         429,
         'OTP_COOLDOWN_ACTIVE'
       );
@@ -829,7 +803,7 @@ export class OtpService {
     });
 
     const user = await prisma.user.findUnique({ where: { email: cleanEmail } });
-    await redis.setAuthoritative(cooldownKey, '1', cooldownSeconds);
+    await AuthStateService.setLockBucket(cooldownKey, cooldownSeconds);
 
     if (!user) {
       return {
@@ -852,50 +826,31 @@ export class OtpService {
       ? crypto.createHash('sha256').update(options.requestIp.trim()).digest('hex').slice(0, 32)
       : undefined;
 
-    try {
-      await prisma.otpChallenge.updateMany({
-        where: { challengeKey, status: 'PENDING' },
-        data: { status: 'SUPERSEDED', invalidatedAt: new Date() },
-      });
-      await prisma.otpChallenge.create({
-        data: {
-          id: challengeId,
-          challengeKey,
-          targetHash,
-          maskedTarget,
-          channel: 'EMAIL',
-          purpose: 'reset_password',
-          otpHash,
-          otpSalt,
-          attempts: 0,
-          maxAttempts: otpCfg.maxAttempts,
-          status: 'PENDING',
-          lastIdempotencyKey: options?.idempotencyKey || `pwd_reset_${challengeId}`,
-          correlationId: options?.correlationId || null,
-          requestIpHash: requestIpHash || null,
-          expiresAt: new Date(expiresAtMs),
-          resendAvailableAt: new Date(Date.now() + cooldownSeconds * 1000),
-        },
-      });
-    } catch (_) {
-      // Safe fallback when DB is unavailable in isolated unit tests
-    }
-
-    await Promise.all([
-      this.setAuthoritativeJson(
-        `pwd_reset:${cleanEmail}`,
-        {
-          challengeId,
-          otpHash,
-          otpSalt,
-          expiresAt: expiresAtMs,
-          maxAttempts: otpCfg.maxAttempts,
-        } satisfies StoredHashedOtpRecord,
-        expiry
-      ),
-      redis.deleteAuthoritative(`pwd_reset_attempts:${cleanEmail}`),
-      redis.deleteAuthoritative(`pwd_reset_verified:${cleanEmail}`),
-    ]);
+    await prisma.otpChallenge.updateMany({
+      where: { challengeKey, status: 'PENDING' },
+      data: { status: 'SUPERSEDED', invalidatedAt: new Date() },
+    });
+    await prisma.otpChallenge.create({
+      data: {
+        id: challengeId,
+        challengeKey,
+        targetHash,
+        maskedTarget,
+        channel: 'EMAIL',
+        purpose: 'reset_password',
+        otpHash,
+        otpSalt,
+        attempts: 0,
+        maxAttempts: otpCfg.maxAttempts,
+        status: 'PENDING',
+        lastIdempotencyKey: options?.idempotencyKey || `pwd_reset_${challengeId}`,
+        correlationId: options?.correlationId || null,
+        requestIpHash: requestIpHash || null,
+        expiresAt: new Date(expiresAtMs),
+        resendAvailableAt: new Date(Date.now() + cooldownSeconds * 1000),
+      },
+    });
+    await AuthStateService.deleteTempToken('pwd_reset_verified', cleanEmail);
 
     console.log(
       `[Password Reset] Dispatched hashed reset challenge=${challengeId} for ${maskedTarget}`
@@ -926,15 +881,12 @@ export class OtpService {
     if (!delivery.success) {
       if (!delivery.ambiguous) {
         await Promise.all([
-          redis.deleteAuthoritative(`pwd_reset:${cleanEmail}`),
-          redis.deleteAuthoritative(cooldownKey),
-        ]);
-        try {
-          await prisma.otpChallenge.updateMany({
+          prisma.otpChallenge.updateMany({
             where: { id: challengeId },
             data: { status: 'FAILED', invalidatedAt: new Date() },
-          });
-        } catch (_) {}
+          }),
+          AuthStateService.deleteBucket(cooldownKey),
+        ]);
       }
       throw this.mapEmailDeliveryFailure(delivery, locale);
     }
@@ -949,31 +901,11 @@ export class OtpService {
   }
 
   /**
-   * Verifies a password reset OTP against its salted hash in authoritative Redis/DB.
+   * Verifies a password reset OTP against its salted hash in authoritative PostgreSQL.
    */
   async verifyPasswordResetOtp(email: string, candidateCode: string): Promise<boolean> {
     const cleanEmail = this.normalizeTarget(email);
-    let record = await this.getAuthoritativeJson<StoredHashedOtpRecord>(`pwd_reset:${cleanEmail}`);
-    if (!record) {
-      try {
-        const dbChallenge = await prisma.otpChallenge.findFirst({
-          where: {
-            challengeKey: `reset_password:${this.hashTarget(cleanEmail)}`,
-            status: 'PENDING',
-          },
-          orderBy: { createdAt: 'desc' },
-        });
-        if (dbChallenge) {
-          record = {
-            challengeId: dbChallenge.id,
-            otpHash: dbChallenge.otpHash,
-            otpSalt: dbChallenge.otpSalt,
-            expiresAt: dbChallenge.expiresAt.getTime(),
-            maxAttempts: dbChallenge.maxAttempts,
-          };
-        }
-      } catch (_) {}
-    }
+    const record = await this.getActiveChallengeByKey(`reset_password:${this.hashTarget(cleanEmail)}`);
     if (!record || Date.now() > record.expiresAt) return false;
     const normalized = this.normalizeDigits(candidateCode);
     const codeLength = resolveSmsConfig().otp.codeLength || 6;
@@ -983,7 +915,7 @@ export class OtpService {
 
   /**
    * Atomically validates and consumes either a verified single-use resetToken
-   * (issued by verifyOtpChallenge) or an unused password reset OTP code.
+   * (issued by verifyOtpChallenge) or an unused password reset OTP code from PostgreSQL.
    */
   async consumePasswordResetAuthorization(
     email: string,
@@ -991,30 +923,14 @@ export class OtpService {
     locale: LocaleCode = 'ar'
   ): Promise<void> {
     const cleanEmail = this.normalizeTarget(email);
-    const attemptsKey = `pwd_reset_attempts:${cleanEmail}`;
     const maxAttempts = resolveSmsConfig().otp.maxAttempts || 5;
+    const challengeKey = `reset_password:${this.hashTarget(cleanEmail)}`;
+    const cooldownKey = this.cooldownBucketKey('reset_password', cleanEmail);
 
-    const attempts = parseInt((await redis.getAuthoritative(attemptsKey)) || '0', 10);
-    if (attempts >= maxAttempts) {
-      await Promise.all([
-        redis.deleteAuthoritative(`pwd_reset:${cleanEmail}`),
-        redis.deleteAuthoritative(`pwd_reset_verified:${cleanEmail}`),
-      ]);
-      throw new AppError(
-        locale === 'ar'
-          ? 'تم تجاوز الحد الأقصى لمحاولات إعادة ضبط كلمة المرور. يرجى طلب رمز جديد.'
-          : 'Maximum password reset attempts exceeded. Please request a new code.',
-        429,
-        'RESET_ATTEMPTS_EXCEEDED'
-      );
-    }
-
-    // Path A: Verified single-use resetToken issued by /auth/otp/verify
+    // Path A: Verified single-use resetToken issued by /auth/otp/verify (hashed in PostgreSQL)
     if (proof.resetToken && proof.resetToken.trim().length > 0) {
-      const tokenRecord = await this.getAuthoritativeJson<StoredVerifiedResetToken>(
-        `pwd_reset_verified:${cleanEmail}`
-      );
-      if (!tokenRecord || Date.now() > tokenRecord.expiresAt) {
+      const tokenRecord = await AuthStateService.peekTempToken('pwd_reset_verified', cleanEmail);
+      if (!tokenRecord || !tokenRecord.payloadHash) {
         throw new AppError(
           locale === 'ar'
             ? 'انتهت صلاحية جلسة إعادة تعيين كلمة المرور. يرجى طلب رمز جديد.'
@@ -1024,14 +940,24 @@ export class OtpService {
         );
       }
 
+      if (tokenRecord.attempts >= tokenRecord.maxAttempts) {
+        await AuthStateService.deleteTempToken('pwd_reset_verified', cleanEmail);
+        throw new AppError(
+          locale === 'ar'
+            ? 'تم تجاوز الحد الأقصى لمحاولات إعادة ضبط كلمة المرور. يرجى طلب رمز جديد.'
+            : 'Maximum password reset attempts exceeded. Please request a new code.',
+          429,
+          'RESET_ATTEMPTS_EXCEEDED'
+        );
+      }
+
       const providedHash = this.hashResetToken(proof.resetToken.trim());
-      if (!this.safeHexEqual(providedHash, tokenRecord.tokenHash)) {
-        const currentAttempts = await redis.incr(attemptsKey);
-        if (currentAttempts === 1) {
-          await redis.expire(attemptsKey, 900);
-        }
-        if (currentAttempts >= maxAttempts) {
-          await redis.deleteAuthoritative(`pwd_reset_verified:${cleanEmail}`);
+      if (!this.safeHexEqual(providedHash, tokenRecord.payloadHash)) {
+        const inc = await AuthStateService.incrementTempTokenAttempts('pwd_reset_verified', cleanEmail);
+        const currentAttempts = inc?.attempts ?? tokenRecord.maxAttempts;
+        const limit = inc?.maxAttempts ?? tokenRecord.maxAttempts;
+        if (currentAttempts >= limit) {
+          await AuthStateService.deleteTempToken('pwd_reset_verified', cleanEmail);
           throw new AppError(
             locale === 'ar'
               ? 'تم تجاوز الحد الأقصى للمحاولات وتم إبطال الجلسة. يرجى طلب رمز جديد.'
@@ -1040,7 +966,7 @@ export class OtpService {
             'RESET_ATTEMPTS_EXCEEDED'
           );
         }
-        const remaining = maxAttempts - currentAttempts;
+        const remaining = limit - currentAttempts;
         throw new AppError(
           locale === 'ar'
             ? `رمز إعادة التعيين غير صحيح. المحاولات المتبقية: ${remaining}`
@@ -1050,34 +976,71 @@ export class OtpService {
         );
       }
 
+      // Atomically consume single-use reset token to block concurrent replay
+      const consumed = await AuthStateService.consumeTempToken('pwd_reset_verified', cleanEmail);
+      if (!consumed) {
+        throw new AppError(
+          locale === 'ar'
+            ? 'انتهت صلاحية جلسة إعادة تعيين كلمة المرور أو تم استخدامها مسبقاً.'
+            : 'Password reset session has already been used or expired.',
+          400,
+          'RESET_CODE_EXPIRED'
+        );
+      }
+
       await Promise.all([
-        redis.deleteAuthoritative(`pwd_reset_verified:${cleanEmail}`),
-        redis.deleteAuthoritative(`pwd_reset:${cleanEmail}`),
-        redis.deleteAuthoritative(attemptsKey),
-        redis.deleteAuthoritative(`otp_cooldown:reset_password:${cleanEmail}`),
+        prisma.otpChallenge.updateMany({
+          where: { challengeKey, status: 'PENDING' },
+          data: { status: 'SUPERSEDED', invalidatedAt: new Date() },
+        }),
+        AuthStateService.deleteBucket(cooldownKey),
       ]);
       return;
     }
 
-    // Path B: Direct unused OTP code verification
+    // Path B: Direct unused OTP code verification against PostgreSQL OtpChallenge
+    const dbChallenge = await prisma.otpChallenge.findFirst({
+      where: {
+        challengeKey,
+        status: 'PENDING',
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (!dbChallenge || Date.now() > dbChallenge.expiresAt.getTime()) {
+      throw new AppError(
+        locale === 'ar'
+          ? 'رمز التحقق منتهي الصلاحية أو غير صحيح. يرجى طلب رمز جديد.'
+          : 'Invalid or expired reset code. Please request a new code.',
+        400,
+        'RESET_CODE_EXPIRED'
+      );
+    }
+
+    const effectiveMaxAttempts = dbChallenge.maxAttempts || maxAttempts;
+    if (dbChallenge.attempts >= effectiveMaxAttempts) {
+      await prisma.otpChallenge.updateMany({
+        where: { id: dbChallenge.id, status: 'PENDING' },
+        data: { status: 'LOCKED', invalidatedAt: new Date() },
+      });
+      throw new AppError(
+        locale === 'ar'
+          ? 'تم تجاوز الحد الأقصى لمحاولات إعادة ضبط كلمة المرور. يرجى طلب رمز جديد.'
+          : 'Maximum password reset attempts exceeded. Please request a new code.',
+        429,
+        'RESET_ATTEMPTS_EXCEEDED'
+      );
+    }
+
     const code = proof.code ? this.normalizeDigits(proof.code) : '';
-    const isHashedMatch = await this.verifyPasswordResetOtp(cleanEmail, code);
+    const codeLength = resolveSmsConfig().otp.codeLength || 6;
+    const isHashedMatch = new RegExp(`^\\d{${codeLength}}$`).test(code)
+      ? this.verifyOtpHash(cleanEmail, 'pwd_reset', code, dbChallenge.otpSalt, dbChallenge.otpHash)
+      : false;
+
     if (!isHashedMatch) {
-      const currentAttempts = await redis.incr(attemptsKey);
-      if (currentAttempts === 1) {
-        await redis.expire(attemptsKey, 900);
-      }
-      if (currentAttempts >= maxAttempts) {
-        await redis.deleteAuthoritative(`pwd_reset:${cleanEmail}`);
-        try {
-          await prisma.otpChallenge.updateMany({
-            where: {
-              challengeKey: `reset_password:${this.hashTarget(cleanEmail)}`,
-              status: 'PENDING',
-            },
-            data: { status: 'LOCKED', invalidatedAt: new Date() },
-          });
-        } catch (_) {}
+      const currentAttempts = await this.atomicIncrementOtpAttempts(dbChallenge.id, effectiveMaxAttempts);
+      if (currentAttempts >= effectiveMaxAttempts) {
         throw new AppError(
           locale === 'ar'
             ? 'تم تجاوز الحد الأقصى للمحاولات وتم إبطال الرمز. يرجى طلب رمز جديد.'
@@ -1086,7 +1049,7 @@ export class OtpService {
           'RESET_ATTEMPTS_EXCEEDED'
         );
       }
-      const remaining = maxAttempts - currentAttempts;
+      const remaining = effectiveMaxAttempts - currentAttempts;
       throw new AppError(
         locale === 'ar'
           ? `رمز التحقق غير صحيح. المحاولات المتبقية: ${remaining}`
@@ -1096,21 +1059,29 @@ export class OtpService {
       );
     }
 
-    try {
-      await prisma.otpChallenge.updateMany({
-        where: {
-          challengeKey: `reset_password:${this.hashTarget(cleanEmail)}`,
-          status: 'PENDING',
-        },
-        data: { status: 'VERIFIED', verifiedAt: new Date() },
-      });
-    } catch (_) {}
+    const consumed = await prisma.otpChallenge.updateMany({
+      where: {
+        id: dbChallenge.id,
+        status: 'PENDING',
+        attempts: { lt: effectiveMaxAttempts },
+        expiresAt: { gt: new Date() },
+      },
+      data: { status: 'VERIFIED', verifiedAt: new Date() },
+    });
+
+    if (consumed.count !== 1) {
+      throw new AppError(
+        locale === 'ar'
+          ? 'رمز التحقق مستخدم مسبقاً أو منتهي الصلاحية.'
+          : 'Reset code has already been used or expired.',
+        400,
+        'RESET_CODE_EXPIRED'
+      );
+    }
 
     await Promise.all([
-      redis.deleteAuthoritative(`pwd_reset:${cleanEmail}`),
-      redis.deleteAuthoritative(`pwd_reset_verified:${cleanEmail}`),
-      redis.deleteAuthoritative(attemptsKey),
-      redis.deleteAuthoritative(`otp_cooldown:reset_password:${cleanEmail}`),
+      AuthStateService.deleteTempToken('pwd_reset_verified', cleanEmail),
+      AuthStateService.deleteBucket(cooldownKey),
     ]);
   }
 

@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { prisma } from '../../database/prisma';
-import { redis, redisService } from '../../database/redis';
+import { redis } from '../../database/redis';
+import { AuthStateService } from '../auth/auth-state.service';
 import { authenticate } from '../../middleware/auth.middleware';
 import { requireSeller } from '../../middleware/rbac.middleware';
 import { ResponseUtil } from '../../utils/response.util';
@@ -78,7 +79,7 @@ async function getSeller(userId: string) {
         },
       },
       balance: true,
-      user: { select: { id: true, email: true, phone: true, firstName: true, lastName: true, avatar: true, isVerified: true, role: true, isActive: true, createdAt: true, updatedAt: true } },
+      user: { select: { id: true, email: true, phone: true, firstName: true, lastName: true, avatar: true, isVerified: true, phoneVerifiedAt: true, role: true, isActive: true, createdAt: true, updatedAt: true } },
     },
   });
 
@@ -126,7 +127,7 @@ async function getSeller(userId: string) {
             },
           },
           balance: true,
-          user: { select: { id: true, email: true, phone: true, firstName: true, lastName: true, avatar: true, isVerified: true, role: true, isActive: true, createdAt: true, updatedAt: true } },
+          user: { select: { id: true, email: true, phone: true, firstName: true, lastName: true, avatar: true, isVerified: true, phoneVerifiedAt: true, role: true, isActive: true, createdAt: true, updatedAt: true } },
         },
       });
     });
@@ -162,12 +163,7 @@ async function getSeller(userId: string) {
   }
 
   if (seller && seller.user) {
-    let isPhoneVerified = false;
-    if (seller.user.phone) {
-      const redisVerified = await redis.get(`phone_verified:${seller.user.phone}`);
-      isPhoneVerified = redisVerified === '1';
-    }
-    (seller.user as any).isPhoneVerified = isPhoneVerified;
+    (seller.user as any).isPhoneVerified = AuthStateService.isPhoneVerifiedRecord(seller.user);
   }
 
   return seller!;
@@ -444,11 +440,10 @@ router.patch('/me', async (req: Request, res: Response, next: NextFunction) => {
         }
         userUpdateData.email = cleanEmail;
 
-        // Verify if OTP was confirmed for this target email
-        const isOtpVerified = await redis.get(`otp_verified:${cleanEmail}`);
-        if (isOtpVerified === '1') {
+        // Verify if OTP was confirmed for this target email (atomic PostgreSQL consume)
+        const otpVerifiedToken = await AuthStateService.consumeTempToken('otp_verified', cleanEmail);
+        if (otpVerifiedToken) {
           userUpdateData.isVerified = true;
-          await redis.del(`otp_verified:${cleanEmail}`);
         } else {
           // Unverified email change must not be marked as verified
           userUpdateData.isVerified = false;
@@ -476,10 +471,11 @@ router.patch('/me', async (req: Request, res: Response, next: NextFunction) => {
             throw new AppError('رقم الجوال مسجل مسبقاً بحساب آخر', 409, 'PHONE_ALREADY_EXISTS');
           }
           userUpdateData.phone = cleanPhone;
-          const isPhoneOtpVerified = await redis.get(`otp_verified:${cleanPhone}`);
-          if (isPhoneOtpVerified === '1') {
-            await redis.del(`otp_verified:${cleanPhone}`);
-            await redis.set(`phone_verified:${cleanPhone}`, '1', 31536000);
+          const phoneOtpVerifiedToken = await AuthStateService.consumeTempToken('otp_verified', cleanPhone.toLowerCase());
+          if (phoneOtpVerifiedToken) {
+            userUpdateData.phoneVerifiedAt = new Date();
+          } else {
+            userUpdateData.phoneVerifiedAt = null;
           }
         }
       }
@@ -4389,11 +4385,6 @@ router.get('/me/withdrawals', async (req: Request, res: Response, next: NextFunc
 router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const seller = await getSeller(req.user!.userId);
-    const lock = await redisService.acquireLock(`seller:withdrawal:${seller.id}`, 10);
-    if (!lock.acquired) {
-      throw new AppError('طلب سحب أرباح آخر قيد المعالجة حالياً لهذا الحساب. يرجى الانتظار لحظات.', 409, 'CONCURRENT_WITHDRAWAL_CONFLICT');
-    }
-    try {
     const { amount, savedWalletId, walletProvider, walletNumber, holderName, bankName, iban, accountName } = req.body;
     const minWithdrawal = 1000; // 1,000 YER minimum
     const withdrawAmount = parseYERAmountDecimal(amount, 'مبلغ السحب', {
@@ -4404,58 +4395,62 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
       throw new AppError('محفظة البائع غير موجودة', 400);
     }
 
-    const standing = await SellerFinancialRiskService.getSellerFinancialStanding(seller.id);
-    if (standing.withdrawalsRestricted || standing.isFinanciallyRestricted) {
-      throw new AppError(
-        `سحب الأرباح مقيد حالياً بسبب التزامات مالية معلقة (${standing.financialRestrictionReason || 'تقييد مالي نشط'}). يرجى تسوية المديونية أولاً`,
-        403
-      );
-    }
-
-    if (withdrawAmount.gt(new Prisma.Decimal(standing.withdrawableBalanceExact))) {
-      throw new AppError(
-        `المبلغ المطلوب (${withdrawAmount.toFixed(2)} ${standing.currency}) يتجاوز الرصيد القابل للسحب (${standing.withdrawableBalanceExact} ${standing.currency}). يرجى ملاحظة أن هناك (${standing.totalReservedBalance} ${standing.currency}) محجوزة كاحتياطي مالي نظامي`,
-        400
-      );
-    }
-
-    let finalProvider = walletProvider;
-    let finalMasked = walletNumber;
-    let finalFull = walletNumber;
-    let finalHolderName = holderName;
-    let finalBankName = bankName;
-    let finalIban = iban;
-    let finalAccountName = accountName;
-
-    if (savedWalletId) {
-      const savedWallet = await prisma.sellerSavedWallet.findFirst({
-        where: { id: savedWalletId, sellerId: seller.id },
-      });
-      if (!savedWallet) {
-        throw new AppError('المحفظة المحددة غير موجودة', 404);
-      }
-      finalProvider = savedWallet.provider;
-      finalMasked = savedWallet.walletNumberMasked;
-      finalFull = savedWallet.walletNumberFull;
-      finalHolderName = savedWallet.holderName;
-      if (finalProvider === 'BANK_TRANSFER') {
-        finalBankName = 'تحويل بنكي';
-        finalIban = savedWallet.walletNumberFull || savedWallet.walletNumberMasked;
-        finalAccountName = savedWallet.holderName;
-      }
-    } else if (finalProvider && finalProvider !== 'BANK_TRANSFER' && finalFull) {
-      const adapter = WalletProviderRegistry.getAdapter(finalProvider);
-      const validation = adapter.validateWalletNumber(finalFull);
-      if (!validation.isValid) {
-        throw new AppError(validation.error || 'رقم المحفظة غير صالح', 400);
-      }
-      finalFull = validation.normalized || finalFull.trim();
-      finalMasked = adapter.maskWalletNumber(finalFull);
-    }
-
     const currency = (seller.balance?.currency && seller.balance?.currency !== 'SAR') ? seller.balance?.currency : 'YER';
 
     const withdrawalResult = await prisma.$transaction(async (tx) => {
+      // Transaction-scoped PostgreSQL advisory lock serializes concurrent withdrawal requests
+      // per seller without depending on Redis. Automatically released on commit/rollback.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('seller:withdrawal:' || ${seller.id}))`;
+
+      const standing = await SellerFinancialRiskService.getSellerFinancialStanding(seller.id, tx);
+      if (standing.withdrawalsRestricted || standing.isFinanciallyRestricted) {
+        throw new AppError(
+          `سحب الأرباح مقيد حالياً بسبب التزامات مالية معلقة (${standing.financialRestrictionReason || 'تقييد مالي نشط'}). يرجى تسوية المديونية أولاً`,
+          403
+        );
+      }
+
+      if (withdrawAmount.gt(new Prisma.Decimal(standing.withdrawableBalanceExact))) {
+        throw new AppError(
+          `المبلغ المطلوب (${withdrawAmount.toFixed(2)} ${standing.currency}) يتجاوز الرصيد القابل للسحب (${standing.withdrawableBalanceExact} ${standing.currency}). يرجى ملاحظة أن هناك (${standing.totalReservedBalance} ${standing.currency}) محجوزة كاحتياطي مالي نظامي`,
+          400
+        );
+      }
+
+      let finalProvider = walletProvider;
+      let finalMasked = walletNumber;
+      let finalFull = walletNumber;
+      let finalHolderName = holderName;
+      let finalBankName = bankName;
+      let finalIban = iban;
+      let finalAccountName = accountName;
+
+      if (savedWalletId) {
+        const savedWallet = await tx.sellerSavedWallet.findFirst({
+          where: { id: savedWalletId, sellerId: seller.id },
+        });
+        if (!savedWallet) {
+          throw new AppError('المحفظة المحددة غير موجودة', 404);
+        }
+        finalProvider = savedWallet.provider;
+        finalMasked = savedWallet.walletNumberMasked;
+        finalFull = savedWallet.walletNumberFull;
+        finalHolderName = savedWallet.holderName;
+        if (finalProvider === 'BANK_TRANSFER') {
+          finalBankName = 'تحويل بنكي';
+          finalIban = savedWallet.walletNumberFull || savedWallet.walletNumberMasked;
+          finalAccountName = savedWallet.holderName;
+        }
+      } else if (finalProvider && finalProvider !== 'BANK_TRANSFER' && finalFull) {
+        const adapter = WalletProviderRegistry.getAdapter(finalProvider);
+        const validation = adapter.validateWalletNumber(finalFull);
+        if (!validation.isValid) {
+          throw new AppError(validation.error || 'رقم المحفظة غير صالح', 400);
+        }
+        finalFull = validation.normalized || finalFull.trim();
+        finalMasked = adapter.maskWalletNumber(finalFull);
+      }
+
       // Atomic conditional update ensuring non-negative balance invariant without polluting order settlement pendingBalance
       const updatedBalanceRows: any = await tx.$queryRaw`
         UPDATE "SellerBalance"
@@ -4472,7 +4467,6 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
           'INSUFFICIENT_SELLER_BALANCE'
         );
       }
-
 
       const created = await tx.withdrawal.create({
         data: {
@@ -4531,9 +4525,6 @@ router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFun
       status: withdrawal.status,
     });
     ResponseUtil.created(res, withdrawal, 'تم تقديم طلب السحب بنجاح وسيتم معالجته من قبل الإدارة');
-    } finally {
-      await redisService.releaseLock(`seller:withdrawal:${seller.id}`, lock.token);
-    }
   } catch (error) {
     next(error);
   }

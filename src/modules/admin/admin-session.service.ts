@@ -1,5 +1,5 @@
-import { redis } from '../../database/redis';
 import { prisma } from '../../database/prisma';
+import { AuthStateService } from '../auth/auth-state.service';
 import { PasswordPolicyUtil } from '../../utils/password-policy.util';
 import { AppError } from '../../middleware/error.middleware';
 
@@ -19,19 +19,26 @@ export class AdminSessionService {
   public static readonly LOCKOUT_DURATION_SECONDS = 900; // 15 minutes
   public static readonly ATTEMPT_WINDOW_SECONDS = 900; // 15 minutes
 
+  private static attemptsBucketKey(email: string): string {
+    return `admin_login:attempts:${AuthStateService.hashLookupKey(email.trim().toLowerCase())}`;
+  }
+
+  private static lockBucketKey(email: string): string {
+    return `admin_login:lock:${AuthStateService.hashLookupKey(email.trim().toLowerCase())}`;
+  }
+
   /**
    * Checks whether an administrator account email is currently locked due to brute force attempts.
+   * Authoritative PostgreSQL state (never fails open when Redis is unavailable).
    */
   public static async isAccountLocked(email: string): Promise<LockoutStatus> {
-    const cleanEmail = email.trim().toLowerCase();
-    const lockKey = `admin:locked:${cleanEmail}`;
-    const isLocked = await redis.get(lockKey);
+    const lockBucket = await AuthStateService.getActiveBucket(this.lockBucketKey(email));
 
-    if (isLocked) {
-      const ttl = await redis.ttl(lockKey);
+    if (lockBucket?.lockedUntil && lockBucket.lockedUntil.getTime() > Date.now()) {
+      const remainingSec = Math.ceil((lockBucket.lockedUntil.getTime() - Date.now()) / 1000);
       return {
         locked: true,
-        lockTtlSeconds: Math.max(0, ttl),
+        lockTtlSeconds: Math.max(0, remainingSec),
       };
     }
 
@@ -39,22 +46,18 @@ export class AdminSessionService {
   }
 
   /**
-   * Records a failed login attempt for an administrator email.
-   * If threshold is reached, locks the account.
+   * Records a failed login attempt for an administrator email using an atomic PostgreSQL bucket.
+   * If threshold is reached, locks the account durably for LOCKOUT_DURATION_SECONDS.
    */
   public static async recordFailedLogin(email: string): Promise<FailedAttemptResult> {
-    const cleanEmail = email.trim().toLowerCase();
-    const attemptsKey = `admin:failed_attempts:${cleanEmail}`;
-    const lockKey = `admin:locked:${cleanEmail}`;
+    const attemptsKey = this.attemptsBucketKey(email);
+    const lockKey = this.lockBucketKey(email);
 
-    const attempts = await redis.incr(attemptsKey);
-    if (attempts === 1) {
-      await redis.expire(attemptsKey, this.ATTEMPT_WINDOW_SECONDS);
-    }
+    const bucket = await AuthStateService.incrementBucket(attemptsKey, this.ATTEMPT_WINDOW_SECONDS);
 
-    if (attempts >= this.MAX_FAILED_ATTEMPTS) {
-      await redis.set(lockKey, '1', this.LOCKOUT_DURATION_SECONDS);
-      await redis.del(attemptsKey);
+    if (bucket.count >= this.MAX_FAILED_ATTEMPTS) {
+      await AuthStateService.setLockBucket(lockKey, this.LOCKOUT_DURATION_SECONDS);
+      await AuthStateService.deleteBucket(attemptsKey);
       return {
         locked: true,
         remainingAttempts: 0,
@@ -62,7 +65,7 @@ export class AdminSessionService {
       };
     }
 
-    const remaining = Math.max(0, this.MAX_FAILED_ATTEMPTS - attempts);
+    const remaining = Math.max(0, this.MAX_FAILED_ATTEMPTS - bucket.count);
     return {
       locked: false,
       remainingAttempts: remaining,
@@ -73,48 +76,32 @@ export class AdminSessionService {
    * Clears any failed login attempts and unlocks account upon successful authentication.
    */
   public static async recordSuccessfulLogin(email: string): Promise<void> {
-    const cleanEmail = email.trim().toLowerCase();
-    await redis.del(`admin:failed_attempts:${cleanEmail}`);
-    await redis.del(`admin:locked:${cleanEmail}`);
+    await Promise.all([
+      AuthStateService.deleteBucket(this.attemptsBucketKey(email)),
+      AuthStateService.deleteBucket(this.lockBucketKey(email)),
+    ]);
   }
 
   /**
-   * Revokes all active sessions for an administrator user:
-   * - Deletes stored refresh tokens
-   * - Stores a session revocation epoch timestamp
+   * Revokes all active sessions for an administrator user in PostgreSQL:
+   * - Updates User.sessionsRevokedAt durably
+   * - Marks all active UserSession rows revoked (invalidating refresh tokens)
    */
   public static async revokeAllSessions(userId: string): Promise<void> {
-    const epochNow = Math.floor(Date.now() / 1000);
-    // Delete single/primary refresh token
-    await redis.del(`refresh:${userId}`);
-    await redis.deleteAuthoritative(`active_session:${userId}`);
-    // Record revocation timestamp
-    await redis.set(`admin:session_revoked_at:${userId}`, String(epochNow), 30 * 24 * 3600); // 30 days retention
+    await AuthStateService.revokeAllUserSessions(userId, 'ADMIN_REVOKE');
     try {
       const { SocketService } = await import('../../services/websocket/socket.service');
       SocketService.get()?.disconnectUser(userId);
     } catch {
-      // Session revocation remains authoritative even if the socket service is unavailable.
+      // Session revocation remains authoritative in PostgreSQL even if the socket service is unavailable.
     }
   }
 
   /**
-   * Checks whether a session issued at tokenIat has been revoked for this user.
+   * Checks whether a session issued at tokenIat has been revoked for this user in PostgreSQL.
    */
   public static async isSessionRevoked(userId: string, tokenIat?: number): Promise<boolean> {
-    const revokedAtStr = await redis.get(`admin:session_revoked_at:${userId}`);
-    if (!revokedAtStr) return false;
-
-    const revokedAt = parseInt(revokedAtStr, 10);
-    if (isNaN(revokedAt)) return false;
-
-    if (!tokenIat) {
-      // If token has no issue timestamp, consider revoked if a revocation is active
-      return true;
-    }
-
-    // Token was issued before revocation event
-    return tokenIat <= revokedAt;
+    return AuthStateService.isUserSessionRevoked(userId, tokenIat);
   }
 
   /**

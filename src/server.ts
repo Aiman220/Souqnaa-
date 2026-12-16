@@ -12,6 +12,7 @@ import { NotificationScheduler } from './modules/notifications/services/notifica
 import { CartAbandonmentJob } from './services/jobs/cart-abandonment.job';
 import { SellerReserveScheduler } from './services/jobs/seller-reserve.job';
 import { LauncherCampaignScheduler } from './services/jobs/launcher-campaign.job';
+import { QueueService } from './services/jobs/queue.service';
 import { prisma } from './database/prisma';
 import { redis } from './database/redis';
 import { remoteConfigService } from './modules/remote-config/remote-config.service';
@@ -82,6 +83,9 @@ const startServer = async () => {
     });
     LauncherCampaignScheduler.start(60 * 1000);
 
+    // Start PostgreSQL durable background job workers & hourly housekeeping
+    QueueService.startWorkers();
+
     server.listen(config.port, () => {
       console.log(`
 🚀 سوقناا Backend API is running!
@@ -110,6 +114,8 @@ const startServer = async () => {
       CartAbandonmentJob.stop();
       SellerReserveScheduler.stop();
       LauncherCampaignScheduler.stop();
+      RecommendationJobs.stop();
+      await QueueService.stopWorkers();
 
       // Drain WebSocket real-time connections
       try {

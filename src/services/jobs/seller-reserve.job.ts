@@ -1,6 +1,6 @@
 import { SellerReserveService } from '../../modules/commission/seller-reserve.service';
 import { SellerReconciliationService } from '../../modules/commission/seller-reconciliation.service';
-import { redisService } from '../../database/redis';
+import { QueueService } from './queue.service';
 
 /**
  * SOUQNAA Marketplace — Seller Reserve Lifecycle & Financial Reconciliation Worker
@@ -37,17 +37,18 @@ export class SellerReserveScheduler {
       return;
     }
 
-    // RESV-003: Distributed lock across multi-instance worker processes
-    let lockToken: string | null = null;
+    // RESV-003: Durable PostgreSQL lease across multi-instance worker processes (zero Redis dependency)
+    let leaseOwnerId: string | null = null;
     try {
-      const lock = await redisService.acquireLock('seller:reserve:job:cycle', 300);
-      if (!lock.acquired) {
+      const lease = await QueueService.acquireSchedulerLease('seller:reserve:job:cycle', 300);
+      if (!lease.acquired) {
         console.warn('[SellerReserveScheduler] Cycle is already active on another node. Skipping.');
         return;
       }
-      lockToken = lock.token;
+      leaseOwnerId = lease.ownerId;
     } catch (lockErr) {
-      console.warn('[SellerReserveScheduler] Redis lock error, proceeding with local mutex:', lockErr);
+      console.error('[SellerReserveScheduler] PostgreSQL scheduler lease failed; aborting cycle safely:', lockErr);
+      return;
     }
 
     this.isCycleRunning = true;
@@ -78,9 +79,9 @@ export class SellerReserveScheduler {
       console.error('[SellerReserveScheduler] Error during scheduled reserve cycle:', err);
     } finally {
       this.isCycleRunning = false;
-      if (lockToken) {
+      if (leaseOwnerId) {
         try {
-          await redisService.releaseLock('seller:reserve:job:cycle', lockToken);
+          await QueueService.releaseSchedulerLease('seller:reserve:job:cycle', leaseOwnerId);
         } catch (_) {}
       }
     }

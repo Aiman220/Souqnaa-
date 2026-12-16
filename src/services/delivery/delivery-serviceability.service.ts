@@ -297,19 +297,31 @@ export class DeliveryServiceabilityService {
    * Cached to maintain sub-millisecond discovery response times.
    */
   public async getServiceableStoreIds(destination: CustomerDestination): Promise<Set<string>> {
-    const cacheKey = `serviceable_stores:${destination.canonicalCityId || destination.cityId || 'unknown'}:${destination.latitude?.toFixed(3)},${destination.longitude?.toFixed(3)}`;
+    // Bucket by canonical city/city ID (avoid high-cardinality lat/lon micro-cells on Free Redis)
+    const geoBucket =
+      destination.canonicalCityId ||
+      destination.cityId ||
+      (destination.latitude !== undefined && destination.longitude !== undefined
+        ? `${destination.latitude.toFixed(1)},${destination.longitude.toFixed(1)}`
+        : 'unknown');
+    const cacheVer = await redis.getCacheVersion('delivery:serviceable_stores');
+    const cacheKey = `delivery:serviceable_stores:v${cacheVer}:${geoBucket}`;
 
-    // 1. Check in-memory cache
+    // 1. Check bounded in-memory cache
     const memEntry = this.localServiceableStoresCache.get(cacheKey);
     if (memEntry && Date.now() < memEntry.expiresAt) {
       return memEntry.storeIds;
     }
 
-    // 2. Check Redis cache
+    // 2. Check Redis cache (consistently prefixed by RedisService)
     try {
-      const cached = await redis.getJson<string[]>(`souqna:delivery:${cacheKey}`);
+      const cached = await redis.getJson<string[]>(cacheKey);
       if (cached && Array.isArray(cached)) {
         const storeSet = new Set(cached);
+        if (this.localServiceableStoresCache.size >= 500) {
+          const oldest = this.localServiceableStoresCache.keys().next().value;
+          if (oldest !== undefined) this.localServiceableStoresCache.delete(oldest);
+        }
         this.localServiceableStoresCache.set(cacheKey, { storeIds: storeSet, expiresAt: Date.now() + 60000 });
         return storeSet;
       }
@@ -336,28 +348,33 @@ export class DeliveryServiceabilityService {
       }
     }
 
-    // Cache the result
+    // Cache the result (bounded)
+    if (this.localServiceableStoresCache.size >= 500) {
+      const oldest = this.localServiceableStoresCache.keys().next().value;
+      if (oldest !== undefined) this.localServiceableStoresCache.delete(oldest);
+    }
     this.localServiceableStoresCache.set(cacheKey, {
       storeIds: serviceableStoreIds,
       expiresAt: Date.now() + SERVICEABILITY_CACHE_TTL * 1000,
     });
 
     try {
-      await redis.setJson(`souqna:delivery:${cacheKey}`, Array.from(serviceableStoreIds), SERVICEABILITY_CACHE_TTL);
+      await redis.setJson(cacheKey, Array.from(serviceableStoreIds), SERVICEABILITY_CACHE_TTL);
     } catch (_) {}
 
     return serviceableStoreIds;
   }
 
   /**
-   * Invalidate affected delivery serviceability caches when a seller's pickup location,
-   * delivery zone, or delivery settings change.
+   * Invalidate affected delivery serviceability caches in O(1) without SCAN.
    */
   public async invalidateServiceabilityCache(): Promise<void> {
     this.localServiceableStoresCache.clear();
     try {
-      await redis.del('cache:home:feed');
-      await redis.delPattern('souqna:delivery:serviceable_stores:*');
+      await Promise.all([
+        redis.bumpCacheVersion('home:feed'),
+        redis.bumpCacheVersion('delivery:serviceable_stores'),
+      ]);
     } catch (_) {}
   }
 }

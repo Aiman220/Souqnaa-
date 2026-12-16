@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { prisma } from '../../../database/prisma';
-import { redis } from '../../../database/redis';
+import { AuthStateService, DEFAULT_SESSION_TTL_SECONDS } from '../auth-state.service';
 import { JwtUtil } from '../../../utils/jwt.util';
 import { AppError } from '../../../middleware/error.middleware';
 import { UserRoleType, SellerStatus, MembershipStatus, MembershipAuditChangeType } from '@prisma/client';
@@ -130,8 +130,12 @@ export class SocialAuthenticationService {
         role: user.role,
       });
 
-      await redis.setAuthoritative(`refresh:${user.id}`, tokens.refreshToken, 7 * 24 * 3600);
-      await redis.setAuthoritative(`active_session:${user.id}`, tokens.sessionId, 7 * 24 * 3600);
+      await AuthStateService.createSession({
+        userId: user.id,
+        sessionId: tokens.sessionId,
+        refreshToken: tokens.refreshToken,
+        ttlSeconds: DEFAULT_SESSION_TTL_SECONDS,
+      });
 
       const isNewAccount = false;
       const requiresOnboarding =
@@ -229,8 +233,12 @@ export class SocialAuthenticationService {
               role: existingUserByEmail.role,
             });
 
-            await redis.setAuthoritative(`refresh:${existingUserByEmail.id}`, tokens.refreshToken, 7 * 24 * 3600);
-            await redis.setAuthoritative(`active_session:${existingUserByEmail.id}`, tokens.sessionId, 7 * 24 * 3600);
+            await AuthStateService.createSession({
+              userId: existingUserByEmail.id,
+              sessionId: tokens.sessionId,
+              refreshToken: tokens.refreshToken,
+              ttlSeconds: DEFAULT_SESSION_TTL_SECONDS,
+            });
 
             const requiresOnboarding =
               existingUserByEmail.role === UserRoleType.SELLER && existingUserByEmail.seller
@@ -372,8 +380,12 @@ export class SocialAuthenticationService {
       role: newUser.role,
     });
 
-    await redis.setAuthoritative(`refresh:${newUser.id}`, tokens.refreshToken, 7 * 24 * 3600);
-    await redis.setAuthoritative(`active_session:${newUser.id}`, tokens.sessionId, 7 * 24 * 3600);
+    await AuthStateService.createSession({
+      userId: newUser.id,
+      sessionId: tokens.sessionId,
+      refreshToken: tokens.refreshToken,
+      ttlSeconds: DEFAULT_SESSION_TTL_SECONDS,
+    });
 
     return {
       accessToken: tokens.accessToken,

@@ -9,7 +9,7 @@ import { sendChatNotification, markChatNotificationsAsRead } from '../../modules
 import { config } from '../../config';
 import { SupportAgentStatus, SupportConversationStatus } from '@prisma/client';
 import { backendTelemetry } from '../telemetry/backend-telemetry.service';
-import { hasActiveSession } from '../../utils/auth-session.util';
+import { AuthStateService } from '../../modules/auth/auth-state.service';
 import { AdminRbacService } from '../../modules/admin/admin-rbac.service';
 
 export class SocketService {
@@ -420,9 +420,9 @@ export class SocketService {
         }
         try {
           const payload = JwtUtil.verifyAccessToken(token);
-          const activeSession = await redis.getAuthoritative(`active_session:${payload.userId}`);
+          const isSessionValid = await AuthStateService.isSessionActive(payload.userId, payload.sid, payload.iat);
           const user = await prisma.user.findUnique({ where: { id: payload.userId }, select: { id: true, role: true, isActive: true } });
-          if (!hasActiveSession(payload.sid, activeSession) || !user?.isActive) {
+          if (!isSessionValid || !user?.isActive) {
             socket.data.user = { userId: `guest_${socket.id}`, role: 'GUEST' };
             socket.data.authError = 'Session expired or revoked';
             return next();

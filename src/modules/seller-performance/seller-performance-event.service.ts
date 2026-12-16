@@ -1,5 +1,4 @@
 import { prisma } from '../../database/prisma';
-import { QueueService } from '../../services/jobs/queue.service';
 import { SellerPerformanceService } from './seller-performance.service';
 
 export class SellerPerformanceEventService {

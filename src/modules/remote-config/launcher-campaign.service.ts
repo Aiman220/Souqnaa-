@@ -481,8 +481,10 @@ export class LauncherCampaignService {
     // 4. Invalidate Redis and Memory Cache
     const cacheKey = this.getCacheKey(applicationType, platform);
     try {
-      await redis.del(cacheKey);
-      await redis.delPattern('remote_config:*');
+      await Promise.all([
+        redis.del(cacheKey),
+        redis.bumpCacheVersion('remote_config'),
+      ]);
     } catch (_) {}
 
     // 5. Audit Logging
@@ -528,8 +530,10 @@ export class LauncherCampaignService {
 
         const cacheKey = this.getCacheKey(c.applicationType, c.platform);
         try {
-          await redis.del(cacheKey);
-          await redis.delPattern('remote_config:*');
+          await Promise.all([
+            redis.del(cacheKey),
+            redis.bumpCacheVersion('remote_config'),
+          ]);
         } catch (_) {}
 
         await prisma.featureFlagAuditLog.create({

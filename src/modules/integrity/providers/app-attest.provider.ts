@@ -29,7 +29,7 @@
 
 import crypto, { X509Certificate } from 'crypto';
 import { DeviceIntegrityStatus, IntegrityProvider } from '../integrity.types';
-import { redisService } from '../../../database/redis';
+import { prisma } from '../../../database/prisma';
 
 export interface AppAttestVerificationParams {
   keyId: string;
@@ -77,8 +77,6 @@ const APPLE_APP_ATTEST_ROOT_CA_PEM =
 const AAGUID_DEVELOPMENT = Buffer.from('61707061747465737464657665' + '6c6f70', 'hex'); // appattestdevelop
 const AAGUID_PRODUCTION = Buffer.from('617070617474657374' + '00000000000000', 'hex');  // appattest\x00*7
 
-const REDIS_KEY_PUBKEY = 'integrity:appattest:pubkey:';
-const REDIS_KEY_COUNTER = 'integrity:appattest:counter:';
 const PUBKEY_TTL_SECONDS = 365 * 24 * 60 * 60; // 1 year
 
 export class AppAttestProvider {
@@ -230,21 +228,25 @@ export class AppAttestProvider {
         return _invalid([`APP_ATTEST_INITIAL_COUNTER_NONZERO:${authDataParsed.counter}`], 35);
       }
 
-      // ── 9. Duplicate registration protection ──────────────────────────────
-      const existingKey = await redisService.get(`${REDIS_KEY_PUBKEY}${keyId}`);
-      if (existingKey) {
-        return _invalid(['APP_ATTEST_KEY_ALREADY_REGISTERED_DUPLICATE_ATTESTATION'], 30);
-      }
-
-      // ── 10. Store public key from leaf cert ────────────────────────────────
+      // ── 9 & 10. Duplicate registration protection + persist public key & counter=0 in PostgreSQL
       const publicKeyDer = leafCert.publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
-      await redisService.set(
-        `${REDIS_KEY_PUBKEY}${keyId}`,
-        publicKeyDer.toString('base64'),
-        PUBKEY_TTL_SECONDS
-      );
-      // Initialize counter to 0
-      await redisService.setCounter(`${REDIS_KEY_COUNTER}${keyId}`, 0);
+      const expiresAt = new Date(Date.now() + PUBKEY_TTL_SECONDS * 1000);
+      try {
+        await prisma.appAttestCredential.create({
+          data: {
+            keyId,
+            appId: expectedAppId,
+            publicKeySpkiB64: publicKeyDer.toString('base64'),
+            counter: 0,
+            expiresAt,
+          },
+        });
+      } catch (createErr: any) {
+        if (createErr?.code === 'P2002') {
+          return _invalid(['APP_ATTEST_KEY_ALREADY_REGISTERED_DUPLICATE_ATTESTATION'], 30);
+        }
+        throw createErr;
+      }
 
       return {
         status: DeviceIntegrityStatus.VERIFIED,
@@ -269,11 +271,18 @@ export class AppAttestProvider {
     clientData: string
   ): Promise<AppAttestVerificationResult> {
     try {
-      // ── 1. Retrieve stored public key ──────────────────────────────────────
-      const storedPubKeyB64 = await redisService.get(`${REDIS_KEY_PUBKEY}${keyId}`);
-      if (!storedPubKeyB64) {
+      // ── 1. Retrieve stored public key from PostgreSQL ───────────────────────
+      const storedCredential = await prisma.appAttestCredential.findUnique({
+        where: { keyId },
+        select: { publicKeySpkiB64: true, appId: true, expiresAt: true },
+      });
+      if (!storedCredential || storedCredential.expiresAt.getTime() <= Date.now()) {
         return _invalid(['APP_ATTEST_KEY_NOT_REGISTERED:attest_first'], 35);
       }
+      if (storedCredential.appId !== expectedAppId) {
+        return _invalid(['APP_ATTEST_ASSERTION_RPID_HASH_MISMATCH'], 45);
+      }
+      const storedPubKeyB64 = storedCredential.publicKeySpkiB64;
 
       const publicKey = crypto.createPublicKey({
         key: Buffer.from(storedPubKeyB64, 'base64'),
@@ -331,39 +340,27 @@ export class AppAttestProvider {
   }
 
   /**
-   * Validates assertion counter strictly advances in Redis (replay prevention).
+   * Atomically validates that the assertion counter strictly advances in PostgreSQL
+   * (eliminates Redis dependency, lock contention, and double lock:lock: prefix bug).
    */
   public static async verifyAssertionCounter(
     keyId: string,
     authData: { counter: number },
     expectedAppId: string
   ): Promise<AppAttestVerificationResult> {
-    const counterKey = `${REDIS_KEY_COUNTER}${keyId}`;
-    const lock = await redisService.acquireLock(`lock:${counterKey}`, 5);
+    const incomingCounter = authData.counter;
 
-    if (!lock.acquired) {
-      return _invalid(['APP_ATTEST_COUNTER_LOCK_CONTENTION_POSSIBLE_REPLAY'], 35);
-    }
+    const updatedRows = await prisma.$queryRaw<Array<{ counter: number }>>`
+      UPDATE "app_attest_credentials"
+      SET "counter" = ${incomingCounter},
+          "updatedAt" = NOW()
+      WHERE "keyId" = ${keyId}
+        AND "counter" < ${incomingCounter}
+        AND "expiresAt" > NOW()
+      RETURNING "counter";
+    `;
 
-    try {
-      const storedCounter = await redisService.getCounter(counterKey);
-      const incomingCounter = authData.counter;
-
-      if (incomingCounter <= storedCounter) {
-        return {
-          status: DeviceIntegrityStatus.REJECTED,
-          provider: IntegrityProvider.APPLE_APP_ATTEST,
-          reasons: [
-            'APP_ATTEST_COUNTER_REPLAY_DETECTED',
-            `APP_ATTEST_COUNTER_REPLAY:incoming=${incomingCounter}<=stored=${storedCounter}`,
-          ],
-          riskScoreModifier: 45,
-          details: { counter: incomingCounter, keyId, appId: expectedAppId },
-        };
-      }
-
-      await redisService.setCounter(counterKey, incomingCounter);
-
+    if (updatedRows && updatedRows.length > 0) {
       return {
         status: DeviceIntegrityStatus.VERIFIED,
         provider: IntegrityProvider.APPLE_APP_ATTEST,
@@ -371,9 +368,27 @@ export class AppAttestProvider {
         riskScoreModifier: -15,
         details: { counter: incomingCounter, keyId, appId: expectedAppId },
       };
-    } finally {
-      await redisService.releaseLock(`lock:${counterKey}`, lock.token);
     }
+
+    const existing = await prisma.appAttestCredential.findUnique({
+      where: { keyId },
+      select: { counter: true, expiresAt: true },
+    });
+
+    if (!existing || existing.expiresAt.getTime() <= Date.now()) {
+      return _invalid(['APP_ATTEST_KEY_NOT_REGISTERED:attest_first'], 35);
+    }
+
+    return {
+      status: DeviceIntegrityStatus.REJECTED,
+      provider: IntegrityProvider.APPLE_APP_ATTEST,
+      reasons: [
+        'APP_ATTEST_COUNTER_REPLAY_DETECTED',
+        `APP_ATTEST_COUNTER_REPLAY:incoming=${incomingCounter}<=stored=${existing.counter}`,
+      ],
+      riskScoreModifier: 45,
+      details: { counter: incomingCounter, keyId, appId: expectedAppId },
+    };
   }
 }
 

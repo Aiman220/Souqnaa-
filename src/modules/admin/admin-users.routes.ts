@@ -1,7 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { prisma } from '../../database/prisma';
-import { redis } from '../../database/redis';
+import { AuthStateService } from '../auth/auth-state.service';
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { PasswordPolicyUtil } from '../../utils/password-policy.util';
@@ -512,9 +512,15 @@ router.post('/:id/reset-password', requirePermission('admins:manage'), async (re
       throw new AppError('المشرف غير موجود.', 404);
     }
 
-    // 2. Generate secure one-time cryptographic reset token (15 mins TTL)
+    // 2. Generate secure one-time cryptographic reset token (15 mins TTL, hashed in PostgreSQL)
     const resetToken = crypto.randomBytes(32).toString('hex');
-    await redis.set(`admin_pwd_reset:${resetToken}`, targetUser.id, 900);
+    await AuthStateService.storeTempToken({
+      namespace: 'admin_pwd_reset',
+      rawKey: resetToken,
+      userId: targetUser.id,
+      payloadHash: AuthStateService.hashLookupKey(`admin_pwd_reset:${resetToken}`),
+      ttlSeconds: 900,
+    });
 
     // 3. Revoke target user's existing sessions immediately
     await AdminSessionService.revokeAllSessions(targetUserId);

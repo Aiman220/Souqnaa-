@@ -114,23 +114,16 @@ export class StorefrontInvalidatorService {
     if (storeId) this.invalidateStore(storeId, storeSlug);
     if (categoryId) this.invalidateCategory(categoryId);
 
-    // 2. Invalidate Redis Caches (Home, Recommendations, Search, Storefront)
+    // 2. O(1) versioned Redis cache invalidation (replaces 12 full-keyspace SCAN calls)
     try {
       const { redis } = await import('../database/redis');
       await Promise.allSettled([
-        redis.delPattern('cache:home:feed*'),
-        redis.delPattern('recommendations:home:*'),
-        redis.delPattern('recommendations:trending:*'),
-        redis.delPattern('recommendations:popular:*'),
-        redis.delPattern('recommendations:user:*'),
-        redis.delPattern(`recommendations:product_page:${productId}*`),
-        redis.delPattern(`recommendations:product:*:${productId}:*`),
-        redis.delPattern('recommendations:product:similar:*'),
-        redis.delPattern('rec:*'),
+        redis.bumpCacheVersion('home:feed'),
+        redis.bumpCacheVersion('recommendations'),
+        redis.bumpCacheVersion('search:suggestions'),
         redis.del('search:catalog:vocab'),
-        redis.delPattern('search:suggestions:*'),
-        storeSlug ? redis.delPattern(`storefront:${storeSlug}*`) : Promise.resolve(),
-        storeId ? redis.delPattern(`storefront:${storeId}*`) : Promise.resolve(),
+        storeSlug ? redis.bumpCacheVersion(`storefront:${storeSlug}`) : Promise.resolve(),
+        storeId ? redis.bumpCacheVersion(`storefront:${storeId}`) : Promise.resolve(),
       ]);
     } catch (err: any) {
       console.warn('[StorefrontInvalidator] Redis invalidation error:', err?.message);

@@ -2,8 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { JwtUtil, TokenPayload } from '../utils/jwt.util';
 import { AppError } from './error.middleware';
 import { prisma } from '../database/prisma';
-import { redis } from '../database/redis';
-import { hasActiveSession } from '../utils/auth-session.util';
+import { AuthStateService } from '../modules/auth/auth-state.service';
 
 declare global {
   namespace Express {
@@ -32,8 +31,8 @@ export const authenticate = async (
     }
 
     const payload = JwtUtil.verifyAccessToken(token);
-    const activeSession = await redis.getAuthoritative(`active_session:${payload.userId}`);
-    if (!hasActiveSession(payload.sid, activeSession)) {
+    const isSessionValid = await AuthStateService.isSessionActive(payload.userId, payload.sid, payload.iat);
+    if (!isSessionValid) {
       throw new AppError('Session has been revoked. Please sign in again.', 401, 'SESSION_REVOKED');
     }
 
@@ -82,8 +81,8 @@ export const optionalAuth = async (
 
     if (token) {
       const payload = JwtUtil.verifyAccessToken(token);
-      const activeSession = await redis.getAuthoritative(`active_session:${payload.userId}`);
-      if (hasActiveSession(payload.sid, activeSession)) req.user = payload;
+      const isSessionValid = await AuthStateService.isSessionActive(payload.userId, payload.sid, payload.iat);
+      if (isSessionValid) req.user = payload;
     }
     next();
   } catch {

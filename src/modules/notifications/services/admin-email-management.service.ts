@@ -1497,7 +1497,10 @@ export class AdminEmailManagementService {
       statusMap[String(r.status).toUpperCase()] = Number(r.count || 0);
     }
 
-    const inMemJobs = QueueService.getInMemoryJobsSnapshot(EMAIL_QUEUE_NAME);
+    const [inMemJobs, dlqMem] = await Promise.all([
+      QueueService.listPendingJobs(EMAIL_QUEUE_NAME, 100),
+      QueueService.listDeadLetterJobs(EMAIL_QUEUE_NAME, 50),
+    ]);
     const oldestInMemMs = inMemJobs.length > 0 ? Math.min(...inMemJobs.map((j) => j.createdAt)) : null;
     const oldestDbMs = oldestPending ? oldestPending.createdAt.getTime() : null;
     const oldestCombinedMs =
@@ -1506,8 +1509,6 @@ export class AdminEmailManagementService {
         : (oldestDbMs ?? oldestInMemMs);
     const oldestPendingJobAgeSec =
       oldestCombinedMs !== null ? Math.max(0, Math.round((Date.now() - oldestCombinedMs) / 1000)) : 0;
-
-    const dlqMem = QueueService.getDeadLetterJobs(EMAIL_QUEUE_NAME, 50);
 
     const enrichedFailures = await Promise.all(
       failedRows.map(async (row) => {

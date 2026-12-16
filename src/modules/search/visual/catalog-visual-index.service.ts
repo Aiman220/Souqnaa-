@@ -1,5 +1,27 @@
 import { prisma } from '../../../database/prisma';
-import { redis } from '../../../database/redis';
+import crypto from 'crypto';
+
+const MAX_FEATURE_CACHE_ENTRIES = 500;
+const FEATURE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const localFeatureCache = new Map<string, { value: VisualFeatureVector; expiresAt: number }>();
+
+function getCachedFeature(urlHash: string): VisualFeatureVector | null {
+  const entry = localFeatureCache.get(urlHash);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    localFeatureCache.delete(urlHash);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCachedFeature(urlHash: string, value: VisualFeatureVector): void {
+  if (localFeatureCache.size >= MAX_FEATURE_CACHE_ENTRIES && !localFeatureCache.has(urlHash)) {
+    const oldest = localFeatureCache.keys().next().value;
+    if (oldest !== undefined) localFeatureCache.delete(oldest);
+  }
+  localFeatureCache.set(urlHash, { value, expiresAt: Date.now() + FEATURE_CACHE_TTL_MS });
+}
 import { storageService } from '../../../services/storage/storage.service';
 import {
   extractVisualFeatures,
@@ -153,18 +175,15 @@ export class CatalogVisualIndexService {
         await Promise.all(
           batch.map(async img => {
             try {
-              // Check Redis cache first for extracted feature vector using full URL SHA-256 hash
-              const crypto = await import('crypto');
+              // Bounded local LRU cache keeps large visual vectors out of Redis Free storage
               const urlHash = crypto.createHash('sha256').update(img.url).digest('hex');
-              const redisKey = `search:feat:${urlHash}`;
-              let features = await redis.getJson<VisualFeatureVector>(redisKey);
+              let features = getCachedFeature(urlHash);
 
               if (!features) {
                 const buffer = await this.fetchImageBuffer(img.url);
                 if (buffer && buffer.length > 0) {
                   features = await extractVisualFeatures(buffer);
-                  // Cache features in Redis for 7 days
-                  await redis.setJson(redisKey, features, 7 * 24 * 3600);
+                  setCachedFeature(urlHash, features);
                 }
               }
 
@@ -217,10 +236,8 @@ export class CatalogVisualIndexService {
             imageUrl: img.url,
             features,
           });
-          const crypto = await import('crypto');
           const urlHash = crypto.createHash('sha256').update(img.url).digest('hex');
-          const redisKey = `search:feat:${urlHash}`;
-          await redis.setJson(redisKey, features, 7 * 24 * 3600);
+          setCachedFeature(urlHash, features);
         }
       }
     } catch (err) {

@@ -1,6 +1,5 @@
-import { Queue, Worker, Job } from 'bullmq';
-import { config } from '../../config';
-import { redis } from '../../database/redis';
+import crypto from 'crypto';
+import { prisma } from '../../database/prisma';
 
 export const EMAIL_QUEUE_NAME = 'souqnaa-email-dispatch';
 
@@ -18,6 +17,8 @@ export interface EmailQueueJobOptions {
 export interface QueueWorkerOptions {
   concurrency?: number;
   maxPerSecond?: number;
+  lockTtlSeconds?: number;
+  pollIntervalMs?: number;
   dlqHandler?: (entry: DeadLetterJobEntry) => Promise<void> | void;
 }
 
@@ -33,7 +34,7 @@ export interface DeadLetterJobEntry {
 
 export interface QueueMetricsSnapshot {
   queueName: string;
-  backend: 'bullmq' | 'memory';
+  backend: 'postgres' | 'bullmq' | 'memory';
   waiting: number;
   active: number;
   completed: number;
@@ -44,7 +45,7 @@ export interface QueueMetricsSnapshot {
   maxPerSecond?: number;
 }
 
-interface InMemoryJob {
+export interface DurableJobSnapshot {
   id: string;
   queueName: string;
   jobName: string;
@@ -57,39 +58,65 @@ interface InMemoryJob {
   createdAt: number;
 }
 
-interface InMemoryWorkerRegistration {
-  processor: (job: { id: string; name: string; data: any; attemptsMade: number }) => Promise<any>;
-  options: QueueWorkerOptions;
+interface ClaimedJobRow {
+  id: string;
+  queueName: string;
+  jobName: string;
+  dedupKey: string | null;
+  payloadJson: string;
+  priority: number;
+  status: string;
+  attemptsMade: number;
+  maxAttempts: number;
+  backoffMs: number;
+  runAt: Date;
+  createdAt: Date;
 }
 
-export class QueueService {
-  private static queues = new Map<string, Queue>();
-  private static workers = new Map<string, Worker>();
-  private static inMemoryJobs = new Map<string, InMemoryJob[]>();
-  private static inMemoryHandlers = new Map<string, InMemoryWorkerRegistration>();
-  private static inMemoryCounters = new Map<
-    string,
-    { active: number; completed: number; failed: number; rateWindowStart: number; rateWindowCount: number }
-  >();
-  private static dlqEntries = new Map<string, DeadLetterJobEntry[]>();
-  private static drainPromises = new Map<string, Promise<void>>();
+interface WorkerRegistration {
+  processor: (job: { id: string; name: string; data: any; attemptsMade: number }) => Promise<any>;
+  options: Required<Pick<QueueWorkerOptions, 'concurrency' | 'lockTtlSeconds' | 'pollIntervalMs'>> &
+    Pick<QueueWorkerOptions, 'maxPerSecond' | 'dlqHandler'>;
+}
 
-  private static getConnectionOptions(): any {
-    return config.redis.url
-      ? { url: config.redis.url, maxRetriesPerRequest: null }
-      : {
-          host: config.redis.host,
-          port: config.redis.port,
-          password: config.redis.password,
-          tls: config.redis.tls
-            ? { rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false' }
-            : undefined,
-          maxRetriesPerRequest: null,
-        };
+const DEFAULT_LOCK_TTL_SECONDS = 120;
+const DEFAULT_POLL_INTERVAL_MS = 5000;
+const DEFAULT_HOUSEKEEPING_INTERVAL_MS = 60 * 60 * 1000; // Hourly
+const ERROR_LOG_THROTTLE_MS = 60_000;
+
+/**
+ * PostgreSQL-backed durable job queue (FOR UPDATE SKIP LOCKED).
+ *
+ * Replaces BullMQ / Redis queues to eliminate Upstash Free quota burn while providing:
+ *   - Durable persistence across restarts
+ *   - Multi-instance safe claiming via FOR UPDATE SKIP LOCKED
+ *   - Idempotent enqueue via unique dedupKey
+ *   - Exponential backoff retries
+ *   - Dead-letter queue status (DEAD_LETTER) + requeue support
+ *   - Automatic stale-lock crash recovery (lockExpiresAt <= NOW())
+ *   - Reusable PostgreSQL scheduler leases for multi-instance cron jobs
+ */
+export class QueueService {
+  private static workerId = `${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
+  private static handlers = new Map<string, WorkerRegistration>();
+  private static rateState = new Map<string, { windowStart: number; count: number }>();
+  private static drainPromises = new Map<string, Promise<number>>();
+  private static pollTimers = new Map<string, NodeJS.Timeout>();
+  private static housekeepingTimer: NodeJS.Timeout | null = null;
+  private static workersRunning = false;
+  private static dlqMirror = new Map<string, DeadLetterJobEntry[]>();
+  private static lastErrorLogAt = 0;
+
+  private static logThrottledError(context: string, err: any): void {
+    const now = Date.now();
+    if (now - this.lastErrorLogAt >= ERROR_LOG_THROTTLE_MS) {
+      this.lastErrorLogAt = now;
+      console.warn(`[QueueService] ${context}: ${err?.message || err}`);
+    }
   }
 
   /**
-   * Maps SOUQNA notification priority/category to BullMQ numeric weight
+   * Maps SOUQNA notification priority/category to numeric weight
    * (lower = dequeued first so marketing campaigns never delay transactional mail).
    */
   static resolvePriorityWeight(priority?: string, category?: string): number {
@@ -135,286 +162,489 @@ export class QueueService {
     return 5;
   }
 
-  static getQueue(name: string): Queue {
-    if (!this.queues.has(name)) {
-      const q = new Queue(name, {
-        connection: this.getConnectionOptions(),
-      });
-      this.queues.set(name, q);
-    }
-    return this.queues.get(name)!;
-  }
-
-  static async addJob(queueName: string, jobName: string, data: any, opts?: EmailQueueJobOptions): Promise<void> {
-    const priority = typeof opts?.priority === 'number'
-      ? opts.priority
-      : this.resolvePriorityWeight(data?.priority, data?.category);
+  /**
+   * Enqueues a job durably in PostgreSQL.
+   * Deduplicates idempotently when opts.jobId is supplied via unique dedupKey.
+   */
+  static async addJob(
+    queueName: string,
+    jobName: string,
+    data: any,
+    opts?: EmailQueueJobOptions
+  ): Promise<void> {
+    const priority =
+      typeof opts?.priority === 'number'
+        ? opts.priority
+        : this.resolvePriorityWeight(data?.priority, data?.category);
     const maxAttempts = Math.max(1, opts?.attempts ?? 4);
-    const backoff = opts?.backoff || { type: 'exponential' as const, delay: opts?.backoffMs ?? 2000 };
+    const backoffMs = Math.max(
+      250,
+      opts?.backoff?.delay ?? opts?.backoffMs ?? 2000
+    );
+    const delayMs = Math.max(0, opts?.delay || 0);
+    const runAt = new Date(Date.now() + delayMs);
+    const dedupKey = opts?.jobId ? `${queueName}:${opts.jobId}` : null;
+    const id = crypto.randomUUID();
+    const payloadJson = JSON.stringify(data ?? {});
 
-    if (redis.isHealthy()) {
-      try {
-        const q = this.getQueue(queueName);
-        await q.add(jobName, data, {
-          ...opts,
+    if (dedupKey) {
+      await prisma.$executeRaw`
+        INSERT INTO "background_jobs" (
+          "id", "queueName", "jobName", "dedupKey", "payloadJson",
+          "priority", "status", "attemptsMade", "maxAttempts", "backoffMs",
+          "runAt", "createdAt", "updatedAt"
+        )
+        VALUES (
+          ${id}, ${queueName}, ${jobName}, ${dedupKey}, ${payloadJson},
+          ${priority}, 'PENDING', 0, ${maxAttempts}, ${backoffMs},
+          ${runAt}, NOW(), NOW()
+        )
+        ON CONFLICT ("dedupKey") DO NOTHING;
+      `;
+    } else {
+      await prisma.backgroundJob.create({
+        data: {
+          id,
+          queueName,
+          jobName,
+          dedupKey: null,
+          payloadJson,
           priority,
-          attempts: maxAttempts,
-          backoff,
-          removeOnComplete: opts?.removeOnComplete ?? 200,
-          removeOnFail: opts?.removeOnFail ?? false,
+          status: 'PENDING',
+          attemptsMade: 0,
+          maxAttempts,
+          backoffMs,
+          runAt,
+        },
+      });
+    }
+
+    // Immediate low-latency kick when this node hosts a worker for the queue
+    if (this.handlers.has(queueName)) {
+      if (delayMs === 0) {
+        setImmediate(() => {
+          void this.drainQueue(queueName).catch((err) =>
+            this.logThrottledError(`drain error (${queueName})`, err)
+          );
         });
-        return;
-      } catch (err: any) {
-        console.warn(`[Queue: ${queueName}] BullMQ enqueue failed, falling back to in-memory priority queue: ${err?.message || 'error'}`);
+      } else {
+        const timer = setTimeout(() => {
+          void this.drainQueue(queueName).catch((err) =>
+            this.logThrottledError(`delayed drain error (${queueName})`, err)
+          );
+        }, Math.min(delayMs, 60_000));
+        timer.unref?.();
       }
     }
-
-    const list = this.inMemoryJobs.get(queueName) || [];
-    if (opts?.jobId && list.some((j) => j.id === opts.jobId)) {
-      return;
-    }
-    list.push({
-      id: opts?.jobId || `${queueName}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-      queueName,
-      jobName,
-      data,
-      priority,
-      attemptsMade: 0,
-      maxAttempts,
-      backoffMs: backoff.delay || 1000,
-      runAt: Date.now() + Math.max(0, opts?.delay || 0),
-      createdAt: Date.now(),
-    });
-    // Sort by numeric priority weight ascending, then FIFO createdAt
-    list.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
-    this.inMemoryJobs.set(queueName, list);
-
-    if (this.inMemoryHandlers.has(queueName)) {
-      setTimeout(() => {
-        void this.drainInMemoryQueue(queueName);
-      }, Math.max(1, opts?.delay || 0));
-    }
   }
 
+  /**
+   * Registers a durable worker processor for queueName.
+   * Automatically starts polling if startWorkers() has already been called.
+   */
   static registerWorker(
     queueName: string,
     processor: (job: { id: string; name: string; data: any; attemptsMade: number }) => Promise<any>,
     options: QueueWorkerOptions = {}
   ): void {
-    const normalizedOpts: QueueWorkerOptions = {
-      concurrency: Math.max(1, options.concurrency ?? 5),
-      maxPerSecond: options.maxPerSecond && options.maxPerSecond > 0 ? options.maxPerSecond : undefined,
-      dlqHandler: options.dlqHandler,
+    const normalized: WorkerRegistration = {
+      processor,
+      options: {
+        concurrency: Math.max(1, options.concurrency ?? 5),
+        maxPerSecond:
+          options.maxPerSecond && options.maxPerSecond > 0 ? options.maxPerSecond : undefined,
+        lockTtlSeconds: Math.max(15, options.lockTtlSeconds ?? DEFAULT_LOCK_TTL_SECONDS),
+        pollIntervalMs: Math.max(500, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS),
+        dlqHandler: options.dlqHandler,
+      },
     };
 
-    this.inMemoryHandlers.set(queueName, { processor, options: normalizedOpts });
+    this.handlers.set(queueName, normalized);
 
-    if (redis.isHealthy() && !this.workers.has(queueName)) {
-      try {
-        const worker = new Worker(
-          queueName,
-          async (job: Job) => {
-            return processor({
-              id: String(job.id || job.name),
-              name: job.name,
-              data: job.data,
-              attemptsMade: job.attemptsMade,
-            });
-          },
-          {
-            connection: this.getConnectionOptions(),
-            concurrency: normalizedOpts.concurrency,
-            limiter: normalizedOpts.maxPerSecond
-              ? { max: normalizedOpts.maxPerSecond, duration: 1000 }
-              : undefined,
-          }
+    if (this.workersRunning && !this.pollTimers.has(queueName)) {
+      this.startQueuePoller(queueName, normalized.options.pollIntervalMs);
+    }
+  }
+
+  private static startQueuePoller(queueName: string, intervalMs: number): void {
+    if (this.pollTimers.has(queueName)) return;
+    const timer = setInterval(() => {
+      void this.drainQueue(queueName).catch((err) =>
+        this.logThrottledError(`poll error (${queueName})`, err)
+      );
+    }, intervalMs);
+    timer.unref?.();
+    this.pollTimers.set(queueName, timer);
+  }
+
+  /**
+   * Starts polling timers for all registered durable workers plus hourly housekeeping.
+   */
+  static startWorkers(): void {
+    this.workersRunning = true;
+    for (const [queueName, reg] of this.handlers.entries()) {
+      this.startQueuePoller(queueName, reg.options.pollIntervalMs);
+      // Kick once on boot to immediately recover/process jobs left from a prior restart
+      setImmediate(() => {
+        void this.drainQueue(queueName).catch((err) =>
+          this.logThrottledError(`boot drain error (${queueName})`, err)
         );
+      });
+    }
 
-        worker.on('failed', async (job, err) => {
-          if (!job) return;
-          const maxAttempts = Number(job.opts?.attempts || 1);
-          if (job.attemptsMade >= maxAttempts) {
-            await this.recordDeadLetter(
-              {
-                queueName,
-                jobName: job.name,
-                jobId: String(job.id || job.name),
-                data: job.data,
-                attemptsMade: job.attemptsMade,
-                error: String(err?.message || 'Queue job failed').slice(0, 500),
-                failedAt: new Date().toISOString(),
-              },
-              normalizedOpts.dlqHandler
-            );
-          }
-        });
-
-        this.workers.set(queueName, worker);
-      } catch (err: any) {
-        console.warn(`[Queue: ${queueName}] BullMQ Worker init failed, using in-memory worker: ${err?.message || 'error'}`);
-      }
+    if (!this.housekeepingTimer) {
+      this.housekeepingTimer = setInterval(() => {
+        void this.runHousekeeping().catch((err) =>
+          this.logThrottledError('housekeeping error', err)
+        );
+      }, DEFAULT_HOUSEKEEPING_INTERVAL_MS);
+      this.housekeepingTimer.unref?.();
     }
   }
 
-  private static async recordDeadLetter(
-    entry: DeadLetterJobEntry,
-    dlqHandler?: QueueWorkerOptions['dlqHandler']
-  ): Promise<void> {
-    const bucket = this.dlqEntries.get(entry.queueName) || [];
-    bucket.unshift(entry);
-    if (bucket.length > 200) bucket.pop();
-    this.dlqEntries.set(entry.queueName, bucket);
-    if (dlqHandler) {
-      try {
-        await dlqHandler(entry);
-      } catch (_) {}
+  /**
+   * Stops all worker pollers cleanly (used during graceful shutdown).
+   */
+  static async stopWorkers(): Promise<void> {
+    this.workersRunning = false;
+    for (const timer of this.pollTimers.values()) {
+      clearInterval(timer);
+    }
+    this.pollTimers.clear();
+    if (this.housekeepingTimer) {
+      clearInterval(this.housekeepingTimer);
+      this.housekeepingTimer = null;
+    }
+    if (this.drainPromises.size > 0) {
+      await Promise.allSettled(Array.from(this.drainPromises.values()));
     }
   }
 
-  static async drainInMemoryQueue(queueName: string): Promise<number> {
+  /**
+   * Returns list of queue names with active registered handlers on this instance.
+   */
+  static getRegisteredQueueNames(): string[] {
+    return Array.from(this.handlers.keys());
+  }
+
+  /**
+   * Claims and processes ready jobs (plus expired PROCESSING locks) using FOR UPDATE SKIP LOCKED.
+   */
+  static async drainQueue(queueName: string): Promise<number> {
     const existingDrain = this.drainPromises.get(queueName);
     if (existingDrain) {
-      await existingDrain;
-      return 0;
+      return existingDrain;
     }
 
-    const reg = this.inMemoryHandlers.get(queueName);
+    const reg = this.handlers.get(queueName);
     if (!reg) return 0;
 
-    let processed = 0;
-    const counters = this.inMemoryCounters.get(queueName) || {
-      active: 0,
-      completed: 0,
-      failed: 0,
-      rateWindowStart: Date.now(),
-      rateWindowCount: 0,
-    };
-    this.inMemoryCounters.set(queueName, counters);
+    const runPromise = (async (): Promise<number> => {
+      let processed = 0;
+      const rate = this.rateState.get(queueName) || { windowStart: Date.now(), count: 0 };
+      this.rateState.set(queueName, rate);
 
-    const runPromise = (async () => {
-      const concurrency = reg.options.concurrency || 5;
       while (true) {
-        const list = this.inMemoryJobs.get(queueName) || [];
-        const now = Date.now();
-        list.sort((a, b) => a.priority - b.priority || a.runAt - b.runAt || a.createdAt - b.createdAt);
-        const ready: InMemoryJob[] = [];
-
-        for (let i = 0; i < list.length && ready.length < concurrency; i++) {
-          if (list[i].runAt <= now) {
-            if (reg.options.maxPerSecond) {
-              if (now - counters.rateWindowStart >= 1000) {
-                counters.rateWindowStart = now;
-                counters.rateWindowCount = 0;
-              }
-              if (counters.rateWindowCount >= reg.options.maxPerSecond) {
-                break;
-              }
-              counters.rateWindowCount++;
-            }
-            ready.push(list.splice(i, 1)[0]);
-            i--;
+        let batchLimit = reg.options.concurrency;
+        if (reg.options.maxPerSecond) {
+          const nowMs = Date.now();
+          if (nowMs - rate.windowStart >= 1000) {
+            rate.windowStart = nowMs;
+            rate.count = 0;
           }
+          const remainingBudget = reg.options.maxPerSecond - rate.count;
+          if (remainingBudget <= 0) break;
+          batchLimit = Math.min(batchLimit, remainingBudget);
         }
 
-        if (ready.length === 0) {
+        const lockExpiresAt = new Date(Date.now() + reg.options.lockTtlSeconds * 1000);
+        const claimed = await prisma.$queryRaw<ClaimedJobRow[]>`
+          WITH candidate AS (
+            SELECT "id"
+            FROM "background_jobs"
+            WHERE "queueName" = ${queueName}
+              AND (
+                ("status" = 'PENDING' AND "runAt" <= NOW())
+                OR ("status" = 'PROCESSING' AND "lockExpiresAt" IS NOT NULL AND "lockExpiresAt" <= NOW())
+              )
+            ORDER BY "priority" ASC, "runAt" ASC, "createdAt" ASC
+            LIMIT ${batchLimit}
+            FOR UPDATE SKIP LOCKED
+          )
+          UPDATE "background_jobs" j
+          SET "status" = 'PROCESSING',
+              "attemptsMade" = j."attemptsMade" + 1,
+              "lockedAt" = NOW(),
+              "lockedBy" = ${this.workerId},
+              "lockExpiresAt" = ${lockExpiresAt},
+              "updatedAt" = NOW()
+          FROM candidate
+          WHERE j."id" = candidate."id"
+          RETURNING j."id", j."queueName", j."jobName", j."dedupKey", j."payloadJson",
+                    j."priority", j."status", j."attemptsMade", j."maxAttempts",
+                    j."backoffMs", j."runAt", j."createdAt";
+        `;
+
+        if (!claimed || claimed.length === 0) {
           break;
         }
 
-        counters.active += ready.length;
+        if (reg.options.maxPerSecond) {
+          rate.count += claimed.length;
+        }
+
         await Promise.all(
-          ready.map(async (job) => {
+          claimed.map(async (job) => {
+            let parsedData: any = {};
             try {
-              job.attemptsMade++;
+              parsedData = JSON.parse(job.payloadJson || '{}');
+            } catch {
+              parsedData = {};
+            }
+
+            try {
               await reg.processor({
                 id: job.id,
                 name: job.jobName,
-                data: job.data,
+                data: parsedData,
                 attemptsMade: job.attemptsMade,
               });
-              counters.completed++;
+
+              await prisma.backgroundJob.updateMany({
+                where: { id: job.id, lockedBy: this.workerId },
+                data: {
+                  status: 'COMPLETED',
+                  completedAt: new Date(),
+                  lockedAt: null,
+                  lockedBy: null,
+                  lockExpiresAt: null,
+                  lastError: null,
+                },
+              });
               processed++;
             } catch (err: any) {
+              const errMsg = String(err?.message || 'Queue job failed').slice(0, 500);
               const isNonRetryable = Boolean(err?.permanentError || err?.nonRetryable);
+
               if (!isNonRetryable && job.attemptsMade < job.maxAttempts) {
-                const expDelay = Math.min(60000, job.backoffMs * Math.pow(2, Math.max(0, job.attemptsMade - 1)));
-                job.runAt = Date.now() + expDelay;
-                const q = this.inMemoryJobs.get(queueName) || [];
-                q.push(job);
-                this.inMemoryJobs.set(queueName, q);
-              } else {
-                counters.failed++;
-                await this.recordDeadLetter(
-                  {
-                    queueName,
-                    jobName: job.jobName,
-                    jobId: job.id,
-                    data: job.data,
-                    attemptsMade: job.attemptsMade,
-                    error: String(err?.message || 'Queue job failed').slice(0, 500),
-                    failedAt: new Date().toISOString(),
-                  },
-                  reg.options.dlqHandler
+                const expDelay = Math.min(
+                  60_000,
+                  job.backoffMs * Math.pow(2, Math.max(0, job.attemptsMade - 1))
                 );
+                await prisma.backgroundJob.updateMany({
+                  where: { id: job.id, lockedBy: this.workerId },
+                  data: {
+                    status: 'PENDING',
+                    runAt: new Date(Date.now() + expDelay),
+                    lastError: errMsg,
+                    lockedAt: null,
+                    lockedBy: null,
+                    lockExpiresAt: null,
+                  },
+                });
+              } else {
+                const failedAt = new Date();
+                await prisma.backgroundJob.updateMany({
+                  where: { id: job.id, lockedBy: this.workerId },
+                  data: {
+                    status: 'DEAD_LETTER',
+                    failedAt,
+                    lastError: errMsg,
+                    lockedAt: null,
+                    lockedBy: null,
+                    lockExpiresAt: null,
+                  },
+                });
+
+                const entry: DeadLetterJobEntry = {
+                  queueName,
+                  jobName: job.jobName,
+                  jobId: job.id,
+                  data: parsedData,
+                  attemptsMade: job.attemptsMade,
+                  error: errMsg,
+                  failedAt: failedAt.toISOString(),
+                };
+                const bucket = this.dlqMirror.get(queueName) || [];
+                bucket.unshift(entry);
+                if (bucket.length > 200) bucket.pop();
+                this.dlqMirror.set(queueName, bucket);
+
+                if (reg.options.dlqHandler) {
+                  try {
+                    await reg.options.dlqHandler(entry);
+                  } catch (_) {}
+                }
               }
-            } finally {
-              counters.active = Math.max(0, counters.active - 1);
             }
           })
         );
       }
+
+      return processed;
     })();
 
     this.drainPromises.set(queueName, runPromise);
     try {
-      await runPromise;
+      return await runPromise;
     } finally {
       this.drainPromises.delete(queueName);
     }
-    return processed;
   }
 
-  static async getQueueMetrics(queueName = EMAIL_QUEUE_NAME): Promise<QueueMetricsSnapshot> {
-    const reg = this.inMemoryHandlers.get(queueName);
-    const dlq = this.dlqEntries.get(queueName) || [];
+  /** Backward-compatible alias for drainQueue. */
+  static async drainInMemoryQueue(queueName: string): Promise<number> {
+    return this.drainQueue(queueName);
+  }
 
-    if (redis.isHealthy() && this.queues.has(queueName)) {
-      try {
-        const q = this.queues.get(queueName)!;
-        const counts = await q.getJobCounts('waiting', 'active', 'completed', 'failed', 'delayed');
-        return {
-          queueName,
-          backend: 'bullmq',
-          waiting: counts.waiting || 0,
-          active: counts.active || 0,
-          completed: counts.completed || 0,
-          failed: counts.failed || 0,
-          delayed: counts.delayed || 0,
-          dlqCount: dlq.length,
-          concurrency: reg?.options.concurrency || 1,
-          maxPerSecond: reg?.options.maxPerSecond,
-        };
-      } catch (_) {}
-    }
+  /**
+   * Explicitly recovers any PROCESSING jobs whose worker lease has expired.
+   */
+  static async recoverStaleLocks(): Promise<number> {
+    const res = await prisma.backgroundJob.updateMany({
+      where: {
+        status: 'PROCESSING',
+        lockExpiresAt: { lte: new Date() },
+      },
+      data: {
+        status: 'PENDING',
+        lockedAt: null,
+        lockedBy: null,
+        lockExpiresAt: null,
+      },
+    });
+    return res.count;
+  }
 
-    const jobs = this.inMemoryJobs.get(queueName) || [];
-    const now = Date.now();
-    const counters = this.inMemoryCounters.get(queueName) || {
-      active: 0,
-      completed: 0,
-      failed: 0,
-      rateWindowStart: now,
-      rateWindowCount: 0,
+  /**
+   * Requeues a dead-lettered job back to PENDING for manual/admin retry.
+   */
+  static async requeueDeadLetterJob(jobId: string): Promise<boolean> {
+    const res = await prisma.backgroundJob.updateMany({
+      where: { id: jobId, status: 'DEAD_LETTER' },
+      data: {
+        status: 'PENDING',
+        attemptsMade: 0,
+        runAt: new Date(),
+        failedAt: null,
+        lastError: null,
+        lockedAt: null,
+        lockedBy: null,
+        lockExpiresAt: null,
+      },
+    });
+    return res.count === 1;
+  }
+
+  // ── Multi-Instance Scheduler Leases (PgBouncer-safe) ─────────────────────
+
+  /**
+   * Atomically acquires a row-level PostgreSQL lease for singleton recurring schedulers.
+   * Safe under PgBouncer transaction pooling (holds zero idle open transactions).
+   */
+  static async acquireSchedulerLease(
+    leaseKey: string,
+    ttlSeconds: number,
+    ownerId = this.workerId
+  ): Promise<{ acquired: boolean; ownerId: string }> {
+    const lockedUntil = new Date(Date.now() + ttlSeconds * 1000);
+    const rows = await prisma.$queryRaw<Array<{ leaseKey: string; ownerId: string }>>`
+      INSERT INTO "scheduler_leases" ("leaseKey", "ownerId", "lockedUntil", "updatedAt")
+      VALUES (${leaseKey}, ${ownerId}, ${lockedUntil}, NOW())
+      ON CONFLICT ("leaseKey") DO UPDATE SET
+        "ownerId" = EXCLUDED."ownerId",
+        "lockedUntil" = EXCLUDED."lockedUntil",
+        "updatedAt" = NOW()
+      WHERE "scheduler_leases"."lockedUntil" <= NOW()
+      RETURNING "leaseKey", "ownerId";
+    `;
+    return {
+      acquired: Boolean(rows && rows.length > 0 && rows[0].ownerId === ownerId),
+      ownerId,
     };
+  }
 
+  static async releaseSchedulerLease(leaseKey: string, ownerId = this.workerId): Promise<void> {
+    await prisma.schedulerLease.deleteMany({
+      where: { leaseKey, ownerId },
+    });
+  }
+
+  // ── Housekeeping & Expired Row Pruning (Phase 1 + Phase 2 tables) ──────────
+
+  static async pruneCompletedJobs(olderThanDays = 7): Promise<number> {
+    const cutoff = new Date(Date.now() - olderThanDays * 24 * 3600 * 1000);
+    const res = await prisma.backgroundJob.deleteMany({
+      where: {
+        status: 'COMPLETED',
+        completedAt: { lt: cutoff },
+      },
+    });
+    return res.count;
+  }
+
+  static async pruneExpiredSecurityState(): Promise<void> {
+    const now = new Date();
+    const expiredSessionCutoff = new Date(now.getTime() - 7 * 24 * 3600 * 1000);
+    await Promise.allSettled([
+      prisma.userSession.deleteMany({
+        where: {
+          OR: [
+            { expiresAt: { lt: now } },
+            { revokedAt: { lt: expiredSessionCutoff } },
+          ],
+        },
+      }),
+      prisma.authTemporaryToken.deleteMany({ where: { expiresAt: { lt: now } } }),
+      prisma.authRateLimitBucket.deleteMany({ where: { windowEndsAt: { lt: now } } }),
+      prisma.paymentIdempotencyKey.deleteMany({ where: { expiresAt: { lt: now } } }),
+      prisma.integrityChallengeRecord.deleteMany({ where: { expiresAt: { lt: now } } }),
+      prisma.appAttestCredential.deleteMany({ where: { expiresAt: { lt: now } } }),
+      prisma.schedulerLease.deleteMany({ where: { lockedUntil: { lt: now } } }),
+    ]);
+  }
+
+  static async runHousekeeping(): Promise<void> {
+    await Promise.allSettled([
+      this.recoverStaleLocks(),
+      this.pruneCompletedJobs(7),
+      this.pruneExpiredSecurityState(),
+    ]);
+  }
+
+  // ── Monitoring & Administrative Visibility ─────────────────────────────────
+
+  static async getQueueMetrics(queueName = EMAIL_QUEUE_NAME): Promise<QueueMetricsSnapshot> {
+    const reg = this.handlers.get(queueName);
+    const rows = await prisma.$queryRaw<
+      Array<{
+        waiting: bigint | number;
+        delayed: bigint | number;
+        active: bigint | number;
+        completed: bigint | number;
+        failed: bigint | number;
+      }>
+    >`
+      SELECT
+        COUNT(*) FILTER (WHERE "status" = 'PENDING' AND "runAt" <= NOW()) AS "waiting",
+        COUNT(*) FILTER (WHERE "status" = 'PENDING' AND "runAt" > NOW()) AS "delayed",
+        COUNT(*) FILTER (WHERE "status" = 'PROCESSING') AS "active",
+        COUNT(*) FILTER (WHERE "status" = 'COMPLETED') AS "completed",
+        COUNT(*) FILTER (WHERE "status" = 'DEAD_LETTER') AS "failed"
+      FROM "background_jobs"
+      WHERE "queueName" = ${queueName};
+    `;
+    const r = rows?.[0];
+    const failed = Number(r?.failed || 0);
     return {
       queueName,
-      backend: 'memory',
-      waiting: jobs.filter((j) => j.runAt <= now).length,
-      active: counters.active,
-      completed: counters.completed,
-      failed: counters.failed,
-      delayed: jobs.filter((j) => j.runAt > now).length,
-      dlqCount: dlq.length,
+      backend: 'postgres',
+      waiting: Number(r?.waiting || 0),
+      active: Number(r?.active || 0),
+      completed: Number(r?.completed || 0),
+      failed,
+      delayed: Number(r?.delayed || 0),
+      dlqCount: failed,
       concurrency: reg?.options.concurrency || 1,
       maxPerSecond: reg?.options.maxPerSecond,
     };
@@ -424,33 +654,104 @@ export class QueueService {
     queues: QueueMetricsSnapshot[];
     dlqSample: DeadLetterJobEntry[];
   }> {
+    const dbQueues = await prisma.backgroundJob.findMany({
+      distinct: ['queueName'],
+      select: { queueName: true },
+    });
     const names = new Set<string>([
       EMAIL_QUEUE_NAME,
-      ...this.queues.keys(),
-      ...this.inMemoryJobs.keys(),
-      ...this.inMemoryHandlers.keys(),
+      ...this.handlers.keys(),
+      ...dbQueues.map((q) => q.queueName),
     ]);
-    const queues = await Promise.all(Array.from(names).map((n) => this.getQueueMetrics(n)));
-    const dlqSample: DeadLetterJobEntry[] = [];
-    for (const entries of this.dlqEntries.values()) {
-      dlqSample.push(...entries.slice(0, 20));
-    }
-    return { queues, dlqSample: dlqSample.slice(0, 50) };
+    const [queues, dlqSample] = await Promise.all([
+      Promise.all(Array.from(names).map((n) => this.getQueueMetrics(n))),
+      this.listDeadLetterJobs(undefined, 50),
+    ]);
+    return { queues, dlqSample };
   }
 
+  static async listPendingJobs(
+    queueName = EMAIL_QUEUE_NAME,
+    limit = 100
+  ): Promise<DurableJobSnapshot[]> {
+    const rows = await prisma.backgroundJob.findMany({
+      where: {
+        queueName,
+        status: { in: ['PENDING', 'PROCESSING'] },
+      },
+      orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }],
+      take: Math.min(500, Math.max(1, limit)),
+    });
+    return rows.map((j) => {
+      let data: any = {};
+      try {
+        data = JSON.parse(j.payloadJson || '{}');
+      } catch {}
+      return {
+        id: j.id,
+        queueName: j.queueName,
+        jobName: j.jobName,
+        data,
+        priority: j.priority,
+        attemptsMade: j.attemptsMade,
+        maxAttempts: j.maxAttempts,
+        backoffMs: j.backoffMs,
+        runAt: j.runAt.getTime(),
+        createdAt: j.createdAt.getTime(),
+      };
+    });
+  }
+
+  static async listDeadLetterJobs(
+    queueName?: string,
+    limit = 50
+  ): Promise<DeadLetterJobEntry[]> {
+    const rows = await prisma.backgroundJob.findMany({
+      where: {
+        status: 'DEAD_LETTER',
+        ...(queueName ? { queueName } : {}),
+      },
+      orderBy: { failedAt: 'desc' },
+      take: Math.min(200, Math.max(1, limit)),
+    });
+    return rows.map((j) => {
+      let data: any = {};
+      try {
+        data = JSON.parse(j.payloadJson || '{}');
+      } catch {}
+      return {
+        queueName: j.queueName,
+        jobName: j.jobName,
+        jobId: j.id,
+        data,
+        attemptsMade: j.attemptsMade,
+        error: j.lastError || 'Job failed permanently',
+        failedAt: (j.failedAt ?? j.updatedAt).toISOString(),
+      };
+    });
+  }
+
+  /** Backward-compatible sync DLQ snapshot mirror. Prefer listDeadLetterJobs() for DB truth. */
   static getDeadLetterJobs(queueName = EMAIL_QUEUE_NAME, limit = 50): DeadLetterJobEntry[] {
-    return (this.dlqEntries.get(queueName) || []).slice(0, limit);
+    return (this.dlqMirror.get(queueName) || []).slice(0, limit);
   }
 
-  static getInMemoryJobsSnapshot(queueName = EMAIL_QUEUE_NAME): InMemoryJob[] {
-    return [...(this.inMemoryJobs.get(queueName) || [])];
+  /** Backward-compatible sync snapshot (empty — authoritative jobs live in PostgreSQL). */
+  static getInMemoryJobsSnapshot(_queueName = EMAIL_QUEUE_NAME): DurableJobSnapshot[] {
+    return [];
   }
 
   static resetInMemoryStateForTests(): void {
-    this.inMemoryJobs.clear();
-    this.inMemoryHandlers.clear();
-    this.inMemoryCounters.clear();
-    this.dlqEntries.clear();
+    this.handlers.clear();
+    this.rateState.clear();
+    this.dlqMirror.clear();
     this.drainPromises.clear();
+    for (const timer of this.pollTimers.values()) clearInterval(timer);
+    this.pollTimers.clear();
+    if (this.housekeepingTimer) {
+      clearInterval(this.housekeepingTimer);
+      this.housekeepingTimer = null;
+    }
+    this.workersRunning = false;
   }
 }

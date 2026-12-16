@@ -569,8 +569,12 @@ export const createApp = (): Application => {
           critical: true,
         },
         cache: {
-          status: redisHealth.ok ? 'healthy' : 'degraded',
+          status: !redisHealth.enabled
+            ? 'disabled'
+            : (redisHealth.ok ? 'healthy' : 'degraded'),
           mode: redisHealth.mode,
+          enabled: redisHealth.enabled,
+          configured: redisHealth.configured,
           connected: redisHealth.connected,
           fallbackActive: Boolean(redisHealth.fallbackActive),
           latencyMs: redisHealth.latencyMs,

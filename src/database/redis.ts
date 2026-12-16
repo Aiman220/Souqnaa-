@@ -5,7 +5,9 @@ import { config } from '../config';
 export interface RedisHealthStatus {
   ok: boolean;
   latencyMs: number;
-  mode: 'upstash_redis' | 'local_redis' | 'memory_fallback';
+  mode: 'upstash_redis' | 'local_redis' | 'memory_fallback' | 'disabled';
+  enabled: boolean;
+  configured: boolean;
   connected: boolean;
   fallbackActive?: boolean;
   restConfigured?: boolean;
@@ -31,6 +33,9 @@ export interface LockResult {
 
 const MAX_MEMORY_CACHE_ENTRIES = 5000;
 const L1_MAX_TTL_MS = 30_000;
+const L1_READ_TTL_MS = 15_000; // Conservative L1 TTL populated on L2 read (avoids redundant TTL command)
+const CACHE_VERSION_L1_TTL_MS = 10_000;
+const MAX_SCAN_ITERATIONS = 20;
 const ERROR_LOG_THROTTLE_MS = 60_000;
 
 /**
@@ -88,19 +93,39 @@ class RedisService {
     return `${normalized}${parts.join(':')}`;
   }
 
+  /**
+   * Consistently applies config.redis.keyPrefix without double-prefixing.
+   */
+  public prefixedKey(key: string): string {
+    const prefix = config.redis.keyPrefix || 'souqna:';
+    const normalized = prefix.endsWith(':') ? prefix : `${prefix}:`;
+    return key.startsWith(normalized) ? key : `${normalized}${key}`;
+  }
+
   private assertNotFinancialCacheKey(key: string): void {
-    if (FORBIDDEN_FINANCIAL_CACHE_KEY_RE.test(key)) {
+    const raw = key.startsWith(config.redis.keyPrefix || 'souqna:')
+      ? key.slice((config.redis.keyPrefix || 'souqna:').length)
+      : key;
+    if (FORBIDDEN_FINANCIAL_CACHE_KEY_RE.test(key) || FORBIDDEN_FINANCIAL_CACHE_KEY_RE.test(raw)) {
       throw new Error(`[Redis] Refusing to cache authoritative financial state under key "${key}"`);
     }
   }
 
   constructor() {
+    if (!config.redis.enabled || (!config.redis.url && !config.redis.host)) {
+      this.isConnected = false;
+      console.log('[Redis] Optional Redis cache is disabled/unconfigured. Running in PostgreSQL-authoritative mode with bounded L1 cache.');
+      return;
+    }
+
     try {
       const redisOptions: RedisOptions = {
         lazyConnect: true,
+        enableOfflineQueue: false,
         maxRetriesPerRequest: 1,
         connectTimeout: 5000,
-        retryStrategy: (times) => (times > 3 ? null : Math.min(times * 100, 1000)),
+        // Bounded exponential backoff so transient Upstash blips recover automatically
+        retryStrategy: (times) => Math.min(times * 500, 30_000),
       };
 
       if (config.redis.url) {
@@ -150,30 +175,26 @@ class RedisService {
 
   async get(key: string): Promise<string | null> {
     this.assertNotFinancialCacheKey(key);
-    // 1. Check L1 in-memory cache first (0ms latency, eliminates transatlantic network hops)
-    const item = this.memoryCache.get(key);
+    const fullKey = this.prefixedKey(key);
+    // 1. Check L1 in-memory cache first (0ms latency, eliminates network hops)
+    const item = this.memoryCache.get(fullKey);
     if (item) {
       if (item.expiry === 0 || Date.now() < item.expiry) {
         this.metrics.hits++;
         this.metrics.l1Hits++;
         return item.value;
       }
-      this.memoryCache.delete(key);
+      this.memoryCache.delete(fullKey);
     }
 
-    // 2. Fetch from Redis (L2) if connected
+    // 2. Fetch from Redis (L2) if connected — single GET only (no redundant TTL command)
     if (this.isConnected && this.client) {
       try {
-        const [val, ttlSec] = await Promise.all([
-          this.client.get(key),
-          this.client.ttl(key).catch(() => -1),
-        ]);
+        const val = await this.client.get(fullKey);
         if (val !== null) {
           this.metrics.hits++;
           this.metrics.l2Hits++;
-          // Respect shorter Redis TTLs so L1 never serves expired values past L2 expiration
-          const l1Ms = ttlSec > 0 ? Math.min(ttlSec * 1000, L1_MAX_TTL_MS) : L1_MAX_TTL_MS;
-          this.setMemoryEntry(key, val, Date.now() + l1Ms);
+          this.setMemoryEntry(fullKey, val, Date.now() + L1_READ_TTL_MS);
           return val;
         }
         this.metrics.misses++;
@@ -191,20 +212,21 @@ class RedisService {
 
   async set(key: string, value: string, ttlSeconds = 0): Promise<void> {
     this.assertNotFinancialCacheKey(key);
+    const fullKey = this.prefixedKey(key);
     // 1. Update bounded L1 in-memory cache immediately (cap L1 TTL to L1_MAX_TTL_MS when L2 is active)
     const effectiveL1Ms = ttlSeconds > 0
       ? (this.isConnected ? Math.min(ttlSeconds * 1000, L1_MAX_TTL_MS) : ttlSeconds * 1000)
       : (this.isConnected ? L1_MAX_TTL_MS : 0);
     const expiry = effectiveL1Ms > 0 ? Date.now() + effectiveL1Ms : 0;
-    this.setMemoryEntry(key, value, expiry);
+    this.setMemoryEntry(fullKey, value, expiry);
 
     // 2. Write through to Redis (L2)
     if (this.isConnected && this.client) {
       try {
         if (ttlSeconds > 0) {
-          await this.client.setex(key, ttlSeconds, value);
+          await this.client.setex(fullKey, ttlSeconds, value);
         } else {
-          await this.client.set(key, value);
+          await this.client.set(fullKey, value);
         }
         return;
       } catch (err: any) {
@@ -225,9 +247,10 @@ class RedisService {
 
   /** Read security state from shared Redis, bypassing the process-local cache. */
   async getAuthoritative(key: string): Promise<string | null> {
-    if (await this.ensureAuthoritativeReady() && this.client) return this.client.get(key);
+    const fullKey = this.prefixedKey(key);
+    if (await this.ensureAuthoritativeReady() && this.client) return this.client.get(fullKey);
     if (config.env === 'development' || config.env === 'test') {
-      const item = this.memoryCache.get(key);
+      const item = this.memoryCache.get(fullKey);
       if (item && (!item.expiry || item.expiry > Date.now())) return item.value;
       return null;
     }
@@ -235,10 +258,11 @@ class RedisService {
   }
 
   async setAuthoritative(key: string, value: string, ttlSeconds = 0): Promise<void> {
+    const fullKey = this.prefixedKey(key);
     if (await this.ensureAuthoritativeReady() && this.client) {
-      if (ttlSeconds > 0) await this.client.set(key, value, 'EX', ttlSeconds);
-      else await this.client.set(key, value);
-      this.memoryCache.set(key, { value, expiry: ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : 0 });
+      if (ttlSeconds > 0) await this.client.set(fullKey, value, 'EX', ttlSeconds);
+      else await this.client.set(fullKey, value);
+      this.memoryCache.set(fullKey, { value, expiry: ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : 0 });
       return;
     }
     if (config.env === 'development' || config.env === 'test') return this.set(key, value, ttlSeconds);
@@ -246,22 +270,24 @@ class RedisService {
   }
 
   async deleteAuthoritative(key: string): Promise<void> {
-    if (await this.ensureAuthoritativeReady() && this.client) await this.client.del(key);
+    const fullKey = this.prefixedKey(key);
+    if (await this.ensureAuthoritativeReady() && this.client) await this.client.del(fullKey);
     else if (config.env !== 'development' && config.env !== 'test') {
       throw new Error('Shared Redis is unavailable for security-sensitive state');
     }
-    this.memoryCache.delete(key);
+    this.memoryCache.delete(fullKey);
   }
 
   async getAndDeleteAuthoritative(key: string): Promise<string | null> {
+    const fullKey = this.prefixedKey(key);
     if (await this.ensureAuthoritativeReady() && this.client) {
-      const value = await this.client.getdel(key);
-      this.memoryCache.delete(key);
+      const value = await this.client.getdel(fullKey);
+      this.memoryCache.delete(fullKey);
       return value;
     }
     if (config.env === 'development' || config.env === 'test') {
-      const item = this.memoryCache.get(key);
-      this.memoryCache.delete(key);
+      const item = this.memoryCache.get(fullKey);
+      this.memoryCache.delete(fullKey);
       return !item || (item.expiry && item.expiry <= Date.now()) ? null : item.value;
     }
     throw new Error('Shared Redis is unavailable for security-sensitive state');
@@ -269,48 +295,119 @@ class RedisService {
 
   /** Atomically rotate a refresh token only when the stored token still matches. */
   async compareAndSetAuthoritative(key: string, expected: string, replacement: string, ttlSeconds: number): Promise<boolean> {
+    const fullKey = this.prefixedKey(key);
     if (await this.ensureAuthoritativeReady() && this.client) {
       const result = await this.client.eval(
         "if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]); return 1 else return 0 end",
-        1, key, expected, replacement, String(ttlSeconds)
+        1, fullKey, expected, replacement, String(ttlSeconds)
       );
       if (Number(result) === 1) {
-        this.memoryCache.set(key, { value: replacement, expiry: Date.now() + ttlSeconds * 1000 });
+        this.memoryCache.set(fullKey, { value: replacement, expiry: Date.now() + ttlSeconds * 1000 });
         return true;
       }
       return false;
     }
     if (config.env === 'development' || config.env === 'test') {
-      const current = this.memoryCache.get(key);
+      const current = this.memoryCache.get(fullKey);
       if (!current || (current.expiry && current.expiry <= Date.now()) || current.value !== expected) return false;
-      this.memoryCache.set(key, { value: replacement, expiry: Date.now() + ttlSeconds * 1000 });
+      this.memoryCache.set(fullKey, { value: replacement, expiry: Date.now() + ttlSeconds * 1000 });
       return true;
     }
     throw new Error('Shared Redis is unavailable for security-sensitive state');
   }
 
   async del(key: string): Promise<void> {
+    const fullKey = this.prefixedKey(key);
     // 1. Invalidate L1 memory cache immediately (0ms)
-    this.memoryCache.delete(key);
-    this.memorySets.delete(key);
-    this.memoryCounters.delete(key);
+    this.memoryCache.delete(fullKey);
+    this.memorySets.delete(fullKey);
+    this.memoryCounters.delete(fullKey);
 
     // 2. Invalidate in Redis (L2)
     if (this.isConnected && this.client) {
       try {
-        await this.client.del(key);
+        await this.client.del(fullKey);
         return;
       } catch (_) {}
     }
   }
 
   /**
+   * Deletes multiple keys in a single Redis DEL command (also clears L1 entries).
+   * Fixes the prior single-key del(...keys) caller bug in membership cache invalidation.
+   */
+  async delMany(...keys: string[]): Promise<void> {
+    if (!keys || keys.length === 0) return;
+    const fullKeys = keys.filter(Boolean).map((k) => this.prefixedKey(k));
+    if (fullKeys.length === 0) return;
+
+    for (const fk of fullKeys) {
+      this.memoryCache.delete(fk);
+      this.memorySets.delete(fk);
+      this.memoryCounters.delete(fk);
+    }
+
+    if (this.isConnected && this.client) {
+      try {
+        await this.client.del(...fullKeys);
+      } catch (err: any) {
+        this.logThrottledError('delMany failed', err?.message || 'unknown');
+      }
+    }
+  }
+
+  // ── O(1) Namespace Cache Versioning (eliminates SCAN bursts) ──────────────
+
+  /**
+   * Reads a namespace version counter (cached in L1 for CACHE_VERSION_L1_TTL_MS).
+   * Pair with bumpCacheVersion(namespace) to invalidate entire namespaces in 1 INCR command.
+   */
+  async getCacheVersion(namespace: string): Promise<string> {
+    const fullKey = this.prefixedKey(`cache_ver:${namespace}`);
+    const item = this.memoryCache.get(fullKey);
+    if (item && (item.expiry === 0 || Date.now() < item.expiry)) {
+      return item.value;
+    }
+    if (this.isConnected && this.client) {
+      try {
+        const val = await this.client.get(fullKey);
+        const ver = val || '0';
+        this.setMemoryEntry(fullKey, ver, Date.now() + CACHE_VERSION_L1_TTL_MS);
+        return ver;
+      } catch (err: any) {
+        this.logThrottledError('getCacheVersion failed', err?.message || 'unknown');
+      }
+    }
+    return '0';
+  }
+
+  /**
+   * Atomically increments a namespace version counter in 1 Redis command (O(1) invalidation).
+   */
+  async bumpCacheVersion(namespace: string): Promise<string> {
+    const fullKey = this.prefixedKey(`cache_ver:${namespace}`);
+    let nextVer = String((parseInt(this.memoryCache.get(fullKey)?.value || '0', 10) || 0) + 1);
+    if (this.isConnected && this.client) {
+      try {
+        const res = await this.client.incr(fullKey);
+        nextVer = String(res);
+      } catch (err: any) {
+        this.logThrottledError('bumpCacheVersion failed', err?.message || 'unknown');
+      }
+    }
+    this.setMemoryEntry(fullKey, nextVer, Date.now() + CACHE_VERSION_L1_TTL_MS);
+    return nextVer;
+  }
+
+  /**
    * Invalidate all keys matching a glob-style pattern (e.g. 'reviews:product:123:*').
-   * Clears matching keys from L1 memory and uses Redis SCAN stream for L2.
+   * Clears matching keys from L1 memory and uses a bounded Redis SCAN stream for L2.
+   * Prefer bumpCacheVersion(namespace) on hot paths to avoid SCAN command spikes.
    */
   async delPattern(pattern: string): Promise<void> {
+    const fullPattern = this.prefixedKey(pattern);
     // 1. Invalidate matching L1 memory keys with properly escaped glob-to-regex conversion
-    const regexPattern = escapeGlobToRegex(pattern);
+    const regexPattern = escapeGlobToRegex(fullPattern);
     for (const key of this.memoryCache.keys()) {
       if (regexPattern.test(key)) {
         this.memoryCache.delete(key);
@@ -327,18 +424,22 @@ class RedisService {
       }
     }
 
-    // 2. Invalidate matching L2 Redis keys via non-blocking SCAN
+    // 2. Invalidate matching L2 Redis keys via bounded non-blocking SCAN
     if (this.isConnected && this.client) {
       try {
         await new Promise<void>((resolve) => {
-          const stream = this.client!.scanStream({ match: pattern, count: 100 });
+          const stream = this.client!.scanStream({ match: fullPattern, count: 100 });
           const pendingDeletes: Promise<any>[] = [];
+          let iterations = 0;
 
           stream.on('data', (keys: string[]) => {
+            iterations++;
             if (keys && keys.length > 0) {
-              const pipeline = this.client!.pipeline();
-              keys.forEach((k) => pipeline.del(k));
-              pendingDeletes.push(pipeline.exec().catch(() => null));
+              pendingDeletes.push(this.client!.del(...keys).catch(() => null));
+            }
+            if (iterations >= MAX_SCAN_ITERATIONS) {
+              stream.destroy();
+              resolve();
             }
           });
 
@@ -377,94 +478,100 @@ class RedisService {
 
   /** Atomically increment a counter and return the new value. */
   async incr(key: string): Promise<number> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        return await this.client.incr(key);
+        return await this.client.incr(fullKey);
       } catch (_) {}
     }
-    const existing = this.memoryCache.get(key);
+    const existing = this.memoryCache.get(fullKey);
     const active = existing && (existing.expiry === 0 || existing.expiry > Date.now());
     const current = active ? (parseInt(existing.value, 10) || 0) : 0;
     const next = current + 1;
-    this.memoryCounters.set(key, next);
-    this.memoryCache.set(key, { value: String(next), expiry: active ? existing!.expiry : 0 });
+    this.memoryCounters.set(fullKey, next);
+    this.memoryCache.set(fullKey, { value: String(next), expiry: active ? existing!.expiry : 0 });
     return next;
   }
 
   /** Atomically decrement a counter (floor at 0 in memory fallback) and return the new value. */
   async decr(key: string): Promise<number> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        return await this.client.decr(key);
+        return await this.client.decr(fullKey);
       } catch (_) {}
     }
-    const existing = this.memoryCache.get(key);
+    const existing = this.memoryCache.get(fullKey);
     const active = existing && (existing.expiry === 0 || existing.expiry > Date.now());
     const current = active ? (parseInt(existing.value, 10) || 0) : 0;
     const next = Math.max(0, current - 1);
-    this.memoryCounters.set(key, next);
-    this.memoryCache.set(key, { value: String(next), expiry: active ? existing!.expiry : 0 });
+    this.memoryCounters.set(fullKey, next);
+    this.memoryCache.set(fullKey, { value: String(next), expiry: active ? existing!.expiry : 0 });
     return next;
   }
 
   /** Atomically increment by n and return the new value. */
   async incrBy(key: string, n: number): Promise<number> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        return await this.client.incrby(key, n);
+        return await this.client.incrby(fullKey, n);
       } catch (_) {}
     }
-    const existing = this.memoryCache.get(key);
+    const existing = this.memoryCache.get(fullKey);
     const active = existing && (existing.expiry === 0 || existing.expiry > Date.now());
     const current = active ? (parseInt(existing.value, 10) || 0) : 0;
     const next = current + n;
-    this.memoryCounters.set(key, next);
-    this.memoryCache.set(key, { value: String(next), expiry: active ? existing!.expiry : 0 });
+    this.memoryCounters.set(fullKey, next);
+    this.memoryCache.set(fullKey, { value: String(next), expiry: active ? existing!.expiry : 0 });
     return next;
   }
 
   /** Set a counter to a specific value. */
   async setCounter(key: string, value: number): Promise<void> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        await this.client.set(key, String(value));
+        await this.client.set(fullKey, String(value));
         return;
       } catch (_) {}
     }
-    this.memoryCounters.set(key, value);
-    this.memoryCache.set(key, { value: String(value), expiry: 0 });
+    this.memoryCounters.set(fullKey, value);
+    this.memoryCache.set(fullKey, { value: String(value), expiry: 0 });
   }
 
   /** Get a counter value (returns 0 if not set). */
   async getCounter(key: string): Promise<number> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        const val = await this.client.get(key);
+        const val = await this.client.get(fullKey);
         return val ? parseInt(val, 10) : 0;
       } catch (_) {}
     }
-    const existing = this.memoryCache.get(key);
+    const existing = this.memoryCache.get(fullKey);
     if (existing) {
       if (existing.expiry === 0 || existing.expiry > Date.now()) {
         return parseInt(existing.value, 10) || 0;
       }
-      this.memoryCache.delete(key);
-      this.memoryCounters.delete(key);
+      this.memoryCache.delete(fullKey);
+      this.memoryCounters.delete(fullKey);
       return 0;
     }
-    return this.memoryCounters.get(key) ?? 0;
+    return this.memoryCounters.get(fullKey) ?? 0;
   }
 
   // ── Sets (for deduplication / notification grouping) ─────────────────────
 
   /** Add members to a Redis set. Returns number of members actually added. */
   async sadd(key: string, ...members: string[]): Promise<number> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        return await this.client.sadd(key, ...members);
+        return await this.client.sadd(fullKey, ...members);
       } catch (_) {}
     }
-    const set = this.memorySets.get(key) ?? new Set<string>();
+    const set = this.memorySets.get(fullKey) ?? new Set<string>();
     let added = 0;
     for (const m of members) {
       if (!set.has(m)) {
@@ -472,49 +579,53 @@ class RedisService {
         added++;
       }
     }
-    this.memorySets.set(key, set);
+    this.memorySets.set(fullKey, set);
     return added;
   }
 
   /** Check if a member exists in a set. */
   async sismember(key: string, member: string): Promise<boolean> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        const result = await this.client.sismember(key, member);
+        const result = await this.client.sismember(fullKey, member);
         return result === 1;
       } catch (_) {}
     }
-    return this.memorySets.get(key)?.has(member) ?? false;
+    return this.memorySets.get(fullKey)?.has(member) ?? false;
   }
 
   /** Get all members of a set. */
   async smembers(key: string): Promise<string[]> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        return await this.client.smembers(key);
+        return await this.client.smembers(fullKey);
       } catch (_) {}
     }
-    return Array.from(this.memorySets.get(key) ?? []);
+    return Array.from(this.memorySets.get(fullKey) ?? []);
   }
 
   /** Get the cardinality (size) of a set. */
   async scard(key: string): Promise<number> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        return await this.client.scard(key);
+        return await this.client.scard(fullKey);
       } catch (_) {}
     }
-    return this.memorySets.get(key)?.size ?? 0;
+    return this.memorySets.get(fullKey)?.size ?? 0;
   }
 
   /** Remove members from a set. */
   async srem(key: string, ...members: string[]): Promise<number> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        return await this.client.srem(key, ...members);
+        return await this.client.srem(fullKey, ...members);
       } catch (_) {}
     }
-    const set = this.memorySets.get(key);
+    const set = this.memorySets.get(fullKey);
     if (!set) return 0;
     let removed = 0;
     for (const m of members) {
@@ -527,13 +638,14 @@ class RedisService {
 
   /** Set a TTL (in seconds) on an existing key. */
   async expire(key: string, seconds: number): Promise<void> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        await this.client.expire(key, seconds);
+        await this.client.expire(fullKey, seconds);
         return;
       } catch (_) {}
     }
-    const item = this.memoryCache.get(key);
+    const item = this.memoryCache.get(fullKey);
     if (item) {
       item.expiry = Date.now() + seconds * 1000;
     }
@@ -541,12 +653,13 @@ class RedisService {
 
   /** Get remaining TTL (in seconds) on a key. Returns -2 if not found, -1 if no expiry. */
   async ttl(key: string): Promise<number> {
+    const fullKey = this.prefixedKey(key);
     if (this.isConnected && this.client) {
       try {
-        return await this.client.ttl(key);
+        return await this.client.ttl(fullKey);
       } catch (_) {}
     }
-    const item = this.memoryCache.get(key);
+    const item = this.memoryCache.get(fullKey);
     if (!item) return -2;
     if (item.expiry <= 0) return -1;
     const remainingMs = item.expiry - Date.now();
@@ -560,7 +673,8 @@ class RedisService {
    */
   async acquireLock(lockKey: string, ttlSeconds = 10, customToken?: string): Promise<LockResult> {
     const token = customToken || crypto.randomUUID();
-    const key = `lock:${lockKey}`;
+    const normalizedKey = lockKey.startsWith('lock:') ? lockKey.slice('lock:'.length) : lockKey;
+    const key = this.prefixedKey(`lock:${normalizedKey}`);
 
     if (await this.ensureAuthoritativeReady() && this.client) {
       try {
@@ -592,7 +706,8 @@ class RedisService {
    * Release a distributed lock safely using an atomic Lua script (releases only if token matches).
    */
   async releaseLock(lockKey: string, token: string): Promise<boolean> {
-    const key = `lock:${lockKey}`;
+    const normalizedKey = lockKey.startsWith('lock:') ? lockKey.slice('lock:'.length) : lockKey;
+    const key = this.prefixedKey(`lock:${normalizedKey}`);
 
     if (await this.ensureAuthoritativeReady() && this.client) {
       try {
@@ -629,7 +744,7 @@ class RedisService {
     idempotencyKey: string,
     ttlSeconds = 86400
   ): Promise<{ isFirstAttempt: boolean; status?: 'PENDING' | 'COMPLETED'; result?: any }> {
-    const key = `idempotency:${idempotencyKey}`;
+    const key = this.prefixedKey(`idempotency:${idempotencyKey}`);
     const initialPayload = JSON.stringify({ status: 'PENDING', createdAt: Date.now() });
 
     if (await this.ensureAuthoritativeReady() && this.client) {
@@ -748,6 +863,22 @@ class RedisService {
     const restConfigured = Boolean(
       process.env.UPSTASH_REDIS_REST_URL?.trim() && process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
     );
+    const enabled = Boolean(config.redis.enabled && (config.redis.url || config.redis.host));
+    const configured = Boolean(config.redis.configured);
+
+    if (!enabled) {
+      return {
+        ok: true,
+        latencyMs: 0,
+        mode: 'disabled',
+        enabled: false,
+        configured,
+        connected: false,
+        fallbackActive: true,
+        restConfigured,
+      };
+    }
+
     const mode = this.isConnected
       ? (isUpstash ? 'upstash_redis' : 'local_redis')
       : 'memory_fallback';
@@ -760,6 +891,8 @@ class RedisService {
           ok: reply === 'PONG',
           latencyMs,
           mode,
+          enabled: true,
+          configured,
           connected: true,
           fallbackActive: false,
           restConfigured,
@@ -769,6 +902,8 @@ class RedisService {
           ok: false,
           latencyMs: Date.now() - start,
           mode: 'memory_fallback',
+          enabled: true,
+          configured,
           connected: false,
           fallbackActive: true,
           restConfigured,
@@ -781,6 +916,8 @@ class RedisService {
       ok: false,
       latencyMs: 0,
       mode: 'memory_fallback',
+      enabled: true,
+      configured,
       connected: false,
       fallbackActive: true,
       restConfigured,

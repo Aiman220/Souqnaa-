@@ -581,9 +581,13 @@ model User {
   avatar           String?
   role             UserRoleType @default(CUSTOMER)
   isVerified       Boolean      @default(false)
+  phoneVerifiedAt  DateTime?
+  sessionsRevokedAt DateTime?
   isActive         Boolean      @default(true)
   createdAt        DateTime     @default(now())
   updatedAt        DateTime     @updatedAt
+
+  sessions         UserSession[]
 
   customer         Customer?
   seller           Seller?
@@ -7895,6 +7899,146 @@ model CampaignNotificationRecipient {
 
   @@unique([eventId, sellerId])
   @@index([sellerId, createdAt(sort: Desc)])
+}
+
+// ==========================================
+// PHASE 1 — POSTGRESQL-AUTHORITATIVE SECURITY,
+// IDEMPOTENCY & INTEGRITY STATE
+// ==========================================
+
+model UserSession {
+  id               String    @id @default(uuid())
+  userId           String
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshTokenHash String    @unique
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  revokedReason    String?
+  lastRefreshedAt  DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([userId, revokedAt, expiresAt])
+  @@index([expiresAt])
+  @@map("user_sessions")
+}
+
+model AuthTemporaryToken {
+  id          String    @id @default(uuid())
+  tokenKey    String    @unique
+  namespace   String
+  userId      String?
+  payloadHash String?
+  payloadJson String?
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5)
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([namespace, expiresAt])
+  @@index([expiresAt])
+  @@map("auth_temporary_tokens")
+}
+
+model AuthRateLimitBucket {
+  bucketKey    String    @id
+  count        Int       @default(1)
+  windowEndsAt DateTime
+  lockedUntil  DateTime?
+  updatedAt    DateTime  @updatedAt
+
+  @@index([windowEndsAt])
+  @@map("auth_rate_limit_buckets")
+}
+
+model PaymentIdempotencyKey {
+  id             String   @id @default(uuid())
+  idempotencyKey String   @unique
+  userId         String
+  method         String
+  path           String
+  status         String   @default("PENDING") // PENDING, COMPLETED
+  responseStatus Int?
+  responseBody   String?
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("payment_idempotency_keys")
+}
+
+model AppAttestCredential {
+  keyId              String   @id
+  appId              String
+  publicKeySpkiB64   String
+  counter            Int      @default(0)
+  expiresAt          DateTime
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@index([appId])
+  @@index([expiresAt])
+  @@map("app_attest_credentials")
+}
+
+model IntegrityChallengeRecord {
+  id         String    @id @default(uuid())
+  nonce      String    @unique
+  userId     String?
+  appType    String
+  operation  String
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([expiresAt])
+  @@map("integrity_challenges")
+}
+
+// ==========================================
+// PHASE 2 — POSTGRESQL DURABLE BACKGROUND JOB QUEUE
+// & MULTI-INSTANCE SCHEDULER LEASES
+// ==========================================
+
+model BackgroundJob {
+  id            String    @id @default(uuid())
+  queueName     String
+  jobName       String
+  dedupKey      String?   @unique
+  payloadJson   String
+  priority      Int       @default(5)
+  status        String    @default("PENDING") // PENDING, PROCESSING, COMPLETED, DEAD_LETTER
+  attemptsMade  Int       @default(0)
+  maxAttempts   Int       @default(4)
+  backoffMs     Int       @default(2000)
+  runAt         DateTime  @default(now())
+  lockedAt      DateTime?
+  lockedBy      String?
+  lockExpiresAt DateTime?
+  lastError     String?
+  completedAt   DateTime?
+  failedAt      DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([status, queueName, priority, runAt, createdAt])
+  @@index([status, lockExpiresAt])
+  @@index([queueName, status, failedAt])
+  @@map("background_jobs")
+}
+
+model SchedulerLease {
+  leaseKey    String   @id
+  ownerId     String
+  lockedUntil DateTime
+  updatedAt   DateTime @updatedAt
+
+  @@index([lockedUntil])
+  @@map("scheduler_leases")
 }
 
 

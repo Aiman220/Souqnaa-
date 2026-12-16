@@ -3,119 +3,109 @@ import { featureStoreService } from '../services/feature-store.service';
 import { associationRulesService } from '../services/association-rules.service';
 import { pythonBridgeService } from '../services/python-bridge.service';
 import { prisma } from '../../../database/prisma';
-import { Worker, Job } from 'bullmq';
-import { config } from '../../../config';
-import { redis } from '../../../database/redis';
 
 export class RecommendationJobs {
   private static readonly QUEUE_NAME = 'recommendation-tasks';
-  private static worker: Worker | null = null;
+  private static workerRegistered = false;
+  private static timers: NodeJS.Timeout[] = [];
 
   /**
-   * Initialize BullMQ worker if Redis connection is active.
+   * Registers the durable PostgreSQL worker for recommendation tasks.
+   * Removes the prior standalone BullMQ Redis worker (and its insecure TLS override).
    */
   static initWorker(): void {
-    if (this.worker) return;
+    if (this.workerRegistered) return;
+    this.workerRegistered = true;
 
-    try {
-      const connectionOptions: any = config.redis.url
-        ? { url: config.redis.url, maxRetriesPerRequest: null }
-        : {
-            host: config.redis.host,
-            port: config.redis.port,
-            password: config.redis.password,
-            tls: config.redis.tls ? { rejectUnauthorized: false } : undefined,
-            maxRetriesPerRequest: null,
-          };
-
-      this.worker = new Worker(
-        RecommendationJobs.QUEUE_NAME,
-        async (job: Job) => {
-          if (job.name === 'recompute-trending') {
-            await RecommendationJobs.recomputeTrendingAndPopularity();
-          } else if (job.name === 'recompute-fbt') {
-            await associationRulesService.computeMarketplaceAssociations();
-          } else if (job.name === 'sync-product-features' && job.data?.productId) {
-            await featureStoreService.syncProductFeatures(job.data.productId);
-          }
-        },
-        { connection: connectionOptions, concurrency: 2 }
-      );
-
-      this.worker.on('failed', (job, err) => {
-        console.error(`[RecommendationJobs Worker] Job ${job?.name} failed:`, err);
-      });
-
-      this.worker.on('error', (err) => {
-        console.warn(`[RecommendationJobs Worker] Connection notice:`, err.message);
-      });
-    } catch (err: any) {
-      console.warn(`[RecommendationJobs] Worker init skipped:`, err?.message || err);
-    }
+    QueueService.registerWorker(
+      RecommendationJobs.QUEUE_NAME,
+      async (job) => {
+        if (job.name === 'recompute-trending') {
+          await RecommendationJobs.recomputeTrendingAndPopularity();
+        } else if (job.name === 'recompute-fbt') {
+          await associationRulesService.computeMarketplaceAssociations();
+        } else if (job.name === 'sync-product-features' && job.data?.productId) {
+          await featureStoreService.syncProductFeatures(job.data.productId);
+        }
+      },
+      {
+        concurrency: 2,
+        lockTtlSeconds: 300,
+        pollIntervalMs: 10_000,
+      }
+    );
   }
 
   /**
-   * Dispatch job to BullMQ queue if Redis is online, or execute directly with event loop safety.
+   * Enqueues job durably in PostgreSQL (deduplicated for periodic tasks).
    */
   static async dispatchJob(jobName: string, data: any = {}): Promise<void> {
-    if (redis.isHealthy()) {
-      try {
-        this.initWorker();
-        await QueueService.addJob(RecommendationJobs.QUEUE_NAME, jobName, data);
-        return;
-      } catch (err) {
-        console.warn(`[RecommendationJobs] Queue dispatch failed, falling back to direct execution:`, err);
-      }
-    }
-
-    // Direct in-process fallback
-    try {
-      if (jobName === 'recompute-trending') {
-        await RecommendationJobs.recomputeTrendingAndPopularity();
-      } else if (jobName === 'recompute-fbt') {
-        await associationRulesService.computeMarketplaceAssociations();
-      } else if (jobName === 'sync-product-features' && data?.productId) {
-        await featureStoreService.syncProductFeatures(data.productId);
-      }
-    } catch (err) {
-      console.error(`[RecommendationJobs] Direct execution error for ${jobName}:`, err);
-    }
+    this.initWorker();
+    const dedupId =
+      jobName === 'sync-product-features' && data?.productId
+        ? `sync:${data.productId}:${Math.floor(Date.now() / 60_000)}`
+        : undefined;
+    await QueueService.addJob(RecommendationJobs.QUEUE_NAME, jobName, data, {
+      jobId: dedupId,
+      attempts: 3,
+      backoffMs: 5000,
+      priority: 15,
+    });
   }
 
   /**
-   * Schedule recurring recommendation aggregation and training tasks.
+   * Registers worker and schedules recurring recommendation aggregation tasks.
    */
   static initJobs(): void {
-    console.log('[RecommendationJobs] Initializing recommendation background jobs...');
+    console.log('[RecommendationJobs] Initializing PostgreSQL-backed recommendation background jobs...');
+    this.initWorker();
 
-    if (redis.isHealthy()) {
-      this.initWorker();
-    }
-
-    // 1. Hourly Popularity & Trending aggregation
-    setInterval(async () => {
-      try {
-        await RecommendationJobs.dispatchJob('recompute-trending');
-      } catch (err) {
-        console.error('[RecommendationJobs] Trending sync error:', err);
-      }
-    }, 60 * 60 * 1000); // 1 hour
+    // 1. Hourly Popularity & Trending aggregation (lease-guarded for multi-instance safety)
+    this.timers.push(
+      setInterval(async () => {
+        try {
+          const lease = await QueueService.acquireSchedulerLease('rec:recompute-trending', 3000);
+          if (!lease.acquired) return;
+          await RecommendationJobs.dispatchJob('recompute-trending');
+        } catch (err) {
+          console.error('[RecommendationJobs] Trending sync error:', err);
+        }
+      }, 60 * 60 * 1000)
+    );
 
     // 2. Daily Frequently Bought Together (FBT) co-occurrence recomputation
-    setInterval(async () => {
-      try {
-        await RecommendationJobs.dispatchJob('recompute-fbt');
-      } catch (err) {
-        console.error('[RecommendationJobs] FBT calculation error:', err);
-      }
-    }, 24 * 60 * 60 * 1000); // 24 hours
+    this.timers.push(
+      setInterval(async () => {
+        try {
+          const lease = await QueueService.acquireSchedulerLease('rec:recompute-fbt', 20 * 3600);
+          if (!lease.acquired) return;
+          await RecommendationJobs.dispatchJob('recompute-fbt');
+        } catch (err) {
+          console.error('[RecommendationJobs] FBT calculation error:', err);
+        }
+      }, 24 * 60 * 60 * 1000)
+    );
 
     // Run initial sync after a short delay on server boot
-    setTimeout(() => {
-      RecommendationJobs.dispatchJob('recompute-trending').catch((e) =>
-        console.warn('[RecommendationJobs] Initial trending sync error:', e)
-      );
-    }, 10000);
+    const bootTimer = setTimeout(async () => {
+      try {
+        const lease = await QueueService.acquireSchedulerLease('rec:boot-trending', 600);
+        if (!lease.acquired) return;
+        await RecommendationJobs.dispatchJob('recompute-trending');
+      } catch (e) {
+        console.warn('[RecommendationJobs] Initial trending sync error:', e);
+      }
+    }, 10_000);
+    bootTimer.unref?.();
+    this.timers.push(bootTimer);
+  }
+
+  static stop(): void {
+    for (const t of this.timers) {
+      clearTimeout(t);
+      clearInterval(t);
+    }
+    this.timers = [];
   }
 
   /**

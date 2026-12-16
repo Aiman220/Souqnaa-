@@ -974,17 +974,12 @@ export class RecommendationService {
   }
 
   /**
-   * Invalidate product and global recommendation caches upon product modification, suspension, or deletion.
+   * Invalidate product and global recommendation caches in O(1) without SCAN.
    */
   async invalidateProductCache(productId: string): Promise<void> {
     await Promise.allSettled([
-      redisService.delPattern(`recommendations:product_page:${productId}*`),
-      redisService.delPattern(`recommendations:product:similar:${productId}:*`),
-      redisService.delPattern(`recommendations:product:fbt:${productId}:*`),
-      redisService.delPattern('recommendations:home:*'),
-      redisService.delPattern('recommendations:trending:*'),
-      redisService.delPattern('recommendations:popular:*'),
-      redisService.delPattern('recommendations:user:*'),
+      redisService.bumpCacheVersion('recommendations'),
+      redisService.del(`recommendations:product_page:${productId}`),
     ]);
   }
 }

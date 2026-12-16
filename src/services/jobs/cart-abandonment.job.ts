@@ -2,8 +2,26 @@ import { cartAbandonmentService } from '../../modules/cart/abandonment/cart-aban
 import { QueueService } from './queue.service';
 
 export class CartAbandonmentJob {
+  private static readonly QUEUE_NAME = 'cart-abandonment';
   private static timer: NodeJS.Timeout | null = null;
   private static isRunning = false;
+  private static workerRegistered = false;
+
+  static initWorker() {
+    if (this.workerRegistered) return;
+    this.workerRegistered = true;
+    QueueService.registerWorker(
+      this.QUEUE_NAME,
+      async (job) => {
+        if (job.name === 'cart-updated' && job.data?.cartId && job.data?.userId) {
+          await cartAbandonmentService.onCartUpdated(job.data.cartId, job.data.userId);
+        } else if (job.name === 'checkout-completed' && job.data?.userId && job.data?.orderId) {
+          await cartAbandonmentService.onCheckoutCompleted(job.data.userId, job.data.orderId);
+        }
+      },
+      { concurrency: 4, pollIntervalMs: 5000 }
+    );
+  }
 
   /**
    * Initialize background job worker / periodic scheduler
@@ -13,7 +31,8 @@ export class CartAbandonmentJob {
       clearInterval(this.timer);
     }
 
-    console.log(`[CartAbandonmentJob] Started periodic cart recovery evaluator (every ${intervalMinutes} minutes).`);
+    this.initWorker();
+    console.log(`[CartAbandonmentJob] Started durable cart recovery worker & evaluator (every ${intervalMinutes} minutes).`);
 
     // Run first evaluation after 15 seconds
     setTimeout(() => {
@@ -63,11 +82,14 @@ export class CartAbandonmentJob {
    * Event hook when a cart is created or modified
    */
   static async onCartUpdated(cartId: string, userId: string) {
+    this.initWorker();
     try {
-      await QueueService.addJob('cart-abandonment', 'cart-updated', { cartId, userId });
-    } catch {
-      // Fallback direct run
-      cartAbandonmentService.onCartUpdated(cartId, userId).catch(console.error);
+      await QueueService.addJob(this.QUEUE_NAME, 'cart-updated', { cartId, userId }, {
+        priority: 20,
+        attempts: 3,
+      });
+    } catch (err) {
+      console.warn('[CartAbandonmentJob] Failed to enqueue cart-updated job:', err);
     }
   }
 
@@ -75,10 +97,15 @@ export class CartAbandonmentJob {
    * Event hook when an order completes checkout
    */
   static async onCheckoutCompleted(userId: string, orderId: string) {
+    this.initWorker();
     try {
-      await QueueService.addJob('cart-abandonment', 'checkout-completed', { userId, orderId });
-    } catch {
-      cartAbandonmentService.onCheckoutCompleted(userId, orderId).catch(console.error);
+      await QueueService.addJob(this.QUEUE_NAME, 'checkout-completed', { userId, orderId }, {
+        jobId: `checkout-completed:${orderId}`,
+        priority: 10,
+        attempts: 4,
+      });
+    } catch (err) {
+      console.warn('[CartAbandonmentJob] Failed to enqueue checkout-completed job:', err);
     }
   }
 }

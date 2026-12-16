@@ -914,8 +914,12 @@ export class SellerFinancialRiskService {
   /**
    * Computes authoritative financial standing, reserve breakdown, and restrictions for a seller.
    */
-  public static async getSellerFinancialStanding(sellerId: string): Promise<SellerFinancialStanding> {
-    const seller: any = await prisma.seller.findUnique({
+  public static async getSellerFinancialStanding(
+    sellerId: string,
+    tx?: any
+  ): Promise<SellerFinancialStanding> {
+    const db = tx || prisma;
+    const seller: any = await db.seller.findUnique({
       where: { id: sellerId },
       include: {
         stores: { select: { id: true, name: true, logo: true } },
@@ -1065,20 +1069,22 @@ export class SellerFinancialRiskService {
       );
       if (activeNonDebtRestrictions.length === 0) {
         isRestricted = false;
-        // Fire-and-forget database normalization
-        prisma.seller.update({
-          where: { id: sellerId },
-          data: {
-            isFinanciallyRestricted: false,
-            financialRestrictionLevel: totalOutstandingLiabilities >= thresholds.warningThreshold ? 'WARNING' : 'NORMAL',
-            financialRestrictionReason: null,
-            financialRestrictedAt: null,
-          },
-        }).catch(() => {});
-        prisma.financialRestriction.updateMany({
-          where: { sellerId, status: 'ACTIVE' },
-          data: { status: 'RELEASED', releasedAt: new Date(), releaseReason: 'مديونية مسددة بالكامل أو دون حد رفع التقييد' },
-        }).catch(() => {});
+        // Fire-and-forget database normalization only when running outside an explicit transaction
+        if (!tx) {
+          prisma.seller.update({
+            where: { id: sellerId },
+            data: {
+              isFinanciallyRestricted: false,
+              financialRestrictionLevel: totalOutstandingLiabilities >= thresholds.warningThreshold ? 'WARNING' : 'NORMAL',
+              financialRestrictionReason: null,
+              financialRestrictedAt: null,
+            },
+          }).catch(() => {});
+          prisma.financialRestriction.updateMany({
+            where: { sellerId, status: 'ACTIVE' },
+            data: { status: 'RELEASED', releasedAt: new Date(), releaseReason: 'مديونية مسددة بالكامل أو دون حد رفع التقييد' },
+          }).catch(() => {});
+        }
       }
     }
 

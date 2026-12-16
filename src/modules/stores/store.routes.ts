@@ -19,9 +19,9 @@ const STOREFRONT_TTL = 60; // 1 minute Redis TTL
 export async function invalidateStorefrontCache(slugOrId?: string): Promise<void> {
   try {
     if (slugOrId) {
-      await redis.delPattern(`storefront:${slugOrId}*`);
+      await redis.bumpCacheVersion(`storefront:${slugOrId}`);
     } else {
-      await redis.delPattern('storefront:*');
+      await redis.bumpCacheVersion('storefront:all');
     }
   } catch (_) {}
 }
@@ -217,7 +217,13 @@ router.get('/:slug/storefront', optionalAuth, storefrontLimiter, async (req: Req
   try {
     const slug = String(req.params.slug);
     const customerId = (req as any).user?.userId;
-    const cacheKey = customerId ? `storefront:${slug}:${customerId}` : `storefront:${slug}`;
+    const [globalVer, storeVer] = await Promise.all([
+      redis.getCacheVersion('storefront:all'),
+      redis.getCacheVersion(`storefront:${slug}`),
+    ]);
+    const cacheKey = customerId
+      ? `storefront:v${globalVer}:${storeVer}:${slug}:${customerId}`
+      : `storefront:v${globalVer}:${storeVer}:${slug}`;
 
     const cached = await redis.getJson<any>(cacheKey);
     if (cached && cached.performance !== undefined && cached.performance !== null) {

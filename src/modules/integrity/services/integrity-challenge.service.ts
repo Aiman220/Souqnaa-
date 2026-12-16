@@ -7,7 +7,7 @@
  */
 
 import crypto from 'crypto';
-import { redisService } from '../../../database/redis';
+import { prisma } from '../../../database/prisma';
 import { IntegrityChallenge } from '../integrity.types';
 
 export interface ChallengeValidationResult {
@@ -16,12 +16,22 @@ export interface ChallengeValidationResult {
   challenge?: IntegrityChallenge;
 }
 
+interface ConsumedChallengeRow {
+  id: string;
+  nonce: string;
+  userId: string | null;
+  appType: string;
+  operation: string;
+  expiresAt: Date;
+  createdAt: Date;
+}
+
 export class IntegrityChallengeService {
-  private static readonly KEY_PREFIX = 'integrity:challenge:';
   private static readonly DEFAULT_TTL_SECONDS = 300; // 5 minutes
 
   /**
-   * Generates a single-use cryptographically random challenge bound to request context.
+   * Generates a single-use cryptographically random challenge bound to request context
+   * and persists it durably in PostgreSQL.
    */
   public static async createChallenge(params: {
     appType: string;
@@ -33,27 +43,33 @@ export class IntegrityChallengeService {
     const now = Date.now();
     const nonce = crypto.randomBytes(32).toString('base64url');
     const id = crypto.randomUUID();
+    const expiresAtMs = now + ttl * 1000;
 
-    const challenge: IntegrityChallenge = {
+    await prisma.integrityChallengeRecord.create({
+      data: {
+        id,
+        nonce,
+        userId: params.userId ?? null,
+        appType: params.appType.toLowerCase(),
+        operation: params.operation,
+        expiresAt: new Date(expiresAtMs),
+      },
+    });
+
+    return {
       id,
       nonce,
       userId: params.userId,
       appType: params.appType.toLowerCase(),
       operation: params.operation,
       createdAt: now,
-      expiresAt: now + ttl * 1000,
+      expiresAt: expiresAtMs,
     };
-
-    const key = `${this.KEY_PREFIX}${nonce}`;
-    await redisService.setJson(key, challenge, ttl);
-
-    return challenge;
   }
 
   /**
-   * Atomically validates and consumes a challenge nonce.
-   * A challenge can only ever be consumed once. Subsequent or concurrent
-   * consumption attempts will immediately fail (CHALLENGE_NOT_FOUND_OR_ALREADY_CONSUMED).
+   * Atomically validates and consumes a challenge nonce in PostgreSQL.
+   * A challenge can only ever be consumed once across all instances (zero Redis dependency).
    */
   public static async consumeChallenge(params: {
     nonce: string;
@@ -67,34 +83,34 @@ export class IntegrityChallengeService {
       return { valid: false, reason: 'CHALLENGE_NOT_FOUND_OR_ALREADY_CONSUMED' };
     }
 
-    const key = `${this.KEY_PREFIX}${nonce.trim()}`;
-    const lockKey = `consume:${nonce.trim()}`;
+    const cleanNonce = nonce.trim();
+    const rows = await prisma.$queryRaw<ConsumedChallengeRow[]>`
+      UPDATE "integrity_challenges"
+      SET "consumedAt" = NOW()
+      WHERE "nonce" = ${cleanNonce}
+        AND "consumedAt" IS NULL
+      RETURNING "id", "nonce", "userId", "appType", "operation", "expiresAt", "createdAt";
+    `;
 
-    // Acquire lock to guarantee mutual exclusion across concurrent attempts
-    const lock = await redisService.acquireLock(lockKey, 5);
-    if (!lock.acquired) {
-      return { valid: false, reason: 'CHALLENGE_NOT_FOUND_OR_ALREADY_CONSUMED' };
+    if (!rows || rows.length === 0) {
+      return {
+        valid: false,
+        reason: 'CHALLENGE_NOT_FOUND_OR_ALREADY_CONSUMED',
+      };
     }
 
-    let challenge: IntegrityChallenge | null = null;
-    try {
-      // 1. Retrieve challenge payload
-      challenge = await redisService.getJson<IntegrityChallenge>(key);
+    const row = rows[0];
+    const challenge: IntegrityChallenge = {
+      id: row.id,
+      nonce: row.nonce,
+      userId: row.userId ?? undefined,
+      appType: row.appType,
+      operation: row.operation,
+      createdAt: row.createdAt.getTime(),
+      expiresAt: row.expiresAt.getTime(),
+    };
 
-      if (!challenge) {
-        return {
-          valid: false,
-          reason: 'CHALLENGE_NOT_FOUND_OR_ALREADY_CONSUMED',
-        };
-      }
-
-      // 2. Delete immediately upon retrieval to eliminate race windows & replay
-      await redisService.del(key);
-    } finally {
-      await redisService.releaseLock(lockKey, lock.token);
-    }
-
-    // 3. Expiration verification
+    // Expiration verification
     if (Date.now() > challenge.expiresAt) {
       return {
         valid: false,
@@ -103,7 +119,7 @@ export class IntegrityChallengeService {
       };
     }
 
-    // 4. App Type binding check
+    // App Type binding check
     if (challenge.appType.toLowerCase() !== expectedAppType.toLowerCase()) {
       return {
         valid: false,
@@ -112,7 +128,7 @@ export class IntegrityChallengeService {
       };
     }
 
-    // 5. Operation binding check
+    // Operation binding check
     if (challenge.operation !== expectedOperation) {
       return {
         valid: false,
@@ -121,7 +137,7 @@ export class IntegrityChallengeService {
       };
     }
 
-    // 6. User identity binding check (if issued to an authenticated session)
+    // User identity binding check (if issued to an authenticated session)
     if (challenge.userId && userId && challenge.userId !== userId) {
       return {
         valid: false,

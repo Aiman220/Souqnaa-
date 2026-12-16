@@ -2,7 +2,25 @@ import { WishlistService } from '../../modules/wishlist/wishlist.service';
 import { QueueService } from './queue.service';
 
 export class WishlistAlertsJob {
+  private static readonly QUEUE_NAME = 'wishlist-alerts';
   private static timer: NodeJS.Timeout | null = null;
+  private static workerRegistered = false;
+
+  static initWorker() {
+    if (this.workerRegistered) return;
+    this.workerRegistered = true;
+    QueueService.registerWorker(
+      this.QUEUE_NAME,
+      async (job) => {
+        if (job.name === 'check-price-drop') {
+          await WishlistService.evaluatePriceDrops();
+        } else if (job.name === 'check-back-in-stock') {
+          await WishlistService.evaluateStockAlerts(job.data?.productId, job.data?.variantId);
+        }
+      },
+      { concurrency: 2, pollIntervalMs: 5000 }
+    );
+  }
 
   /**
    * Initialize background job worker / scheduler
@@ -12,7 +30,8 @@ export class WishlistAlertsJob {
       clearInterval(this.timer);
     }
 
-    console.log(`[WishlistAlertsJob] Started periodic alert checker (every ${intervalMinutes} minutes).`);
+    this.initWorker();
+    console.log(`[WishlistAlertsJob] Started durable wishlist alert worker & checker (every ${intervalMinutes} minutes).`);
 
     // Run first evaluation after 10 seconds
     setTimeout(() => {
@@ -77,11 +96,15 @@ export class WishlistAlertsJob {
    * Trigger instant check on product price update
    */
   static async onProductPriceUpdated(productId: string) {
+    this.initWorker();
     try {
-      await QueueService.addJob('wishlist-alerts', 'check-price-drop', { productId });
-    } catch {
-      // Fallback direct run
-      WishlistService.evaluatePriceDrops().catch(console.error);
+      await QueueService.addJob(this.QUEUE_NAME, 'check-price-drop', { productId }, {
+        jobId: `price-drop:${productId}:${Math.floor(Date.now() / 60_000)}`,
+        priority: 10,
+        attempts: 3,
+      });
+    } catch (err) {
+      console.warn('[WishlistAlertsJob] Failed to enqueue check-price-drop job:', err);
     }
   }
 
@@ -89,11 +112,15 @@ export class WishlistAlertsJob {
    * Trigger instant check on inventory restock
    */
   static async onProductStockRestocked(productId: string, variantId?: string) {
+    this.initWorker();
     try {
-      await QueueService.addJob('wishlist-alerts', 'check-back-in-stock', { productId, variantId });
-    } catch {
-      // Fallback direct run
-      WishlistService.evaluateStockAlerts(productId, variantId).catch(console.error);
+      await QueueService.addJob(this.QUEUE_NAME, 'check-back-in-stock', { productId, variantId }, {
+        jobId: `restock:${productId}:${variantId || 'base'}:${Math.floor(Date.now() / 60_000)}`,
+        priority: 10,
+        attempts: 3,
+      });
+    } catch (err) {
+      console.warn('[WishlistAlertsJob] Failed to enqueue check-back-in-stock job:', err);
     }
   }
 }

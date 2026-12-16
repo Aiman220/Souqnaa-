@@ -14,7 +14,7 @@ const HOME_CACHE_TTL_SECONDS = 60;
 
 export async function invalidateHomeFeedCache(): Promise<void> {
   try {
-    await redis.delPattern(`${HOME_CACHE_KEY}*`);
+    await redis.bumpCacheVersion('home:feed');
   } catch (_) {}
 }
 
@@ -25,9 +25,10 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
       userId: (req as any).user?.userId,
     });
     const destination = isCityDiscoveryActive ? await deliveryServiceabilityService.resolveCustomerDestination(req) : null;
+    const homeVer = await redis.getCacheVersion('home:feed');
     const activeCacheKey = (isCityDiscoveryActive && destination)
-      ? `${HOME_CACHE_KEY}:${destination.canonicalCityId || destination.cityId}`
-      : `${HOME_CACHE_KEY}:default`;
+      ? `${HOME_CACHE_KEY}:v${homeVer}:${destination.canonicalCityId || destination.cityId}`
+      : `${HOME_CACHE_KEY}:v${homeVer}:default`;
 
     const bypassCache = req.query.nocache === 'true' || req.query.forceRefresh === 'true';
     if (!bypassCache) {

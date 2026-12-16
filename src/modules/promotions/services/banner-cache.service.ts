@@ -5,12 +5,12 @@ import { invalidateHomeFeedCache } from '../../home/home.routes';
 const DEFAULT_BANNER_CACHE_TTL = 120; // 2 minutes (rapid refresh with L1/L2 Redis caching)
 
 class BannerCacheService {
-  buildKey(placementKey: string, locale = 'ar', platform = 'MOBILE', segment = 'ALL'): string {
+  buildKey(placementKey: string, locale = 'ar', platform = 'MOBILE', segment = 'ALL', version = '1'): string {
     const p = (placementKey || 'default').toUpperCase();
     const l = (locale || 'ar').toLowerCase();
     const pl = (platform || 'mobile').toLowerCase();
     const s = (segment || 'all').toLowerCase();
-    return `banners:${p}:${l}:${pl}:${s}`;
+    return `banners:v${version}:${p}:${l}:${pl}:${s}`;
   }
 
   async getCachedBanners<T>(
@@ -19,7 +19,8 @@ class BannerCacheService {
     platform = 'MOBILE',
     segment = 'ALL'
   ): Promise<T | null> {
-    const key = this.buildKey(placementKey, locale, platform, segment);
+    const version = await redis.getCacheVersion('banners');
+    const key = this.buildKey(placementKey, locale, platform, segment, version);
     return redis.getJson<T>(key);
   }
 
@@ -31,40 +32,21 @@ class BannerCacheService {
     data: T,
     ttlSeconds = DEFAULT_BANNER_CACHE_TTL
   ): Promise<void> {
-    const key = this.buildKey(placementKey, locale, platform, segment);
+    const version = await redis.getCacheVersion('banners');
+    const key = this.buildKey(placementKey, locale, platform, segment, version);
     await redis.setJson(key, data, ttlSeconds);
   }
 
   /**
-   * Invalidate all cached placements matching this placement key
+   * Invalidate all cached banner placements in O(1) using version bump (replaces ~740 Redis commands + SCAN).
    */
   async invalidatePlacement(placementKey: string): Promise<void> {
     const p = (placementKey || '').toUpperCase();
 
-    // 1. Purge all matching pattern keys from Redis (L1 memory + L2 Redis)
-    const tasks: Promise<any>[] = [
-      redis.delPattern(`banners:${p}:*`),
-      redis.delPattern('banners:HOME_AGGREGATE:*'),
+    await Promise.allSettled([
+      redis.bumpCacheVersion('banners'),
       invalidateHomeFeedCache(),
-    ];
-
-    // 2. Explicitly wipe common key combinations directly for instant zero-latency clearing
-    const locales = ['ar', 'en'];
-    const platforms = ['mobile', 'android', 'ios', 'web', 'desktop', 'tablet'];
-    const segments = ['all', 'guest', 'guests', 'registered', 'registered_users', 'new_customers'];
-
-    for (const l of locales) {
-      for (const pl of platforms) {
-        for (const s of segments) {
-          tasks.push(redis.del(`banners:${p}:${l}:${pl}:${s}`));
-        }
-      }
-    }
-    // Also clear legacy aggregate keys
-    tasks.push(redis.del(`banners:HOME_AGGREGATE:ar`));
-    tasks.push(redis.del(`banners:HOME_AGGREGATE:en`));
-
-    await Promise.allSettled(tasks);
+    ]);
 
     // Notify connected clients immediately via real-time WebSocket
     SocketService.get()?.emitGlobal('promotions:banners_updated', {
@@ -74,25 +56,10 @@ class BannerCacheService {
   }
 
   async invalidateAllBanners(): Promise<void> {
-    // 1. Invalidate all banner patterns across Redis
     await Promise.allSettled([
-      redis.delPattern('banners:*'),
+      redis.bumpCacheVersion('banners'),
       invalidateHomeFeedCache(),
     ]);
-
-    const placements = [
-      'HOME_HERO',
-      'HOME_SECONDARY',
-      'HOME_VOUCHER',
-      'HOME_FLASH_SALE',
-      'CATEGORY_TOP',
-      'SEARCH_TOP',
-      'STORE_TOP',
-      'PRODUCT_TOP',
-      'CHECKOUT_PROMOTION',
-      'FEATURED_STORES',
-    ];
-    await Promise.allSettled(placements.map((p) => this.invalidatePlacement(p)));
 
     // Broadcast global invalidation for both banners and campaigns
     SocketService.get()?.emitGlobal('promotions:banners_updated', {

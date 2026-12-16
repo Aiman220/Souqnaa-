@@ -137,29 +137,29 @@ export class EventCollectorService {
   }
 
   /**
-   * Invalidates recommendation cache for user and session upon state change.
+   * Invalidates recommendation cache for user and session using O(1) version bumps / direct DEL (no SCAN).
    */
   async invalidateUserPersonalizationCache(userId?: string | null, sessionId?: string | null): Promise<void> {
+    const directKeys: string[] = [];
     const tasks: Promise<any>[] = [];
     if (userId) {
-      tasks.push(
-        redisService.delPattern(`recommendations:home:user:${userId}*`),
-        redisService.delPattern(`recommendations:home:${userId}*`),
-        redisService.delPattern(`recommendations:user:${userId}*`),
-        redisService.del(`recommendations:user_profile:u:${userId}`),
-        redisService.del(`rec:home:${userId}`),
-        redisService.del(`rec:for_you:${userId}`)
+      tasks.push(redisService.bumpCacheVersion(`rec:u:${userId}`));
+      directKeys.push(
+        `recommendations:user_profile:u:${userId}`,
+        `rec:home:${userId}`,
+        `rec:for_you:${userId}`
       );
     }
     if (sessionId) {
-      tasks.push(
-        redisService.delPattern(`recommendations:home:session:${sessionId}*`),
-        redisService.delPattern(`recommendations:home:${sessionId}*`),
-        redisService.delPattern(`recommendations:user:${sessionId}*`),
-        redisService.del(`recommendations:user_profile:s:${sessionId}`),
-        redisService.del(`rec:home:${sessionId}`),
-        redisService.del(`rec:for_you:${sessionId}`)
+      tasks.push(redisService.bumpCacheVersion(`rec:s:${sessionId}`));
+      directKeys.push(
+        `recommendations:user_profile:s:${sessionId}`,
+        `rec:home:${sessionId}`,
+        `rec:for_you:${sessionId}`
       );
+    }
+    if (directKeys.length > 0) {
+      tasks.push(redisService.delMany(...directKeys));
     }
     if (tasks.length > 0) {
       await Promise.allSettled(tasks);

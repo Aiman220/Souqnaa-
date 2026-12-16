@@ -202,9 +202,8 @@ export class RemoteConfigService {
   public invalidateCache(): void {
     this.memoryCache = null;
     try {
-      redis.del('app_branding_config').catch(() => {});
-      redis.del('customer_app_icon').catch(() => {});
-      redis.delPattern('remote_config:*').catch(() => {});
+      redis.delMany('app_branding_config', 'customer_app_icon').catch(() => {});
+      redis.bumpCacheVersion('remote_config').catch(() => {});
     } catch (_) {}
   }
 

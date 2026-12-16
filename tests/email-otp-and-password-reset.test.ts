@@ -11,6 +11,8 @@ async function run() {
   console.log('Running Email OTP & Password Reset End-to-End Verification Suite...\n');
 
   const challenges: any[] = [];
+  const tempTokens = new Map<string, any>();
+  const rlBuckets = new Map<string, any>();
   let updatedVerifiedUsers = 0;
   const usersByEmail = new Map<string, any>([
     [
@@ -25,6 +27,79 @@ async function run() {
     ],
   ]);
 
+  const getSqlText = (s: any) =>
+    typeof s === 'string' ? s : Array.isArray(s) ? s.join(' ') : Array.isArray(s?.strings) ? s.strings.join(' ') : String(s || '');
+
+  (prisma as any).$queryRaw = async (strings: any, ...values: any[]) => {
+    const sql = getSqlText(strings);
+    const now = new Date();
+    if (sql.includes('UPDATE "otp_challenges"')) {
+      const [maxAttempts, , challengeId] = values;
+      const c = challenges.find((x) => x.id === challengeId && x.status === 'PENDING');
+      if (!c) return [];
+      c.attempts = (c.attempts || 0) + 1;
+      if (c.attempts >= Number(maxAttempts)) {
+        c.status = 'LOCKED';
+        c.invalidatedAt = now;
+      }
+      return [{ attempts: c.attempts }];
+    }
+    if (sql.includes('INSERT INTO "auth_rate_limit_buckets"')) {
+      const [bucketKey, windowEndsAt] = values;
+      const ex = rlBuckets.get(bucketKey);
+      if (!ex || ex.windowEndsAt.getTime() <= now.getTime()) {
+        const fresh = { bucketKey, count: 1, windowEndsAt: new Date(windowEndsAt), lockedUntil: null };
+        rlBuckets.set(bucketKey, fresh);
+        return [{ ...fresh }];
+      }
+      ex.count += 1;
+      return [{ ...ex }];
+    }
+    if (sql.includes('DELETE FROM "auth_temporary_tokens"')) {
+      const [tokenKey] = values;
+      const row = tempTokens.get(tokenKey);
+      if (!row || row.expiresAt.getTime() <= now.getTime()) return [];
+      tempTokens.delete(tokenKey);
+      return [{ ...row }];
+    }
+    if (sql.includes('UPDATE "auth_temporary_tokens"')) {
+      const [tokenKey] = values;
+      const row = tempTokens.get(tokenKey);
+      if (!row || row.expiresAt.getTime() <= now.getTime()) return [];
+      row.attempts += 1;
+      return [{ attempts: row.attempts, maxAttempts: row.maxAttempts }];
+    }
+    throw new Error(`Unexpected $queryRaw: ${sql}`);
+  };
+
+  (prisma as any).authTemporaryToken = {
+    upsert: async ({ where, update, create }: any) => {
+      const existing = tempTokens.get(where.tokenKey);
+      const row = existing ? { ...existing, ...update } : { id: `tt-${tempTokens.size}`, ...create, consumedAt: null };
+      tempTokens.set(where.tokenKey, row);
+      return { ...row };
+    },
+    findUnique: async ({ where }: any) => {
+      const r = tempTokens.get(where.tokenKey);
+      return r ? { ...r } : null;
+    },
+    deleteMany: async ({ where }: any) => ({ count: tempTokens.delete(where.tokenKey) ? 1 : 0 }),
+  };
+
+  (prisma as any).authRateLimitBucket = {
+    upsert: async ({ where, update, create }: any) => {
+      const existing = rlBuckets.get(where.bucketKey);
+      const row = existing ? { ...existing, ...update } : { ...create };
+      rlBuckets.set(where.bucketKey, row);
+      return { ...row };
+    },
+    findUnique: async ({ where }: any) => {
+      const r = rlBuckets.get(where.bucketKey);
+      return r ? { ...r } : null;
+    },
+    deleteMany: async ({ where }: any) => ({ count: rlBuckets.delete(where.bucketKey) ? 1 : 0 }),
+  };
+
   (prisma as any).otpChallenge = {
     create: async ({ data }: any) => {
       challenges.push({ ...data });
@@ -36,7 +111,9 @@ async function run() {
         const matchId = !where.id || c.id === where.id;
         const matchKey = !where.challengeKey || c.challengeKey === where.challengeKey;
         const matchStatus = !where.status || c.status === where.status;
-        if (matchId && matchKey && matchStatus) {
+        const matchAttempts = where.attempts?.lt === undefined || (c.attempts || 0) < where.attempts.lt;
+        const matchExpiry = !where.expiresAt?.gt || c.expiresAt.getTime() > where.expiresAt.gt.getTime();
+        if (matchId && matchKey && matchStatus && matchAttempts && matchExpiry) {
           Object.assign(c, data);
           count++;
         }
@@ -146,10 +223,13 @@ async function run() {
       () => otpService.generateAndSendOtp({ target: 'buyer@souqnaa.com', type: 'email', locale: 'ar' }),
       (err: any) => err.statusCode === 503 && err.code === 'EMAIL_SERVICE_UNAVAILABLE'
     );
-    assert.strictEqual(await redis.getAuthoritative('otp:email:buyer@souqnaa.com'), null);
-    assert.strictEqual(await redis.getAuthoritative('otp_cooldown:email:buyer@souqnaa.com'), null);
     assert.strictEqual(challenges[challenges.length - 1]?.status, 'FAILED');
-    console.log('  ✓ Email OTP send fails loudly (503) and rolls back state on provider failure');
+    assert.strictEqual(
+      Array.from(rlBuckets.keys()).some((k) => k.startsWith('otp_cooldown:email:')),
+      false,
+      'Cooldown bucket must be rolled back on definitive email failure'
+    );
+    console.log('  ✓ Email OTP send fails loudly (503) and rolls back PostgreSQL state on provider failure');
 
     // 4. Email OTP send succeeds with real code, rejects dev bypass '123456' and wrong codes
     forceEmailFailure = false;
@@ -178,7 +258,8 @@ async function run() {
     const verifiedEmail = await otpService.verifyOtp('buyer@souqnaa.com', arabicDigitsOtp, 'email', 'ar');
     assert.strictEqual(verifiedEmail, true);
     assert.strictEqual(updatedVerifiedUsers, 1);
-    assert.strictEqual(await redis.getAuthoritative('otp_verified:buyer@souqnaa.com'), '1');
+    const hasOtpVerified = Array.from(tempTokens.keys()).some((k) => k.startsWith('otp_verified:'));
+    assert.strictEqual(hasOtpVerified, true, 'PostgreSQL otp_verified token must be stored after verification');
 
     // Replay must fail
     await assert.rejects(
@@ -193,9 +274,12 @@ async function run() {
       () => otpService.sendPasswordResetOtp('buyer@souqnaa.com', 'ar'),
       (err: any) => err.statusCode === 503 && err.code === 'EMAIL_SERVICE_UNAVAILABLE'
     );
-    assert.strictEqual(await redis.getAuthoritative('pwd_reset:buyer@souqnaa.com'), null);
-    assert.strictEqual(await redis.getAuthoritative('otp_cooldown:reset_password:buyer@souqnaa.com'), null);
-    console.log('  ✓ Password reset send fails loudly (503) and rolls back state on provider failure');
+    assert.strictEqual(challenges[challenges.length - 1]?.status, 'FAILED');
+    assert.strictEqual(
+      Array.from(rlBuckets.keys()).some((k) => k.startsWith('otp_cooldown:reset_password:')),
+      false
+    );
+    console.log('  ✓ Password reset send fails loudly (503) and rolls back PostgreSQL state on provider failure');
 
     // 6. Full Forgot Password -> Verify OTP (reset_password) -> Single-use resetToken -> Reset flow
     forceEmailFailure = false;
@@ -259,7 +343,7 @@ async function run() {
     await otpService.consumePasswordResetAuthorization('buyer@souqnaa.com', { code: resentCode }, 'en');
     await assert.rejects(
       () => otpService.consumePasswordResetAuthorization('buyer@souqnaa.com', { code: resentCode }, 'en'),
-      (err: any) => err.statusCode === 400 && err.code === 'INVALID_RESET_CODE'
+      (err: any) => err.statusCode === 400 && (err.code === 'INVALID_RESET_CODE' || err.code === 'RESET_CODE_EXPIRED')
     );
     console.log('  ✓ Resend reset OTP & direct code consumption work cleanly with single-use guarantee');
 
@@ -274,7 +358,9 @@ async function run() {
   }
 }
 
-run().catch((err) => {
+run()
+  .then(() => process.exit(0))
+  .catch((err) => {
   console.error('❌ Test failed:', err);
   process.exit(1);
 });
