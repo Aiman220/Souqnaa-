@@ -338,7 +338,7 @@ class BannerService {
 
     const updated = await prisma.promotionalBanner.update({
       where: { id },
-      data: { status: 'REJECTED' },
+      data: { status: 'REJECTED', isActive: false },
     });
 
     await bannerCacheService.invalidatePlacement(banner.placement.key);

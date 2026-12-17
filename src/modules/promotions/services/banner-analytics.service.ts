@@ -144,39 +144,159 @@ class BannerAnalyticsService {
 
   /**
    * Generates admin analytics metrics across all or specific campaigns.
+   * Supports time windows: '24h', '7d', '30d', 'all'.
    */
-  async getAdminAnalytics(campaignId?: string) {
-    const whereBanner = campaignId ? { campaignId } : {};
+  async getAdminAnalytics(campaignId?: string, windowParam?: string) {
+    const normalizedWindow = (windowParam || 'all').toLowerCase();
+    const now = Date.now();
+    let since: Date | undefined;
+    let attributionWindowDays = 7;
 
-    const [totalCampaigns, activeCampaigns, banners, attributions, recentEvents] = await Promise.all([
+    if (normalizedWindow === '24h') {
+      since = new Date(now - 24 * 60 * 60 * 1000);
+      attributionWindowDays = 1;
+    } else if (normalizedWindow === '7d') {
+      since = new Date(now - 7 * 24 * 60 * 60 * 1000);
+      attributionWindowDays = 7;
+    } else if (normalizedWindow === '30d') {
+      since = new Date(now - 30 * 24 * 60 * 60 * 1000);
+      attributionWindowDays = 30;
+    }
+
+    const whereBanner = campaignId ? { campaignId } : {};
+    const whereEvents: any = {
+      ...(campaignId ? { campaignId } : {}),
+      ...(since ? { createdAt: { gte: since } } : {}),
+    };
+    const whereAttributions: any = {
+      ...(campaignId ? { campaignId } : {}),
+      ...(since ? { convertedAt: { gte: since } } : {}),
+    };
+
+    const [
+      totalCampaigns,
+      activeCampaigns,
+      campaignInfo,
+      banners,
+      attributions,
+      recentEvents,
+      eventCountsByBanner,
+      uniqueEventRows,
+      deviceEventRows,
+    ] = await Promise.all([
       prisma.campaign.count(),
       prisma.campaign.count({ where: { status: 'ACTIVE' } }),
+      campaignId
+        ? prisma.campaign.findUnique({
+            where: { id: campaignId },
+            select: { id: true, name: true, nameAr: true, nameEn: true, status: true },
+          })
+        : Promise.resolve(null),
       prisma.promotionalBanner.findMany({
         where: whereBanner,
         select: {
           id: true,
           name: true,
+          title: true,
+          mobileImageUrl: true,
+          desktopImageUrl: true,
           impressionCount: true,
           clickCount: true,
           conversionCount: true,
+          translations: {
+            where: { locale: 'ar' },
+            select: { title: true },
+            take: 1,
+          },
           placement: { select: { key: true, name: true } },
           campaign: { select: { id: true, name: true } },
         },
       }),
       prisma.campaignAttribution.findMany({
-        where: campaignId ? { campaignId } : undefined,
-        select: { revenue: true, currency: true },
+        where: whereAttributions,
+        select: { bannerId: true, revenue: true, currency: true },
       }),
       prisma.bannerAnalyticsEvent.groupBy({
         by: ['platform', 'locale'],
-        where: campaignId ? { campaignId } : undefined,
+        where: whereEvents,
+        _count: { id: true },
+      }),
+      prisma.bannerAnalyticsEvent.groupBy({
+        by: ['bannerId', 'eventType'],
+        where: whereEvents,
+        _count: { id: true },
+      }),
+      prisma.bannerAnalyticsEvent.findMany({
+        where: { ...whereEvents, eventType: 'IMPRESSION' },
+        select: { customerId: true, sessionId: true, anonymousId: true, ipAddress: true },
+      }),
+      prisma.bannerAnalyticsEvent.groupBy({
+        by: ['platform', 'deviceType'],
+        where: { ...whereEvents, eventType: 'IMPRESSION' },
         _count: { id: true },
       }),
     ]);
 
-    const totalImpressions = banners.reduce((sum, b) => sum + b.impressionCount, 0);
-    const totalClicks = banners.reduce((sum, b) => sum + b.clickCount, 0);
-    const totalConversions = banners.reduce((sum, b) => sum + b.conversionCount, 0);
+    const perBannerEvents = new Map<string, { impressions: number; clicks: number; conversions: number }>();
+    for (const row of eventCountsByBanner) {
+      const entry = perBannerEvents.get(row.bannerId) || { impressions: 0, clicks: 0, conversions: 0 };
+      const count = row._count.id;
+      if (row.eventType === 'IMPRESSION') entry.impressions += count;
+      else if (row.eventType === 'CLICK') entry.clicks += count;
+      else if (row.eventType === 'CONVERSION') entry.conversions += count;
+      perBannerEvents.set(row.bannerId, entry);
+    }
+
+    const useEventCounts = Boolean(since);
+    const totalImpressions = banners.reduce(
+      (sum, b) => sum + (useEventCounts ? (perBannerEvents.get(b.id)?.impressions ?? 0) : b.impressionCount),
+      0
+    );
+    const totalClicks = banners.reduce(
+      (sum, b) => sum + (useEventCounts ? (perBannerEvents.get(b.id)?.clicks ?? 0) : b.clickCount),
+      0
+    );
+    const totalConversions = useEventCounts
+      ? attributions.length
+      : banners.reduce((sum, b) => sum + b.conversionCount, 0);
+
+    const uniqueVisitors = new Set<string>();
+    let anonymousRowsWithoutKey = 0;
+    for (const row of uniqueEventRows) {
+      const key = row.customerId || row.sessionId || row.anonymousId || row.ipAddress;
+      if (key) {
+        uniqueVisitors.add(key);
+      } else {
+        anonymousRowsWithoutKey += 1;
+      }
+    }
+    const uniqueImpressions = uniqueVisitors.size + anonymousRowsWithoutKey;
+
+    let mobileCount = 0;
+    let tabletCount = 0;
+    let desktopCount = 0;
+    for (const row of deviceEventRows) {
+      const raw = `${row.deviceType || ''} ${row.platform || ''}`.toUpperCase();
+      const count = row._count.id;
+      if (raw.includes('TABLET') || raw.includes('IPAD')) {
+        tabletCount += count;
+      } else if (raw.includes('DESKTOP') || raw.includes('WEB') || raw.includes('WINDOWS') || raw.includes('MACOS') || raw.includes('LINUX')) {
+        desktopCount += count;
+      } else {
+        mobileCount += count;
+      }
+    }
+    const deviceTotal = mobileCount + tabletCount + desktopCount;
+    const devices = {
+      mobile: deviceTotal > 0 ? Math.round((mobileCount / deviceTotal) * 100) : 0,
+      tablet: deviceTotal > 0 ? Math.round((tabletCount / deviceTotal) * 100) : 0,
+      desktop: deviceTotal > 0 ? Math.round((desktopCount / deviceTotal) * 100) : 0,
+      mobileCount,
+      tabletCount,
+      desktopCount,
+      total: deviceTotal,
+    };
+
     const totalRevenue = TaxMath.toNumber(
       TaxMath.sumExact(attributions.map((a) => a.revenue))
     );
@@ -184,26 +304,61 @@ class BannerAnalyticsService {
     const conversionRate = totalClicks > 0 ? (totalConversions / totalClicks) * 100 : 0.0;
 
     // CTR by banner
-    const bannerBreakdown = banners.map((b) => ({
-      bannerId: b.id,
-      name: b.name,
-      campaignName: b.campaign?.name,
-      placementKey: b.placement?.key,
-      impressions: b.impressionCount,
-      clicks: b.clickCount,
-      conversions: b.conversionCount,
-      ctr: b.impressionCount > 0 ? Number(((b.clickCount / b.impressionCount) * 100).toFixed(2)) : 0.0,
-    }));
+    const bannerBreakdown = banners.map((b) => {
+      const ev = perBannerEvents.get(b.id);
+      const impressions = useEventCounts ? (ev?.impressions ?? 0) : b.impressionCount;
+      const clicks = useEventCounts ? (ev?.clicks ?? 0) : b.clickCount;
+      const conversions = useEventCounts ? (ev?.conversions ?? 0) : b.conversionCount;
+      const titleAr = b.translations?.[0]?.title || b.title || b.name;
+      return {
+        bannerId: b.id,
+        id: b.id,
+        name: b.name,
+        title: b.title || b.name,
+        titleAr,
+        imageUrl: b.mobileImageUrl || b.desktopImageUrl || null,
+        campaignName: b.campaign?.name,
+        placementKey: b.placement?.key,
+        impressions,
+        clicks,
+        conversions,
+        ctr: impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0.0,
+      };
+    });
+
+    const metrics = {
+      window: normalizedWindow,
+      attributionWindowDays,
+      impressions: totalImpressions,
+      uniqueImpressions,
+      clicks: totalClicks,
+      conversions: totalConversions,
+      ctr: Number(overallCtr.toFixed(2)),
+      conversionRate: Number(conversionRate.toFixed(2)),
+      revenue: totalRevenue,
+      devices,
+    };
 
     return {
+      window: normalizedWindow,
+      attributionWindowDays,
+      campaign: campaignInfo
+        ? {
+            ...campaignInfo,
+            banners: bannerBreakdown,
+          }
+        : undefined,
+      metrics,
       totalCampaigns,
       activeCampaigns,
       totalImpressions,
+      uniqueImpressions,
       totalClicks,
       totalConversions,
       overallCtr: Number(overallCtr.toFixed(2)),
       conversionRate: Number(conversionRate.toFixed(2)),
       totalRevenue,
+      devices,
       bannerBreakdown,
       platformBreakdown: recentEvents,
     };

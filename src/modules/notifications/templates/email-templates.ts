@@ -9,6 +9,10 @@
 
 export type EmailTemplateKey =
   | 'WELCOME'
+  | 'DAILY_CHECKIN'
+  | 'COINS_REWARD'
+  | 'LOGIN_SUCCESS'
+  | 'MEMBERSHIP_LEVEL'
   | 'EMAIL_VERIFICATION'
   | 'PASSWORD_RESET'
   | 'ORDER_CONFIRMATION'
@@ -91,6 +95,29 @@ export interface EmailTemplateData {
   ipAddress?: string;
   deviceInfo?: string;
   timestamp?: string;
+  location?: string;
+  loginMethod?: string;
+  tierCode?: string;
+  tierName?: string;
+  tierNameAr?: string;
+  tierNameEn?: string;
+  tierLevel?: number;
+  previousTierName?: string;
+  coinsMultiplier?: number | string;
+  benefits?: string[];
+  membershipStatus?: string;
+  validUntil?: string;
+  coins?: number;
+  coinsAmount?: number;
+  streak?: number;
+  longestStreak?: number;
+  dayIndex?: number;
+  coinsBalance?: number;
+  missionTitle?: string;
+  rewardTitle?: string;
+  rewardMessage?: string;
+  expiryDays?: number;
+  discountAmount?: number;
   supportTicketId?: string;
   actionUrl?: string;
   actionText?: string;
@@ -283,8 +310,27 @@ function renderStatusBanner(options: {
   );
 }
 
+function resolveStoreNameFromData(data: EmailTemplateData): string | undefined {
+  const direct = String(data.storeName || data.sellerName || '').trim();
+  if (direct) return direct;
+  if (Array.isArray(data.items) && data.items.length > 0) {
+    const names = Array.from(
+      new Set(
+        data.items
+          .map((item) => String(item.storeName || '').trim())
+          .filter(Boolean)
+      )
+    );
+    if (names.length > 0) {
+      return names.join('، ');
+    }
+  }
+  return undefined;
+}
+
 function renderSellerStrip(storeName: string | undefined, locale: LocaleCode): string {
-  if (!storeName) return '';
+  const cleanName = String(storeName || '').trim();
+  if (!cleanName) return '';
   const { isAr, align, dir, fontStack } = resolveLocaleStrings(locale);
   const label = isAr ? 'المتجر البائع' : 'Verified Seller Store';
   return wrapTableSpacer(
@@ -298,7 +344,7 @@ function renderSellerStrip(storeName: string | undefined, locale: LocaleCode): s
               </td>
               <td valign="middle" style="padding-${isAr ? 'right' : 'left'}: 8px; font-family: ${fontStack}; font-size: 13px; line-height: 20px; color: ${BRAND_COLORS.inkPrimary}; word-break: break-word;">
                 <span class="dm-muted" style="color: ${BRAND_COLORS.inkMuted};">${escapeHtml(label)}:</span>
-                <strong style="color: ${BRAND_COLORS.orangeDark};"> ${escapeHtml(storeName)}</strong>
+                <strong style="color: ${BRAND_COLORS.orangeDark};"> ${escapeHtml(cleanName)}</strong>
               </td>
             </tr>
           </table>
@@ -391,6 +437,7 @@ function renderProductCardsAndSummary(
                   <div class="dm-text" style="font-size: 14px; line-height: 20px; mso-line-height-rule: exactly; font-weight: 700; color: ${BRAND_COLORS.inkPrimary}; word-break: break-word; overflow-wrap: anywhere;">
                     ${escapeHtml(item.name)}
                   </div>
+                  ${item.storeName ? `<div style="font-size: 12px; line-height: 17px; color: ${BRAND_COLORS.orangeDark}; font-weight: 600; padding-top: 2px;">${isAr ? 'المتجر البائع:' : 'Store:'} ${escapeHtml(item.storeName)}</div>` : ''}
                   ${item.variant ? `<div class="dm-muted" style="font-size: 12px; line-height: 17px; color: ${BRAND_COLORS.inkMuted}; padding-top: 2px;">${escapeHtml(item.variant)}</div>` : ''}
                   <div class="dm-muted" style="font-size: 12px; line-height: 18px; color: ${BRAND_COLORS.inkMuted}; padding-top: 4px;">
                     ${isAr ? 'الكمية:' : 'Qty:'} <strong>${escapeHtml(item.quantity)}</strong> &times; ${wrapLtrToken(formatMoney(item.price, currency, locale))}
@@ -457,65 +504,47 @@ function renderProductCardsAndSummary(
 }
 
 /**
- * Bulletproof CTA Button: renders native VML <v:roundrect> for Outlook Windows Desktop Word engine
- * and inline-styled padded table button for Gmail, Apple Mail, Samsung Email, and mobile clients.
- */
-function renderBulletproofButton(
-  button: { text: string; url: string; color?: string },
-  locale: LocaleCode
-): string {
-  const { fontStack, msoFontStack } = resolveLocaleStrings(locale);
-  const ctaColor = button.color || BRAND_COLORS.orangePrimary;
-  const safeHref = sanitizeHref(button.url);
-  const safeLabel = escapeHtml(button.text);
-  const vmlWidth = Math.min(360, Math.max(220, button.text.trim().length * 10 + 56));
-
-  return wrapTableSpacer(
-    `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width: 100%; border-collapse: collapse;">
-      <tr>
-        <td align="center" style="padding: 8px 0;">
-          <!--[if mso]>
-          <v:roundrect xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w="urn:schemas-microsoft-com:office:word" href="${safeHref}" style="height:46px;v-text-anchor:middle;width:${vmlWidth}px;" arcsize="18%" strokecolor="${ctaColor}" fillcolor="${ctaColor}">
-            <w:anchorlock/>
-            <center style="color:#FFFFFF;font-family:${msoFontStack};font-size:15px;font-weight:bold;">
-              ${safeLabel}
-            </center>
-          </v:roundrect>
-          <![endif]-->
-          <!--[if !mso]><!-->
-          <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin: 0 auto; border-collapse: collapse;">
-            <tr>
-              <td align="center" bgcolor="${ctaColor}" style="background-color: ${ctaColor}; border-radius: 10px;">
-                <a href="${safeHref}" target="_blank" style="display: inline-block; padding: 13px 28px; font-family: ${fontStack}; font-size: 15px; line-height: 20px; font-weight: 700; color: #FFFFFF; text-decoration: none; border-radius: 10px; border: 1px solid ${ctaColor}; mso-hide: all;">
-                  ${safeLabel}
-                </a>
-              </td>
-            </tr>
-          </table>
-          <!--<![endif]-->
-        </td>
-      </tr>
-    </table>`,
-    8
-  );
-}
-
-/**
  * Renders an OTP / Voucher highlight box safe on narrow 320px-360px Android/Samsung/iPhone viewports.
+ * Includes optional Copy button for verification & password reset codes.
  */
 function renderCodeBox(
   code: string,
   subtitle: string | undefined,
-  fontColor: string
+  fontColor: string,
+  options?: { includeCopyButton?: boolean; locale?: LocaleCode }
 ): string {
+  const locale = options?.locale || 'ar';
+  const { isAr, fontStack } = resolveLocaleStrings(locale);
+  const safeCode = escapeHtml(code);
+  const copyLabel = isAr ? 'نسخ الرمز' : 'Copy Code';
+  const copiedLabel = isAr ? '✓ تم النسخ' : '✓ Copied';
+  const copyHint = isAr ? 'اضغط على الرمز أو زر النسخ لنسخه فوراً' : 'Tap the code or button below to copy';
+
+  const copyButtonHtml = options?.includeCopyButton
+    ? `
+      <table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin: 12px auto 0 auto; border-collapse: collapse;">
+        <tr>
+          <td align="center" bgcolor="${BRAND_COLORS.orangePrimary}" style="background-color: ${BRAND_COLORS.orangePrimary}; border-radius: 8px;">
+            <button type="button" onclick="if(navigator.clipboard){navigator.clipboard.writeText('${safeCode}');this.innerText='${copiedLabel}';}" style="display: inline-block; background-color: ${BRAND_COLORS.orangePrimary}; color: #FFFFFF; border: 1px solid ${BRAND_COLORS.orangePrimary}; border-radius: 8px; padding: 8px 20px; font-family: ${fontStack}; font-size: 13px; line-height: 18px; font-weight: 700; cursor: pointer; margin: 0;">
+              &#128203; ${copyLabel}
+            </button>
+          </td>
+        </tr>
+      </table>
+      <div class="dm-muted" style="font-family: ${fontStack}; font-size: 11px; line-height: 16px; color: ${BRAND_COLORS.inkMuted}; padding-top: 6px;">
+        ${escapeHtml(copyHint)}
+      </div>`
+    : '';
+
   return wrapTableSpacer(
     `<table role="presentation" class="dm-orange-box" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${BRAND_COLORS.orangeSurface}" style="width: 100%; background-color: ${BRAND_COLORS.orangeSurface}; border: 2px dashed ${BRAND_COLORS.orangePrimary}; border-radius: 12px; border-collapse: separate;">
       <tr>
         <td align="center" style="padding: 18px 12px;">
-          ${subtitle ? `<div style="font-size: 12px; line-height: 17px; color: ${BRAND_COLORS.orangeDark}; font-weight: 700; padding-bottom: 6px;">${escapeHtml(subtitle)}</div>` : ''}
-          <div dir="ltr" class="code-text" style="direction: ltr; unicode-bidi: isolate; font-family: 'Courier New', Courier, monospace; font-size: 28px; line-height: 36px; mso-line-height-rule: exactly; font-weight: 800; letter-spacing: 5px; color: ${fontColor}; word-break: break-all;">
-            ${escapeHtml(code)}
+          ${subtitle ? `<div style="font-family: ${fontStack}; font-size: 12px; line-height: 17px; color: ${BRAND_COLORS.orangeDark}; font-weight: 700; padding-bottom: 6px;">${escapeHtml(subtitle)}</div>` : ''}
+          <div dir="ltr" class="code-text" style="direction: ltr; unicode-bidi: isolate; font-family: 'Courier New', Courier, monospace; font-size: 28px; line-height: 36px; mso-line-height-rule: exactly; font-weight: 800; letter-spacing: 5px; color: ${fontColor}; word-break: break-all; user-select: all; -webkit-user-select: all; -moz-user-select: all; -ms-user-select: all; cursor: pointer;">
+            ${safeCode}
           </div>
+          ${copyButtonHtml}
         </td>
       </tr>
     </table>`,
@@ -536,7 +565,6 @@ function wrapEmailLayout(options: {
   badgeFg?: string;
   headerAccentColor?: string;
   contentHtml: string;
-  actionButton?: { text: string; url: string; color?: string };
   footerNote?: string;
 }): string {
   const s = resolveLocaleStrings(options.locale);
@@ -675,7 +703,6 @@ function wrapEmailLayout(options: {
                 ${escapeHtml(options.title)}
               </h1>
               ${options.contentHtml}
-              ${options.actionButton ? renderBulletproofButton(options.actionButton, options.locale) : ''}
             </td>
           </tr>
           <!-- Footer -->
@@ -707,7 +734,7 @@ function wrapEmailLayout(options: {
 }
 
 /**
- * 14 Centralized, Shopee-Inspired Localized Email Templates
+ * 16 Centralized, Shopee-Inspired Localized Email Templates
  */
 export const EmailTemplates: Record<
   EmailTemplateKey,
@@ -718,7 +745,6 @@ export const EmailTemplates: Record<
     const isAr = locale === 'ar';
     const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
     const subject = isAr ? 'أهلاً بك في منصة سوقناا!' : 'Welcome to SOUQNAA Marketplace!';
-    const actionUrl = data.actionUrl || 'https://souqnaa.com/home';
     const { fontStack } = resolveLocaleStrings(locale);
 
     const contentHtml = `
@@ -741,8 +767,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `أهلاً بك ${name} في سوقناا!\nاستكشف أفضل العروض والمتاجر الآن: ${actionUrl}`
-      : `Welcome ${name} to SOUQNAA!\nExplore top stores and flash deals: ${actionUrl}`;
+      ? `أهلاً بك ${name} في سوقناا!\nاستكشف أفضل العروض والمتاجر الآن.`
+      : `Welcome ${name} to SOUQNAA!\nExplore top stores and flash deals.`;
 
     return {
       subject,
@@ -752,7 +778,292 @@ export const EmailTemplates: Record<
         preheader: subject,
         badge: isAr ? 'عضو جديد' : 'NEW MEMBER',
         contentHtml,
-        actionButton: { text: isAr ? 'ابدأ التسوق الآن' : 'Start Shopping Now', url: actionUrl },
+      }),
+      text,
+    };
+  },
+
+  // 1a. Daily Check-in Coins Collection Template ("تسجيل دخول ناجح! 🌟")
+  DAILY_CHECKIN: (locale, data) => {
+    const isAr = locale === 'ar';
+    const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
+    const coins = Number(data.coins ?? data.coinsAmount ?? 0);
+    const streak = Number(data.streak ?? 1);
+    const dayIndex = data.dayIndex !== undefined ? Number(data.dayIndex) : undefined;
+    const longestStreak = data.longestStreak !== undefined ? Number(data.longestStreak) : undefined;
+    const coinsBalance = data.coinsBalance !== undefined ? Number(data.coinsBalance) : undefined;
+    const streakUnitAr = streak === 1 ? 'يوم' : streak >= 2 && streak <= 10 ? 'أيام' : 'يوماً';
+    const streakUnitEn = streak === 1 ? 'Day' : 'Days';
+    const subject = isAr
+      ? `تسجيل دخول ناجح! 🌟 حصلت على ${coins} عملة سوقناا`
+      : `Daily Check-in Claimed! 🌟 You Earned ${coins} SOUQNAA Coins`;
+    const { fontStack } = resolveLocaleStrings(locale);
+
+    const contentHtml = `
+      <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 12px 0;">
+        ${
+          isAr
+            ? `مرحباً <strong>${escapeHtml(name)}</strong>، تسجيل دخول ناجح! حصلت على <strong>${escapeHtml(coins)} عملة</strong> اليوم في برنامج مكافآت <strong>سوقناا</strong>.`
+            : `Hello <strong>${escapeHtml(name)}</strong>, daily check-in claimed! You earned <strong>${escapeHtml(coins)} coins</strong> today in <strong>SOUQNAA Rewards</strong>.`
+        }
+      </p>
+      ${renderStatusBanner({
+        locale,
+        accentColor: BRAND_COLORS.goldAccent,
+        bgColor: BRAND_COLORS.goldSurface,
+        title: isAr ? `تمت إضافة +${coins} عملة إلى رصيدك` : `+${coins} Coins Added to Your Balance`,
+        subtitle: isAr
+          ? `واصل سلسلة تسجيل الدخول اليومي (${streak} ${streakUnitAr}) لجمع عملات ومكافآت أكبر!`
+          : `Keep your daily check-in streak going (${streak} ${streakUnitEn}) to collect even bigger rewards!`,
+      })}
+      ${renderKeyValueTable(
+        [
+          { label: isAr ? 'العملات المكتسبة اليوم' : 'Coins Collected Today', value: `+${coins} ${isAr ? 'عملة' : 'Coins'}`, highlight: true },
+          { label: isAr ? 'سلسلة تسجيل الدخول' : 'Current Streak', value: `${streak} ${isAr ? streakUnitAr : streakUnitEn}`, highlight: true },
+          ...(dayIndex !== undefined ? [{ label: isAr ? 'اليوم في الجدول' : 'Check-in Schedule Day', value: isAr ? `اليوم ${dayIndex} من 7` : `Day ${dayIndex} of 7` }] : []),
+          ...(longestStreak !== undefined ? [{ label: isAr ? 'أطول سلسلة مسجلة' : 'Longest Streak', value: `${longestStreak} ${isAr ? (longestStreak <= 10 ? 'أيام' : 'يوماً') : 'Days'}` }] : []),
+          ...(coinsBalance !== undefined ? [{ label: isAr ? 'إجمالي رصيد العملات' : 'Total Coins Balance', value: `${coinsBalance} ${isAr ? 'عملة' : 'Coins'}` }] : []),
+        ],
+        locale,
+        BRAND_COLORS.orangePrimary
+      )}
+    `;
+
+    const text = isAr
+      ? `تسجيل دخول ناجح! 🌟\nحصلت على ${coins} عملة اليوم! واصل سلسلة تسجيل الدخول (${streak} ${streakUnitAr}).${coinsBalance !== undefined ? `\nرصيدك الحالي: ${coinsBalance} عملة` : ''}`
+      : `Daily Check-in Claimed! 🌟\nYou claimed ${coins} coins today! Current streak: ${streak} ${streakUnitEn}.${coinsBalance !== undefined ? `\nCurrent balance: ${coinsBalance} coins` : ''}`;
+
+    return {
+      subject,
+      html: wrapEmailLayout({
+        locale,
+        title: isAr ? 'تسجيل دخول ناجح! 🌟' : 'Daily Check-in Claimed! 🌟',
+        preheader: subject,
+        badge: isAr ? 'جمع العملات اليومي' : 'DAILY COINS CHECK-IN',
+        badgeBg: BRAND_COLORS.goldSurface,
+        badgeFg: BRAND_COLORS.orangeDark,
+        contentHtml,
+      }),
+      text,
+    };
+  },
+
+  // 1b. Coins & Rewards Activity Template (Earned, Missions, Referrals, Redeemed, Expiring)
+  COINS_REWARD: (locale, data) => {
+    const isAr = locale === 'ar';
+    const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
+    const coins = Number(data.coins ?? data.coinsAmount ?? 0);
+    const title = data.rewardTitle || data.title || (isAr ? 'تحديث عملات سوقناا 🪙' : 'SOUQNAA Coins Update 🪙');
+    const message =
+      data.rewardMessage ||
+      data.body ||
+      (isAr
+        ? `تم تحديث رصيد عملاتك في برنامج مكافآت سوقناا بمقدار ${coins} عملة.`
+        : `Your SOUQNAA Rewards coin balance has been updated by ${coins} coins.`);
+    const currency = data.currency || (isAr ? 'ر.ي' : 'YER');
+    const subject = `${title} — ${isAr ? 'سوقناا' : 'SOUQNAA'}`;
+    const { fontStack } = resolveLocaleStrings(locale);
+
+    const contentHtml = `
+      <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 12px 0;">
+        ${isAr ? `مرحباً <strong>${escapeHtml(name)}</strong>،` : `Hello <strong>${escapeHtml(name)}</strong>,`}
+      </p>
+      ${renderStatusBanner({
+        locale,
+        accentColor: BRAND_COLORS.goldAccent,
+        bgColor: BRAND_COLORS.goldSurface,
+        title,
+        subtitle: message,
+      })}
+      ${renderKeyValueTable(
+        [
+          ...(coins > 0 ? [{ label: isAr ? 'عدد العملات' : 'Coins Amount', value: `${coins} ${isAr ? 'عملة' : 'Coins'}`, highlight: true }] : []),
+          ...(data.missionTitle ? [{ label: isAr ? 'المهمة' : 'Mission', value: data.missionTitle }] : []),
+          ...(data.orderNumber ? [{ label: isAr ? 'رقم الطلب' : 'Order Number', value: `#${data.orderNumber}` }] : []),
+          ...(data.discountAmount !== undefined ? [{ label: isAr ? 'قيمة الخصم' : 'Discount Applied', value: formatMoney(data.discountAmount, currency, locale) }] : []),
+          ...(data.expiryDays !== undefined ? [{ label: isAr ? 'المدة المتبقية' : 'Days Remaining', value: `${data.expiryDays} ${isAr ? 'أيام' : 'Days'}` }] : []),
+          ...(data.coinsBalance !== undefined ? [{ label: isAr ? 'رصيد العملات الحالي' : 'Current Coins Balance', value: `${data.coinsBalance} ${isAr ? 'عملة' : 'Coins'}` }] : []),
+        ],
+        locale,
+        BRAND_COLORS.orangePrimary
+      )}
+    `;
+
+    const text = `${title}\n${message}`;
+
+    return {
+      subject,
+      html: wrapEmailLayout({
+        locale,
+        title,
+        preheader: message,
+        badge: isAr ? 'عملات ومكافآت سوقناا' : 'SOUQNAA COINS',
+        badgeBg: BRAND_COLORS.goldSurface,
+        badgeFg: BRAND_COLORS.orangeDark,
+        contentHtml,
+      }),
+      text,
+    };
+  },
+
+  // 1c. Login Success Template
+  LOGIN_SUCCESS: (locale, data) => {
+    const isAr = locale === 'ar';
+    const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
+    const subject = isAr ? 'تسجيل دخول ناجح! 🌟 — سوقناا' : 'Successful Login! 🌟 — SOUQNAA';
+    const loginTime = data.timestamp || new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    const { fontStack } = resolveLocaleStrings(locale);
+
+    const contentHtml = `
+      <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 12px 0;">
+        ${
+          isAr
+            ? `مرحباً <strong>${escapeHtml(name)}</strong>، تم تسجيل الدخول إلى حسابك في <strong>سوقناا</strong> بنجاح!`
+            : `Hello <strong>${escapeHtml(name)}</strong>, you have successfully signed in to your <strong>SOUQNAA</strong> account!`
+        }
+      </p>
+      ${renderStatusBanner({
+        locale,
+        accentColor: BRAND_COLORS.tealSecondary,
+        bgColor: BRAND_COLORS.tealSurface,
+        darkClass: 'dm-teal-box',
+        title: isAr ? 'تسجيل دخول ناجح! 🌟' : 'Successful Login! 🌟',
+        subtitle: isAr
+          ? 'تم التحقق من الجلسة وتأمين دخولك بنجاح. نتمنى لك تجربة تسوق رائعة!'
+          : 'Your sign-in session was verified and secured. Enjoy shopping on SOUQNAA!',
+      })}
+      ${renderKeyValueTable(
+        [
+          { label: isAr ? 'الحساب' : 'Account', value: data.email || '' },
+          { label: isAr ? 'طريقة الدخول' : 'Login Method', value: data.loginMethod || (isAr ? 'البريد الإلكتروني وكلمة المرور' : 'Email & Password') },
+          { label: isAr ? 'تاريخ ووقت الدخول' : 'Login Time', value: loginTime },
+          { label: isAr ? 'الجهاز / المتصفح' : 'Device / Browser', value: data.deviceInfo || '' },
+          { label: isAr ? 'عنوان IP' : 'IP Address', value: data.ipAddress || '', monospace: true },
+          { label: isAr ? 'الموقع' : 'Location', value: data.location || '' },
+        ],
+        locale,
+        BRAND_COLORS.tealSecondary
+      )}
+      <p class="dm-muted" style="font-family: ${fontStack}; font-size: 12px; color: ${BRAND_COLORS.inkMuted}; line-height: 19px; mso-line-height-rule: exactly; margin: 10px 0 0 0;">
+        ${
+          isAr
+            ? 'إذا لم تكن أنت من قام بتسجيل الدخول، يرجى تغيير كلمة المرور فوراً ومراجعة إعدادات أمان حسابك.'
+            : 'If you did not perform this login, please change your password immediately and review your account security.'
+        }
+      </p>
+    `;
+
+    const text = isAr
+      ? `تسجيل دخول ناجح! 🌟\nمرحباً ${name}، تم تسجيل الدخول إلى حسابك في سوقناا بنجاح.\nالوقت: ${loginTime}${data.deviceInfo ? `\nالجهاز: ${data.deviceInfo}` : ''}${data.ipAddress ? `\nIP: ${data.ipAddress}` : ''}`
+      : `Successful Login! 🌟\nHello ${name}, you signed in to your SOUQNAA account.\nTime: ${loginTime}${data.deviceInfo ? `\nDevice: ${data.deviceInfo}` : ''}${data.ipAddress ? `\nIP: ${data.ipAddress}` : ''}`;
+
+    return {
+      subject,
+      html: wrapEmailLayout({
+        locale,
+        title: isAr ? 'تسجيل دخول ناجح! 🌟' : 'Successful Login! 🌟',
+        preheader: subject,
+        badge: isAr ? 'تم تسجيل الدخول' : 'LOGIN SUCCESS',
+        badgeBg: BRAND_COLORS.tealSurface,
+        badgeFg: BRAND_COLORS.tealSecondary,
+        contentHtml,
+      }),
+      text,
+    };
+  },
+
+  // 1c. Membership Level & Tier Upgrade Template
+  MEMBERSHIP_LEVEL: (locale, data) => {
+    const isAr = locale === 'ar';
+    const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
+    const tierDisplay =
+      (isAr ? data.tierNameAr : data.tierNameEn) ||
+      data.tierName ||
+      data.tierCode ||
+      (isAr ? 'عضوية مميزة' : 'Premium Tier');
+    const previousTier = data.previousTierName || '';
+    const benefits = Array.isArray(data.benefits) ? data.benefits.filter((b) => String(b || '').trim()) : [];
+    const multiplierText =
+      data.coinsMultiplier !== undefined && data.coinsMultiplier !== ''
+        ? `${data.coinsMultiplier}x`
+        : '';
+    const subject = isAr
+      ? `تهانينا! مستوى عضويتك الآن: ${tierDisplay} 🌟 — سوقناا`
+      : `Congratulations! Your Membership Level Is Now ${tierDisplay} 🌟 — SOUQNAA`;
+    const { align, dir, fontStack } = resolveLocaleStrings(locale);
+
+    const benefitsHtml =
+      benefits.length > 0
+        ? wrapTableSpacer(
+            `<table role="presentation" class="dm-card" dir="${dir}" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${BRAND_COLORS.cardBg}" style="width: 100%; background-color: ${BRAND_COLORS.cardBg}; border: 1px solid ${BRAND_COLORS.orangeBorder}; border-radius: 12px; border-collapse: separate;">
+              <tr>
+                <td class="dm-orange-box" bgcolor="${BRAND_COLORS.orangeSurface}" align="${align}" style="background-color: ${BRAND_COLORS.orangeSurface}; padding: 10px 16px; border-bottom: 1px solid ${BRAND_COLORS.orangeBorder}; font-family: ${fontStack}; font-size: 13px; line-height: 18px; font-weight: 700; color: ${BRAND_COLORS.orangeDark}; border-radius: 11px 11px 0 0;">
+                  ${isAr ? 'مزايا مستوى عضويتك الحصرية' : 'Your Exclusive Membership Perks'}
+                </td>
+              </tr>
+              <tr>
+                <td align="${align}" style="padding: 12px 16px; font-family: ${fontStack}; font-size: 13px; line-height: 22px; color: ${BRAND_COLORS.inkPrimary};">
+                  ${benefits
+                    .map(
+                      (perk) =>
+                        `<div class="dm-text" style="padding: 3px 0; color: ${BRAND_COLORS.inkPrimary};">&#10003;&nbsp; ${escapeHtml(perk)}</div>`
+                    )
+                    .join('')}
+                </td>
+              </tr>
+            </table>`,
+            8
+          )
+        : '';
+
+    const contentHtml = `
+      <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 12px 0;">
+        ${
+          isAr
+            ? `تهانينا <strong>${escapeHtml(name)}</strong>! يسعدنا إعلامك بتحديث مستوى عضويتك في برنامج ولاء <strong>سوقناا</strong> إلى فئة <strong>${escapeHtml(tierDisplay)}</strong>.`
+            : `Congratulations <strong>${escapeHtml(name)}</strong>! Your <strong>SOUQNAA</strong> loyalty membership level is now <strong>${escapeHtml(tierDisplay)}</strong>.`
+        }
+      </p>
+      ${renderStatusBanner({
+        locale,
+        accentColor: BRAND_COLORS.goldAccent,
+        bgColor: BRAND_COLORS.goldSurface,
+        title: isAr ? `مستوى العضوية الحالي: ${tierDisplay}` : `Current Membership Tier: ${tierDisplay}`,
+        subtitle:
+          data.promotionDescription ||
+          (isAr
+            ? 'تم تفعيل جميع المزايا والمكافآت المخصصة لهذه الفئة في حسابك تلقائياً.'
+            : 'All exclusive perks and rewards for this tier are now active on your account.'),
+      })}
+      ${renderKeyValueTable(
+        [
+          { label: isAr ? 'فئة العضوية' : 'Membership Tier', value: tierDisplay, highlight: true },
+          ...(previousTier ? [{ label: isAr ? 'الفئة السابقة' : 'Previous Tier', value: previousTier }] : []),
+          ...(data.tierLevel !== undefined ? [{ label: isAr ? 'المستوى' : 'Tier Level', value: String(data.tierLevel) }] : []),
+          ...(multiplierText ? [{ label: isAr ? 'مضاعف نقاط سوقناا' : 'Coins Multiplier', value: multiplierText, highlight: true }] : []),
+          ...(data.membershipStatus ? [{ label: isAr ? 'الحالة' : 'Status', value: data.membershipStatus }] : []),
+          ...(data.validUntil ? [{ label: isAr ? 'سارية حتى' : 'Valid Until', value: data.validUntil }] : []),
+        ],
+        locale,
+        BRAND_COLORS.orangePrimary
+      )}
+      ${benefitsHtml}
+    `;
+
+    const text = isAr
+      ? `تهانينا ${name}! تم تحديث مستوى عضويتك في سوقناا إلى: ${tierDisplay}.${benefits.length ? `\nالمزايا:\n- ${benefits.join('\n- ')}` : ''}`
+      : `Congratulations ${name}! Your SOUQNAA membership level is now: ${tierDisplay}.${benefits.length ? `\nBenefits:\n- ${benefits.join('\n- ')}` : ''}`;
+
+    return {
+      subject,
+      html: wrapEmailLayout({
+        locale,
+        title: isAr ? `ترقية مستوى العضوية: ${tierDisplay}` : `Membership Level: ${tierDisplay}`,
+        preheader: subject,
+        badge: isAr ? 'عضوية مميزة' : 'MEMBERSHIP TIER',
+        badgeBg: BRAND_COLORS.goldSurface,
+        badgeFg: BRAND_COLORS.orangeDark,
+        contentHtml,
       }),
       text,
     };
@@ -777,7 +1088,6 @@ export const EmailTemplates: Record<
           : expiryMinutes <= 10
             ? `${expiryMinutes} دقائق`
             : `${expiryMinutes} دقيقة`;
-    const verificationUrl = data.verificationUrl || data.actionUrl;
     const subject = isAr ? `رمز التحقق من سوقناا: ${otp}` : `Your SOUQNAA Verification Code: ${otp}`;
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -785,11 +1095,11 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 12px 0;">
         ${
           isAr
-            ? 'لإتمام التحقق من بريدك الإلكتروني وتأمين حسابك في سوقناا، يرجى إدخال رمز التحقق التالي:'
-            : 'To verify your email address and secure your SOUQNAA account, please enter the one-time verification code below:'
+            ? 'لإتمام التحقق من بريدك الإلكتروني وتأمين حسابك في سوقناا، يرجى نسخ وإدخال رمز التحقق التالي:'
+            : 'To verify your email address and secure your SOUQNAA account, please copy and enter the one-time verification code below:'
         }
       </p>
-      ${renderCodeBox(otp, isAr ? 'رمز التحقق السري' : 'ONE-TIME VERIFICATION CODE', BRAND_COLORS.orangeDark)}
+      ${renderCodeBox(otp, isAr ? 'رمز التحقق السري' : 'ONE-TIME VERIFICATION CODE', BRAND_COLORS.orangeDark, { includeCopyButton: true, locale })}
       ${renderStatusBanner({
         locale,
         accentColor: BRAND_COLORS.tealSecondary,
@@ -816,9 +1126,6 @@ export const EmailTemplates: Record<
         badgeBg: BRAND_COLORS.tealSurface,
         badgeFg: BRAND_COLORS.tealSecondary,
         contentHtml,
-        actionButton: verificationUrl
-          ? { text: isAr ? 'تأكيد الحساب مباشرة' : 'Verify Account Now', url: verificationUrl, color: BRAND_COLORS.tealSecondary }
-          : undefined,
       }),
       text,
     };
@@ -840,7 +1147,6 @@ export const EmailTemplates: Record<
           : expiryMinutes <= 10
             ? `${expiryMinutes} دقائق`
             : `${expiryMinutes} دقيقة`;
-    const resetUrl = data.resetUrl || data.actionUrl || 'https://souqnaa.com/reset-password';
     const subject = isAr ? 'إعادة تعيين كلمة المرور — سوقناا' : 'Password Reset Request — SOUQNAA';
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -848,11 +1154,11 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 12px 0;">
         ${
           isAr
-            ? 'تلقينا طلباً لإعادة تعيين كلمة المرور الخاصة بحسابك في سوقناا. استخدم الرمز أو الرابط أدناه للمتابعة:'
-            : 'We received a request to reset the password for your SOUQNAA account. Use the verification code or button below to continue:'
+            ? 'تلقينا طلباً لإعادة تعيين كلمة المرور الخاصة بحسابك في سوقناا. انسخ رمز الاستعادة أدناه للمتابعة:'
+            : 'We received a request to reset the password for your SOUQNAA account. Copy the verification code below to continue:'
         }
       </p>
-      ${otp ? renderCodeBox(otp, isAr ? `رمز استعادة كلمة المرور (صالح لمدة ${arExpiryLabel})` : `RESET CODE (VALID FOR ${expiryMinutes} MINUTES)`, BRAND_COLORS.orangeDark) : ''}
+      ${otp ? renderCodeBox(otp, isAr ? `رمز استعادة كلمة المرور (صالح لمدة ${arExpiryLabel})` : `RESET CODE (VALID FOR ${expiryMinutes} MINUTES)`, BRAND_COLORS.orangeDark, { includeCopyButton: true, locale }) : ''}
       ${renderStatusBanner({
         locale,
         accentColor: BRAND_COLORS.goldAccent,
@@ -865,8 +1171,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `طلب إعادة تعيين كلمة المرور في سوقناا.\n${otp ? `الرمز: ${otp} (صالح لمدة ${arExpiryLabel})\n` : ''}الرابط: ${resetUrl}`
-      : `SOUQNAA Password Reset Request.\n${otp ? `Code: ${otp} (valid for ${expiryMinutes} minutes)\n` : ''}Link: ${resetUrl}`;
+      ? `طلب إعادة تعيين كلمة المرور في سوقناا.\n${otp ? `الرمز: ${otp} (صالح لمدة ${arExpiryLabel})` : ''}`
+      : `SOUQNAA Password Reset Request.\n${otp ? `Code: ${otp} (valid for ${expiryMinutes} minutes)` : ''}`;
 
     return {
       subject,
@@ -876,7 +1182,6 @@ export const EmailTemplates: Record<
         preheader: subject,
         badge: isAr ? 'أمان الحساب' : 'ACCOUNT RECOVERY',
         contentHtml,
-        actionButton: { text: isAr ? 'إعادة تعيين كلمة المرور' : 'Reset Password', url: resetUrl },
       }),
       text,
     };
@@ -887,7 +1192,7 @@ export const EmailTemplates: Record<
     const isAr = locale === 'ar';
     const orderNumber = data.orderNumber || data.orderId || 'SQ-9001';
     const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
-    const actionUrl = data.actionUrl || `https://souqnaa.com/orders/${data.orderId || ''}`;
+    const storeName = resolveStoreNameFromData(data);
     const subject = isAr ? `تم استلام طلبك #${orderNumber} في سوقناا!` : `Order #${orderNumber} Confirmed — SOUQNAA`;
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -900,10 +1205,11 @@ export const EmailTemplates: Record<
         }
       </p>
       ${renderDeliveryTimeline(data.deliveryStep || 2, locale)}
-      ${renderSellerStrip(data.storeName, locale)}
+      ${renderSellerStrip(storeName, locale)}
       ${renderKeyValueTable(
         [
           { label: isAr ? 'رقم الطلب' : 'Order Number', value: `#${orderNumber}`, highlight: true },
+          ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
           { label: isAr ? 'وسيلة الدفع' : 'Payment Method', value: data.paymentMethod || (isAr ? 'الدفع عند الاستلام (COD)' : 'Cash on Delivery (COD)') },
           { label: isAr ? 'عنوان التوصيل' : 'Shipping Address', value: data.shippingAddress || '' },
           { label: isAr ? 'التسليم المتوقع' : 'Estimated Delivery', value: data.estimatedDelivery || '' },
@@ -914,8 +1220,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `تم تأكيد طلبك #${orderNumber} في سوقناا.\nالمجموع: ${data.totalAmount ?? 0} ${data.currency || 'SAR'}\nتفاصيل الطلب: ${actionUrl}`
-      : `Your SOUQNAA order #${orderNumber} is confirmed.\nTotal: ${data.totalAmount ?? 0} ${data.currency || 'SAR'}\nTrack: ${actionUrl}`;
+      ? `تم تأكيد طلبك #${orderNumber} في سوقناا.${storeName ? `\nالمتجر البائع: ${storeName}` : ''}\nالمجموع: ${data.totalAmount ?? 0} ${data.currency || 'SAR'}`
+      : `Your SOUQNAA order #${orderNumber} is confirmed.${storeName ? `\nStore: ${storeName}` : ''}\nTotal: ${data.totalAmount ?? 0} ${data.currency || 'SAR'}`;
 
     return {
       subject,
@@ -925,7 +1231,6 @@ export const EmailTemplates: Record<
         preheader: subject,
         badge: isAr ? 'تم تأكيد الطلب' : 'ORDER CONFIRMED',
         contentHtml,
-        actionButton: { text: isAr ? 'تتبع حالة الطلب' : 'Track Your Order', url: actionUrl },
       }),
       text,
     };
@@ -937,6 +1242,7 @@ export const EmailTemplates: Record<
     const currency = data.currency || 'SAR';
     const txId = data.transactionId || 'TXN-884120';
     const orderNum = data.orderNumber || 'SQ-9001';
+    const storeName = resolveStoreNameFromData(data);
     const subject = isAr ? `إيصال دفع مؤكد للطلب #${orderNum} — سوقناا` : `Payment Receipt for Order #${orderNum} — SOUQNAA`;
     const isCod = /cod|cash/i.test(String(data.paymentMethod || ''));
     const { fontStack } = resolveLocaleStrings(locale);
@@ -949,6 +1255,7 @@ export const EmailTemplates: Record<
             : `Your ${isCod ? 'Cash on Delivery (COD) collection' : 'payment transaction'} for order <strong>#${escapeHtml(orderNum)}</strong> has been recorded.`
         }
       </p>
+      ${renderSellerStrip(storeName, locale)}
       ${renderStatusBanner({
         locale,
         accentColor: BRAND_COLORS.tealSecondary,
@@ -961,6 +1268,7 @@ export const EmailTemplates: Record<
         [
           { label: isAr ? 'رقم المعاملة' : 'Transaction ID', value: txId, monospace: true },
           { label: isAr ? 'رقم الطلب' : 'Order Number', value: `#${orderNum}`, highlight: true },
+          ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
           { label: isAr ? 'طريقة الدفع' : 'Payment Method', value: data.paymentMethod || (isAr ? 'بطاقة بنكية' : 'Card / Wallet') },
           { label: isAr ? 'تاريخ العملية' : 'Paid At', value: data.paidAt || new Date().toISOString().slice(0, 16).replace('T', ' ') },
           ...(data.walletBalance !== undefined
@@ -973,8 +1281,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `إيصال دفع سوقناا\nرقم المعاملة: ${txId}\nرقم الطلب: #${orderNum}\nالمبلغ: ${data.totalAmount ?? 0} ${currency}`
-      : `SOUQNAA Payment Receipt\nTx: ${txId}\nOrder: #${orderNum}\nAmount: ${data.totalAmount ?? 0} ${currency}`;
+      ? `إيصال دفع سوقناا\nرقم المعاملة: ${txId}\nرقم الطلب: #${orderNum}${storeName ? `\nالمتجر البائع: ${storeName}` : ''}\nالمبلغ: ${data.totalAmount ?? 0} ${currency}`
+      : `SOUQNAA Payment Receipt\nTx: ${txId}\nOrder: #${orderNum}${storeName ? `\nStore: ${storeName}` : ''}\nAmount: ${data.totalAmount ?? 0} ${currency}`;
 
     return {
       subject,
@@ -986,11 +1294,6 @@ export const EmailTemplates: Record<
         badgeBg: BRAND_COLORS.tealSurface,
         badgeFg: BRAND_COLORS.tealSecondary,
         contentHtml,
-        actionButton: {
-          text: isAr ? 'عرض تفاصيل الفاتورة' : 'View Receipt Details',
-          url: data.actionUrl || 'https://souqnaa.com/orders',
-          color: BRAND_COLORS.tealSecondary,
-        },
       }),
       text,
     };
@@ -1001,6 +1304,7 @@ export const EmailTemplates: Record<
     const isAr = locale === 'ar';
     const invoiceNum = data.invoiceNumber || 'INV-2026-0041';
     const orderNum = data.orderNumber || 'SQ-9001';
+    const storeName = resolveStoreNameFromData(data);
     const subject = isAr ? `الفاتورة الضريبية #${invoiceNum} — سوقناا` : `Tax Invoice #${invoiceNum} — SOUQNAA`;
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -1012,11 +1316,12 @@ export const EmailTemplates: Record<
             : `Please find below your official invoice summary <strong>#${escapeHtml(invoiceNum)}</strong> for order <strong>#${escapeHtml(orderNum)}</strong>.`
         }
       </p>
-      ${renderSellerStrip(data.storeName || 'SOUQNAA Marketplace', locale)}
+      ${renderSellerStrip(storeName, locale)}
       ${renderKeyValueTable(
         [
           { label: isAr ? 'رقم الفاتورة' : 'Invoice Number', value: `#${invoiceNum}`, highlight: true },
           { label: isAr ? 'رقم الطلب' : 'Order Reference', value: `#${orderNum}` },
+          ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
           { label: isAr ? 'اسم العميل' : 'Billed To', value: data.name || (isAr ? 'عميل سوقناا' : 'Customer') },
         ],
         locale
@@ -1025,8 +1330,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `الفاتورة الضريبية #${invoiceNum} — طلب #${orderNum} — الإجمالي: ${data.totalAmount ?? 0} ${data.currency || 'SAR'}`
-      : `Tax Invoice #${invoiceNum} — Order #${orderNum} — Total: ${data.totalAmount ?? 0} ${data.currency || 'SAR'}`;
+      ? `الفاتورة الضريبية #${invoiceNum} — طلب #${orderNum}${storeName ? ` — المتجر البائع: ${storeName}` : ''} — الإجمالي: ${data.totalAmount ?? 0} ${data.currency || 'SAR'}`
+      : `Tax Invoice #${invoiceNum} — Order #${orderNum}${storeName ? ` — Store: ${storeName}` : ''} — Total: ${data.totalAmount ?? 0} ${data.currency || 'SAR'}`;
 
     return {
       subject,
@@ -1036,7 +1341,6 @@ export const EmailTemplates: Record<
         preheader: subject,
         badge: isAr ? 'فاتورة إلكترونية' : 'OFFICIAL INVOICE',
         contentHtml,
-        actionButton: { text: isAr ? 'تحميل الفاتورة كاملة' : 'Download Full Invoice', url: data.actionUrl || 'https://souqnaa.com/invoices' },
       }),
       text,
     };
@@ -1048,7 +1352,7 @@ export const EmailTemplates: Record<
     const orderNum = data.orderNumber || 'SQ-9001';
     const trackNum = data.trackingNumber || 'TRK-5582910';
     const carrier = data.carrierName || (isAr ? 'شركة سوقناا إكسبرس' : 'SOUQNAA Express');
-    const trackingUrl = data.trackingUrl || data.actionUrl || 'https://souqnaa.com/track';
+    const storeName = resolveStoreNameFromData(data);
     const subject = isAr ? `تم شحن طلبك #${orderNum}! في الطريق إليك` : `Your Order #${orderNum} Has Shipped!`;
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -1056,14 +1360,15 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
         ${
           isAr
-            ? `أخبار رائعة! شحنتك للطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong> غادرت مستودع المتجر وهي الآن في طريقها إليك.`
-            : `Great news! Your order <strong>#${escapeHtml(orderNum)}</strong> has left the store and is now on its way to you.`
+            ? `أخبار رائعة! شحنتك للطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong>${storeName ? ` من <strong>${escapeHtml(storeName)}</strong>` : ''} غادرت مستودع المتجر وهي الآن في طريقها إليك.`
+            : `Great news! Your order <strong>#${escapeHtml(orderNum)}</strong>${storeName ? ` from <strong>${escapeHtml(storeName)}</strong>` : ''} has left the store and is now on its way to you.`
         }
       </p>
       ${renderDeliveryTimeline(3, locale)}
-      ${renderSellerStrip(data.storeName, locale)}
+      ${renderSellerStrip(storeName, locale)}
       ${renderKeyValueTable(
         [
+          ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
           { label: isAr ? 'شركة الشحن' : 'Shipping Carrier', value: carrier },
           { label: isAr ? 'رقم التتبع' : 'Tracking Number', value: trackNum, highlight: true, monospace: true },
           { label: isAr ? 'العنوان المستلم' : 'Destination', value: data.shippingAddress || '' },
@@ -1074,8 +1379,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `تم شحن طلبك #${orderNum} عبر ${carrier}.\nرقم التتبع: ${trackNum}\nرابط التتبع: ${trackingUrl}`
-      : `Order #${orderNum} shipped via ${carrier}.\nTracking: ${trackNum}\nTrack here: ${trackingUrl}`;
+      ? `تم شحن طلبك #${orderNum}${storeName ? ` من ${storeName}` : ''} عبر ${carrier}.\nرقم التتبع: ${trackNum}`
+      : `Order #${orderNum}${storeName ? ` from ${storeName}` : ''} shipped via ${carrier}.\nTracking: ${trackNum}`;
 
     return {
       subject,
@@ -1085,7 +1390,6 @@ export const EmailTemplates: Record<
         preheader: subject,
         badge: isAr ? 'جاري التوصيل' : 'IN TRANSIT',
         contentHtml,
-        actionButton: { text: isAr ? 'تتبع الشحنة لحظة بلحظة' : 'Track Live Shipment', url: trackingUrl },
       }),
       text,
     };
@@ -1095,7 +1399,7 @@ export const EmailTemplates: Record<
   ORDER_DELIVERED: (locale, data) => {
     const isAr = locale === 'ar';
     const orderNum = data.orderNumber || 'SQ-9001';
-    const actionUrl = data.actionUrl || 'https://souqnaa.com/orders';
+    const storeName = resolveStoreNameFromData(data);
     const subject = isAr ? `تم توصيل طلبك #${orderNum} بنجاح — سوقناا` : `Order #${orderNum} Delivered! — SOUQNAA`;
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -1103,12 +1407,12 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
         ${
           isAr
-            ? `نتمنى أن تنال مشترياتك إعجابك! تم تسليم الطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong> بنجاح.`
-            : `We hope you love your purchase! Order <strong>#${escapeHtml(orderNum)}</strong> has been delivered successfully.`
+            ? `نتمنى أن تنال مشترياتك إعجابك! تم تسليم الطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong>${storeName ? ` من <strong>${escapeHtml(storeName)}</strong>` : ''} بنجاح.`
+            : `We hope you love your purchase! Order <strong>#${escapeHtml(orderNum)}</strong>${storeName ? ` from <strong>${escapeHtml(storeName)}</strong>` : ''} has been delivered successfully.`
         }
       </p>
       ${renderDeliveryTimeline(4, locale)}
-      ${renderSellerStrip(data.storeName, locale)}
+      ${renderSellerStrip(storeName, locale)}
       ${renderStatusBanner({
         locale,
         accentColor: BRAND_COLORS.tealSecondary,
@@ -1122,8 +1426,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `تم توصيل طلبك #${orderNum} بنجاح. شاركنا تقييمك عبر: ${actionUrl}`
-      : `Order #${orderNum} has been delivered! Rate your purchase: ${actionUrl}`;
+      ? `تم توصيل طلبك #${orderNum}${storeName ? ` من ${storeName}` : ''} بنجاح. نتمنى لك تجربة رائعة!`
+      : `Order #${orderNum}${storeName ? ` from ${storeName}` : ''} has been delivered!`;
 
     return {
       subject,
@@ -1135,7 +1439,6 @@ export const EmailTemplates: Record<
         badgeBg: BRAND_COLORS.tealSurface,
         badgeFg: BRAND_COLORS.tealSecondary,
         contentHtml,
-        actionButton: { text: isAr ? 'تقييم المنتجات' : 'Review Purchased Items', url: actionUrl, color: BRAND_COLORS.tealSecondary },
       }),
       text,
     };
@@ -1147,6 +1450,7 @@ export const EmailTemplates: Record<
     const orderNum = data.orderNumber || 'SQ-9001';
     const amount = data.refundAmount ?? data.totalAmount ?? 0;
     const currency = data.currency || 'SAR';
+    const storeName = resolveStoreNameFromData(data);
     const subject = isAr ? `تحديث استرداد المبلغ للطلب #${orderNum} — سوقناا` : `Refund Completed for Order #${orderNum} — SOUQNAA`;
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -1158,6 +1462,7 @@ export const EmailTemplates: Record<
             : `Your refund request for order <strong>#${escapeHtml(orderNum)}</strong> has been processed and completed.`
         }
       </p>
+      ${renderSellerStrip(storeName, locale)}
       ${renderStatusBanner({
         locale,
         accentColor: BRAND_COLORS.tealSecondary,
@@ -1170,6 +1475,7 @@ export const EmailTemplates: Record<
         [
           { label: isAr ? 'مرجع الاسترداد' : 'Refund Reference', value: data.refundId || `#RF-${orderNum}`, monospace: true },
           { label: isAr ? 'رقم الطلب' : 'Order Number', value: `#${orderNum}` },
+          ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
           { label: isAr ? 'الحالة' : 'Status', value: data.refundStatus || (isAr ? 'مكتمل ومضاف للرصيد' : 'Credited / Refunded'), highlight: true },
           { label: isAr ? 'السبب' : 'Reason', value: data.refundReason || (isAr ? 'بناءً على طلب الاسترجاع' : 'Per return/cancellation resolution') },
         ],
@@ -1179,8 +1485,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `تم اعتماد استرداد مبلغ ${amount} ${currency} للطلب #${orderNum}.`
-      : `Refund of ${amount} ${currency} for order #${orderNum} has been completed.`;
+      ? `تم اعتماد استرداد مبلغ ${amount} ${currency} للطلب #${orderNum}${storeName ? ` (${storeName})` : ''}.`
+      : `Refund of ${amount} ${currency} for order #${orderNum}${storeName ? ` (${storeName})` : ''} has been completed.`;
 
     return {
       subject,
@@ -1192,11 +1498,6 @@ export const EmailTemplates: Record<
         badgeBg: BRAND_COLORS.tealSurface,
         badgeFg: BRAND_COLORS.tealSecondary,
         contentHtml,
-        actionButton: {
-          text: isAr ? 'مراجعة رصيد المحفظة' : 'View Wallet & Refund Status',
-          url: data.actionUrl || 'https://souqnaa.com/wallet',
-          color: BRAND_COLORS.tealSecondary,
-        },
       }),
       text,
     };
@@ -1207,7 +1508,7 @@ export const EmailTemplates: Record<
     const isAr = locale === 'ar';
     const code = data.voucherCode || 'SOUQNA25';
     const discountVal = data.discountValue || (isAr ? 'خصم 25%' : '25% OFF');
-    const actionUrl = data.actionUrl || 'https://souqnaa.com/deals';
+    const storeName = resolveStoreNameFromData(data);
     const subject = isAr ? `قسيمة خصم حصرية لك (${code}) — سوقناا` : `Exclusive Voucher For You (${code}) — SOUQNAA`;
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -1219,9 +1520,11 @@ export const EmailTemplates: Record<
             : `Enjoy an exclusive <strong>${escapeHtml(discountVal)}</strong> on your next SOUQNAA order! Apply the voucher code below at checkout:`
         }
       </p>
+      ${renderSellerStrip(storeName, locale)}
       ${renderCodeBox(code, discountVal, BRAND_COLORS.orangePrimary)}
       ${renderKeyValueTable(
         [
+          ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
           { label: isAr ? 'الحد الأدنى للطلب' : 'Minimum Spend', value: data.minSpend || (isAr ? 'بدون حد أدنى' : 'No minimum spend') },
           { label: isAr ? 'تاريخ الانتهاء' : 'Valid Until', value: data.expiresAt || (isAr ? 'لفترة محدودة' : 'Limited time') },
         ],
@@ -1230,8 +1533,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `قسيمة خصم سوقناا (${discountVal}): استخدم الكود ${code} في سلة التسوق: ${actionUrl}`
-      : `SOUQNAA Voucher (${discountVal}): Use code ${code} at checkout: ${actionUrl}`;
+      ? `قسيمة خصم سوقناا (${discountVal}): استخدم الكود ${code} في سلة التسوق.`
+      : `SOUQNAA Voucher (${discountVal}): Use code ${code} at checkout.`;
 
     return {
       subject,
@@ -1241,7 +1544,6 @@ export const EmailTemplates: Record<
         preheader: subject,
         badge: isAr ? 'قسيمة خصم' : 'VOUCHER',
         contentHtml,
-        actionButton: { text: isAr ? 'استخدم القسيمة الآن' : 'Claim & Shop Now', url: actionUrl },
       }),
       text,
     };
@@ -1252,7 +1554,7 @@ export const EmailTemplates: Record<
     const isAr = locale === 'ar';
     const title = data.promotionTitle || (isAr ? 'عروض التوفير الكبرى في سوقناا!' : 'Flash Deals Live Now on SOUQNAA!');
     const desc = data.promotionDescription || (isAr ? 'خصومات فورية لفترة محدودة على الإلكترونيات والأزياء والمنزل.' : 'Limited-time markdowns across electronics, fashion, and home essentials.');
-    const actionUrl = data.actionUrl || 'https://souqnaa.com/flash-deals';
+    const storeName = resolveStoreNameFromData(data);
     const subject = isAr ? `${title} — لا تفوت العرض` : `${title} — Shop Limited Deals`;
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -1260,6 +1562,7 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
         ${escapeHtml(desc)}
       </p>
+      ${renderSellerStrip(storeName, locale)}
       ${renderStatusBanner({
         locale,
         accentColor: BRAND_COLORS.orangePrimary,
@@ -1269,7 +1572,7 @@ export const EmailTemplates: Record<
       })}
     `;
 
-    const text = `${title}\n${desc}\n${actionUrl}`;
+    const text = `${title}\n${desc}`;
 
     return {
       subject,
@@ -1279,7 +1582,6 @@ export const EmailTemplates: Record<
         preheader: desc,
         badge: isAr ? 'عرض خاص' : 'FLASH SALE',
         contentHtml,
-        actionButton: { text: isAr ? 'تصفح العروض الآن' : 'Explore Flash Deals', url: actionUrl },
       }),
       text,
     };
@@ -1290,7 +1592,6 @@ export const EmailTemplates: Record<
     const isAr = locale === 'ar';
     const campaignName = data.campaignName || (isAr ? 'مهرجان تسوق سوقناا الكبير' : 'SOUQNAA Mega Shopping Festival');
     const discount = data.campaignDiscount || (isAr ? 'خصومات تصل حتى 70%' : 'Up to 70% OFF');
-    const actionUrl = data.actionUrl || 'https://souqnaa.com/campaigns';
     const subject = `${campaignName} — ${discount}`;
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -1318,7 +1619,7 @@ export const EmailTemplates: Record<
       </p>
     `;
 
-    const text = `${campaignName} — ${discount}\n${actionUrl}`;
+    const text = `${campaignName} — ${discount}`;
 
     return {
       subject,
@@ -1328,7 +1629,6 @@ export const EmailTemplates: Record<
         preheader: subject,
         badge: isAr ? 'حملة موسمية' : 'MEGA CAMPAIGN',
         contentHtml,
-        actionButton: { text: isAr ? 'ادخل مهرجان العروض' : 'Enter Mega Campaign', url: actionUrl },
       }),
       text,
     };
@@ -1339,12 +1639,12 @@ export const EmailTemplates: Record<
     const isAr = locale === 'ar';
     const title = data.sellerTitle || (isAr ? 'تحديث مركز البائعين — سوقناا' : 'Seller Center Update — SOUQNAA');
     const msg = data.sellerMessage || (isAr ? 'يوجد نشاط جديد يتطلب متابعتك في لوحة تحكم متجرك.' : 'You have a new update requiring your attention in Seller Center.');
-    const actionUrl = data.actionUrl || 'https://seller.souqnaa.com';
     const currency = data.currency || 'SAR';
+    const storeName = resolveStoreNameFromData(data);
     const subject = `${title}`;
 
     const sellerMetricsRows = [
-      { label: isAr ? 'المتجر' : 'Store Name', value: data.storeName || '' },
+      { label: isAr ? 'المتجر البائع' : 'Store Name', value: storeName || '' },
       { label: isAr ? 'رقم الطلب' : 'Order Reference', value: data.orderNumber ? `#${data.orderNumber}` : '' },
       ...(data.payoutAmount !== undefined
         ? [{ label: isAr ? 'صافي التحويل / الدفعة' : 'Net Payout Amount', value: formatMoney(data.payoutAmount, currency, locale), highlight: true }]
@@ -1358,7 +1658,7 @@ export const EmailTemplates: Record<
     ];
 
     const contentHtml = `
-      ${renderSellerStrip(data.storeName || (isAr ? 'متجرك في سوقناا' : 'Your SOUQNAA Store'), locale)}
+      ${renderSellerStrip(storeName, locale)}
       ${renderStatusBanner({
         locale,
         accentColor: BRAND_COLORS.orangePrimary,
@@ -1369,7 +1669,7 @@ export const EmailTemplates: Record<
       ${renderKeyValueTable(sellerMetricsRows, locale)}
     `;
 
-    const text = `${title}\n${msg}\n${actionUrl}`;
+    const text = `${title}${storeName ? `\nالمتجر: ${storeName}` : ''}\n${msg}`;
 
     return {
       subject,
@@ -1379,7 +1679,6 @@ export const EmailTemplates: Record<
         preheader: msg,
         badge: isAr ? 'بوابة التجار' : 'SELLER CENTER',
         contentHtml,
-        actionButton: { text: data.actionText || (isAr ? 'فتح لوحة التاجر' : 'Open Seller Dashboard'), url: actionUrl },
       }),
       text,
     };
@@ -1389,7 +1688,6 @@ export const EmailTemplates: Record<
   SECURITY_ALERT: (locale, data) => {
     const isAr = locale === 'ar';
     const alertType = data.alertType || (isAr ? 'تنبيه أمني أو تشغيلي هام' : 'Critical Security / System Alert');
-    const actionUrl = data.actionUrl || 'https://souqnaa.com/security';
     const subject = isAr ? `تنبيه عاجل: ${alertType} — سوقناا` : `URGENT Alert: ${alertType} — SOUQNAA`;
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -1427,8 +1725,8 @@ export const EmailTemplates: Record<
     `;
 
     const text = isAr
-      ? `تنبيه سوقناا: ${alertType}\nالوقت: ${data.timestamp || ''} | IP: ${data.ipAddress || ''}\nالرابط: ${actionUrl}`
-      : `SOUQNAA Alert: ${alertType}\nTime: ${data.timestamp || ''} | IP: ${data.ipAddress || ''}\nReview: ${actionUrl}`;
+      ? `تنبيه سوقناا: ${alertType}\nالوقت: ${data.timestamp || ''} | IP: ${data.ipAddress || ''}`
+      : `SOUQNAA Alert: ${alertType}\nTime: ${data.timestamp || ''} | IP: ${data.ipAddress || ''}`;
 
     return {
       subject,
@@ -1441,11 +1739,6 @@ export const EmailTemplates: Record<
         badgeFg: BRAND_COLORS.danger,
         headerAccentColor: BRAND_COLORS.danger,
         contentHtml,
-        actionButton: {
-          text: data.actionText || (isAr ? 'مراجعة وتأمين الحساب' : 'Review Security Details'),
-          url: actionUrl,
-          color: BRAND_COLORS.danger,
-        },
       }),
       text,
     };

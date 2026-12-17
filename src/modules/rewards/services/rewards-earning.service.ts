@@ -468,6 +468,9 @@ export class RewardsEarningService {
         customerId,
         coins: coinsAwarded,
         streak: newStreak,
+        dayIndex,
+        longestStreak,
+        coinsBalance: account.availableCoins + coinsAwarded,
       });
 
       return {

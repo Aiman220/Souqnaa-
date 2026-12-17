@@ -68,7 +68,8 @@ router.post('/campaigns', async (req: Request, res: Response, next: NextFunction
 router.get('/campaigns/analytics', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const campaignId = req.query.campaignId as string;
-    const analytics = await bannerAnalyticsService.getAdminAnalytics(campaignId);
+    const windowParam = typeof req.query.window === 'string' ? req.query.window : undefined;
+    const analytics = await bannerAnalyticsService.getAdminAnalytics(campaignId, windowParam);
     ResponseUtil.success(res, analytics);
   } catch (error) {
     next(error);
@@ -273,7 +274,8 @@ router.post('/campaigns/:id/products/:productId/reject', async (req: Request, re
 // GET /api/v1/admin/campaigns/:id/analytics
 router.get('/campaigns/:id/analytics', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const analytics = await bannerAnalyticsService.getAdminAnalytics(String(req.params.id));
+    const windowParam = typeof req.query.window === 'string' ? req.query.window : '7d';
+    const analytics = await bannerAnalyticsService.getAdminAnalytics(String(req.params.id), windowParam);
     ResponseUtil.success(res, analytics);
   } catch (error) {
     next(error);

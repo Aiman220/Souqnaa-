@@ -100,6 +100,9 @@ export class RewardsNotificationService {
     customerId: string;
     coins: number;
     streak: number;
+    dayIndex?: number;
+    longestStreak?: number;
+    coinsBalance?: number;
   }) {
     return this.createAndEmit({
       userId: params.customerId,
@@ -108,7 +111,13 @@ export class RewardsNotificationService {
       bodyAr: `حصلت على ${params.coins} عملة اليوم! واصل سلسلة تسجيل الدخول (${params.streak} أيام)`,
       bodyEn: `You claimed ${params.coins} coins today! Keep your streak going (${params.streak} days)`,
       type: NotificationType.REWARD_DAILY_CHECKIN,
-      data: { coins: params.coins, streak: params.streak },
+      data: {
+        coins: params.coins,
+        streak: params.streak,
+        dayIndex: params.dayIndex,
+        longestStreak: params.longestStreak,
+        coinsBalance: params.coinsBalance,
+      },
     });
   }
 

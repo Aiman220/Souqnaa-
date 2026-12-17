@@ -1756,6 +1756,13 @@ export class OrderStateMachine {
                 recipientId: order.userId,
                 orderId: order.id,
                 orderNumber: order.orderNumber,
+                sellerName: Array.from(
+                  new Set(
+                    (order.sellerOrders || [])
+                      .map((so: any) => so.seller?.stores?.[0]?.name?.trim())
+                      .filter((n: any): n is string => Boolean(n))
+                  )
+                ).join('، ') || undefined,
                 totalAmount: TaxMath.toNumber(order.total ?? 0),
               })
             ).catch(() => {});

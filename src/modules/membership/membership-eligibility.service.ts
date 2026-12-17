@@ -292,6 +292,16 @@ export class MembershipEligibilityService {
         });
 
         if (!existingNotification) {
+          let parsedBenefits: Record<string, any> = {};
+          try {
+            if (targetTier.benefitConfiguration) {
+              parsedBenefits =
+                typeof targetTier.benefitConfiguration === 'string'
+                  ? JSON.parse(targetTier.benefitConfiguration)
+                  : (targetTier.benefitConfiguration as Record<string, any>);
+            }
+          } catch (_) {}
+
           await notificationDispatcher.dispatch({
             eventId: randomUUID(),
             idempotencyKey,
@@ -307,6 +317,13 @@ export class MembershipEligibilityService {
               bodyEn: `Enjoy new exclusive benefits including bonus coins and special perks.`,
               tierCode: targetTier.code,
               tierLevel: targetTier.level,
+              tierNameAr: targetTier.nameAr,
+              tierNameEn: targetTier.nameEn,
+              previousTierNameAr: previousTier.nameAr,
+              previousTierNameEn: previousTier.nameEn,
+              coinsMultiplier: parsedBenefits.coinsMultiplier,
+              benefitsAr: Array.isArray(parsedBenefits.perksAr) ? parsedBenefits.perksAr : undefined,
+              benefitsEn: Array.isArray(parsedBenefits.perks) ? parsedBenefits.perks : undefined,
               actionUrl: '/profile/membership',
             },
             createdAt: now,

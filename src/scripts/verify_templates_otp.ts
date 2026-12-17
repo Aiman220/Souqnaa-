@@ -15,10 +15,14 @@ async function runVerification() {
   let passed = 0;
 
   // ============================================================================
-  // 1. EMAIL TEMPLATES (All 14 required templates)
+  // 1. EMAIL TEMPLATES (All 18 required templates)
   // ============================================================================
   const requiredTemplates: EmailTemplateKey[] = [
     'WELCOME',
+    'DAILY_CHECKIN',
+    'COINS_REWARD',
+    'LOGIN_SUCCESS',
+    'MEMBERSHIP_LEVEL',
     'EMAIL_VERIFICATION',
     'PASSWORD_RESET',
     'ORDER_CONFIRMATION',
@@ -34,7 +38,7 @@ async function runVerification() {
     'SECURITY_ALERT',
   ];
 
-  console.log('--- 1. Testing 14 Email Templates (Arabic & English) ---');
+  console.log('--- 1. Testing 16 Email Templates (Arabic & English) ---');
   for (const key of requiredTemplates) {
     // Test Arabic
     const renderedAr = renderEmailTemplate(key, 'ar', {
@@ -53,6 +57,17 @@ async function runVerification() {
       campaignName: 'مهرجان التخفيضات 2026',
       sellerTitle: 'طلب بيع جديد وارد',
       alertType: 'تسجيل دخول من متصفح جديد',
+      storeName: 'متجر العسل اليمني الأصيل',
+      tierNameAr: 'العضو الذهبي',
+      tierNameEn: 'Gold Member',
+      tierLevel: 3,
+      coinsMultiplier: 1.25,
+      coins: 25,
+      streak: 4,
+      dayIndex: 4,
+      longestStreak: 7,
+      coinsBalance: 145,
+      benefits: ['مضاعف عملات 1.25x', 'شحن مجاني للطلبات المؤهلة'],
     });
 
     assert(renderedAr.subject.length > 0, `Template ${key} (ar) must have subject`);
@@ -77,6 +92,17 @@ async function runVerification() {
       campaignName: 'Mega Festival 2026',
       sellerTitle: 'New Order Received',
       alertType: 'New Login From Unknown Device',
+      storeName: 'Authentic Yemeni Honey Store',
+      tierNameAr: 'العضو الذهبي',
+      tierNameEn: 'Gold Member',
+      tierLevel: 3,
+      coinsMultiplier: 1.25,
+      coins: 25,
+      streak: 4,
+      dayIndex: 4,
+      longestStreak: 7,
+      coinsBalance: 145,
+      benefits: ['1.25x Coins Multiplier', 'Free Shipping on Eligible Orders'],
     });
 
     assert(renderedEn.subject.length > 0, `Template ${key} (en) must have subject`);

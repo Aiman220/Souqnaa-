@@ -126,6 +126,16 @@ export class EmailEngineProvider implements NotificationProvider {
     if (eventType === 'WELCOME') {
       return 'WELCOME';
     }
+    if (
+      eventType === 'LOGIN_SUCCESS' ||
+      eventType === 'USER_LOGIN_SUCCESS' ||
+      eventType === 'NEW_LOGIN'
+    ) {
+      return 'LOGIN_SUCCESS';
+    }
+    if (eventType.startsWith('MEMBERSHIP_') || eventType.startsWith('TIER_')) {
+      return 'MEMBERSHIP_LEVEL';
+    }
 
     // 1. Order Lifecycle
     if (
@@ -183,13 +193,25 @@ export class EmailEngineProvider implements NotificationProvider {
 
     // 5. Promotions, Flash Sales, Cart Recovery & Rewards
     if (
+      eventType === 'REWARD_DAILY_CHECKIN' ||
+      eventType === 'DAILY_CHECKIN' ||
+      eventType === 'CHECK_IN_CLAIMED'
+    ) {
+      return 'DAILY_CHECKIN';
+    }
+    if (
+      eventType.startsWith('REWARD_') ||
+      eventType.startsWith('COINS_') ||
+      category === 'REWARDS'
+    ) {
+      return 'COINS_REWARD';
+    }
+    if (
       eventType.startsWith('FLASH_SALE_') ||
       eventType === 'PRICE_DROPPED' ||
       eventType === 'BACK_IN_STOCK' ||
       eventType === 'LOW_STOCK' ||
-      eventType.startsWith('CART_ABANDONMENT_') ||
-      eventType.startsWith('COINS_') ||
-      eventType === 'REWARD_COMPLETED'
+      eventType.startsWith('CART_ABANDONMENT_')
     ) {
       return 'PROMOTION';
     }
@@ -218,7 +240,6 @@ export class EmailEngineProvider implements NotificationProvider {
       category === 'SECURITY' ||
       category === 'ADMIN' ||
       recipientType === 'ADMIN' ||
-      eventType.startsWith('NEW_LOGIN') ||
       eventType.startsWith('NEW_DEVICE') ||
       eventType.startsWith('PASSWORD_') ||
       eventType.startsWith('EMAIL_') ||
@@ -303,10 +324,118 @@ export class EmailEngineProvider implements NotificationProvider {
     };
   }
 
+  private async resolveStoreContext(
+    params: ProviderSendParams
+  ): Promise<{ storeName?: string; items?: any[] }> {
+    const mergedData = { ...(params.data || {}), ...(params.metadata || {}) };
+    let storeName: string | undefined =
+      typeof mergedData.storeName === 'string' && mergedData.storeName.trim()
+        ? mergedData.storeName.trim()
+        : typeof mergedData.sellerName === 'string' && mergedData.sellerName.trim()
+          ? mergedData.sellerName.trim()
+          : undefined;
+    let items: any[] | undefined = Array.isArray(mergedData.items) ? mergedData.items : undefined;
+
+    try {
+      const sellerOrderId = mergedData.sellerOrderId ? String(mergedData.sellerOrderId).trim() : '';
+      const orderId =
+        mergedData.orderId ||
+        (params.entityType === 'order' ? params.entityId : undefined);
+
+      if ((!storeName || !items) && sellerOrderId) {
+        const so = await prisma.sellerOrder.findUnique({
+          where: { id: sellerOrderId },
+          include: {
+            seller: { include: { stores: { select: { name: true }, take: 1 } } },
+            items: {
+              include: {
+                product: { select: { nameAr: true, nameEn: true } },
+                variant: { select: { nameAr: true, nameEn: true } },
+              },
+            },
+          },
+        });
+        if (!storeName && so?.seller?.stores?.[0]?.name) {
+          storeName = so.seller.stores[0].name;
+        }
+        if (!items && so?.items?.length) {
+          const soStore = so.seller?.stores?.[0]?.name;
+          items = so.items.map((it: any) => ({
+            name: it.product?.nameAr || it.product?.nameEn || it.productName || 'منتج',
+            variant: it.variant?.nameAr || it.variant?.nameEn || undefined,
+            quantity: it.quantity,
+            price: Number(it.unitPrice ?? it.price ?? 0),
+            total: Number(it.totalPrice ?? it.total ?? Number(it.unitPrice ?? 0) * it.quantity),
+            storeName: soStore || undefined,
+          }));
+        }
+      } else if ((!storeName || !items) && orderId) {
+        const order = await prisma.order.findUnique({
+          where: { id: String(orderId) },
+          include: {
+            sellerOrders: {
+              include: {
+                seller: { include: { stores: { select: { name: true }, take: 1 } } },
+                items: {
+                  include: {
+                    product: { select: { nameAr: true, nameEn: true } },
+                    variant: { select: { nameAr: true, nameEn: true } },
+                  },
+                },
+              },
+            },
+          },
+        });
+        if (order?.sellerOrders?.length) {
+          const storeNames = Array.from(
+            new Set(
+              order.sellerOrders
+                .map((so) => so.seller?.stores?.[0]?.name?.trim())
+                .filter((n): n is string => Boolean(n))
+            )
+          );
+          if (!storeName && storeNames.length > 0) {
+            storeName = storeNames.join('، ');
+          }
+          if (!items) {
+            const collected: any[] = [];
+            for (const so of order.sellerOrders) {
+              const soStore = so.seller?.stores?.[0]?.name?.trim();
+              for (const it of so.items || []) {
+                collected.push({
+                  name: it.product?.nameAr || it.product?.nameEn || 'منتج',
+                  variant: it.variant?.nameAr || it.variant?.nameEn || undefined,
+                  quantity: it.quantity,
+                  price: Number(it.unitPrice ?? 0),
+                  total: Number(it.totalPrice ?? Number(it.unitPrice ?? 0) * it.quantity),
+                  storeName: soStore || undefined,
+                });
+              }
+            }
+            if (collected.length > 0) items = collected;
+          }
+        }
+      } else if (!storeName && (mergedData.sellerId || mergedData.recipientType === 'SELLER') && params.recipientId && params.recipientId !== 'direct') {
+        const store = await prisma.store.findFirst({
+          where: mergedData.sellerId
+            ? { sellerId: String(mergedData.sellerId) }
+            : { seller: { userId: params.recipientId } },
+          select: { name: true },
+        });
+        if (store?.name) {
+          storeName = store.name;
+        }
+      }
+    } catch (_) {}
+
+    return { storeName, items };
+  }
+
   private buildRenderedEmail(
     params: ProviderSendParams,
     email: string,
-    recipientName?: string
+    recipientName?: string,
+    resolvedStore?: { storeName?: string; items?: any[] }
   ): { templateKey?: EmailTemplateKey; locale: LocaleCode; subject: string; html: string; text: string } {
     const mergedData = { ...(params.data || {}), ...(params.metadata || {}) };
     const templateKey = this.resolveTemplateFromEvent(params);
@@ -351,7 +480,8 @@ export class EmailEngineProvider implements NotificationProvider {
       invoiceNumber:
         mergedData.invoiceNumber ||
         (mergedData.orderNumber ? `INV-${String(mergedData.orderNumber).replace('#', '')}` : undefined),
-      storeName: mergedData.storeName || mergedData.sellerName,
+      storeName: resolvedStore?.storeName || mergedData.storeName || mergedData.sellerName,
+      items: resolvedStore?.items || mergedData.items,
       trackingNumber: mergedData.trackingNumber,
       carrierName: mergedData.carrierName || (locale === 'ar' ? 'مندوب سوقناا' : 'Souqnaa Express'),
       shippingAddress: mergedData.shippingAddress || mergedData.deliveryAddress,
@@ -392,6 +522,40 @@ export class EmailEngineProvider implements NotificationProvider {
         (locale === 'ar' ? mergedData.messageAr || params.content.bodyAr : mergedData.messageEn || params.content.bodyEn),
       ipAddress: mergedData.ipAddress,
       deviceInfo: mergedData.deviceInfo,
+      location: mergedData.location,
+      loginMethod: mergedData.loginMethod,
+      tierCode: mergedData.tierCode,
+      tierLevel: mergedData.tierLevel !== undefined ? Number(mergedData.tierLevel) : undefined,
+      tierName:
+        mergedData.tierName ||
+        (locale === 'ar' ? mergedData.tierNameAr : mergedData.tierNameEn),
+      tierNameAr: mergedData.tierNameAr,
+      tierNameEn: mergedData.tierNameEn,
+      previousTierName:
+        mergedData.previousTierName ||
+        (locale === 'ar' ? mergedData.previousTierNameAr : mergedData.previousTierNameEn),
+      coinsMultiplier: mergedData.coinsMultiplier,
+      benefits:
+        Array.isArray(mergedData.benefits)
+          ? mergedData.benefits
+          : (locale === 'ar' ? mergedData.benefitsAr : mergedData.benefitsEn),
+      membershipStatus: mergedData.membershipStatus,
+      validUntil: mergedData.validUntil,
+      coins: mergedData.coins !== undefined ? Number(mergedData.coins) : undefined,
+      coinsAmount: mergedData.coinsAmount !== undefined ? Number(mergedData.coinsAmount) : undefined,
+      streak: mergedData.streak !== undefined ? Number(mergedData.streak) : undefined,
+      longestStreak: mergedData.longestStreak !== undefined ? Number(mergedData.longestStreak) : undefined,
+      dayIndex: mergedData.dayIndex !== undefined ? Number(mergedData.dayIndex) : undefined,
+      coinsBalance: mergedData.coinsBalance !== undefined ? Number(mergedData.coinsBalance) : undefined,
+      missionTitle: mergedData.missionTitle,
+      rewardTitle:
+        mergedData.rewardTitle ||
+        (locale === 'ar' ? mergedData.titleAr || params.content.titleAr : mergedData.titleEn || params.content.titleEn),
+      rewardMessage:
+        mergedData.rewardMessage ||
+        (locale === 'ar' ? mergedData.bodyAr || params.content.bodyAr : mergedData.bodyEn || params.content.bodyEn),
+      expiryDays: mergedData.expiryDays !== undefined ? Number(mergedData.expiryDays) : undefined,
+      discountAmount: mergedData.discountAmount !== undefined ? Number(mergedData.discountAmount) : undefined,
       actionUrl: resolvedActionUrl,
       title: locale === 'ar' ? params.content.titleAr : params.content.titleEn,
       body: locale === 'ar' ? params.content.bodyAr : params.content.bodyEn,
@@ -755,8 +919,11 @@ export class EmailEngineProvider implements NotificationProvider {
       };
     }
 
+    // 1.5 Resolve real seller store name & items when missing from event payload
+    const resolvedStore = await this.resolveStoreContext(params);
+
     // 2. Render provider-independent Shopee-inspired template
-    const rendered = this.buildRenderedEmail(params, email, recipientName);
+    const rendered = this.buildRenderedEmail(params, email, recipientName, resolvedStore);
     const idempotencyKey = this.resolveDeterministicIdempotencyKey(params, email, rendered.templateKey);
 
     // 3. Suppression list check (bounces & spam complaints)

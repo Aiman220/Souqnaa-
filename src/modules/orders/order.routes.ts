@@ -2332,12 +2332,20 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
     // Centralized Domain Notification Event Dispatches (§1 - SOUQNAA NOTIFICATION PLATFORM)
     const sellerUserIds: string[] = [];
     try {
+      const storeNames = Array.from(
+        new Set(
+          (fullOrder?.sellerOrders || [])
+            .map((so: any) => so.seller?.stores?.[0]?.name?.trim())
+            .filter((n: any): n is string => Boolean(n))
+        )
+      );
       notificationEventBus.publish(
         NotificationEventFactory.orderEvent({
           eventType: 'ORDER_CREATED',
           recipientId: req.user!.userId,
           orderId: order.id,
           orderNumber: order.displayOrderNumber || order.orderNumber,
+          sellerName: storeNames.length > 0 ? storeNames.join('، ') : undefined,
           totalAmount: TaxMath.toNumber(order.total),
         })
       );
@@ -2345,7 +2353,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       for (const so of createdSellerOrders) {
         const sRecord = await prisma.seller.findUnique({
           where: { id: so.sellerId },
-          select: { userId: true },
+          select: { userId: true, stores: { select: { name: true }, take: 1 } },
         });
         if (sRecord?.userId) {
           sellerUserIds.push(sRecord.userId);

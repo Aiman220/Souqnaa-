@@ -205,6 +205,7 @@ export class AuthController {
       if (user.role === UserRoleType.SELLER) {
         smtpEmailProvider.sendTemplate(user.email, 'SELLER_NOTIFICATION', locale, {
           name: `${user.firstName} ${user.lastName}`.trim(),
+          storeName: storeName || undefined,
           sellerTitle: locale === 'en' ? 'Welcome to SOUQNAA Merchant Platform' : 'مرحباً بك في منصة تجار سوقناا',
           sellerMessage: locale === 'en'
             ? 'Your seller registration is received. Submit your commercial documents to start selling.'
