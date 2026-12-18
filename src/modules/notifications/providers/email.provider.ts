@@ -422,7 +422,7 @@ export class EmailEngineProvider implements NotificationProvider {
             where: { id: String(orderId) },
             select: {
               user: { select: { firstName: true, lastName: true } },
-              address: { select: { fullName: true } },
+              deliveryAddress: { select: { recipientName: true } },
             },
           });
           const orderUserName = order?.user
@@ -430,7 +430,9 @@ export class EmailEngineProvider implements NotificationProvider {
             : '';
           const candidate =
             (!this.isPlaceholderCustomerName(orderUserName) ? orderUserName : '') ||
-            (!this.isPlaceholderCustomerName(order?.address?.fullName) ? String(order?.address?.fullName).trim() : '');
+            (!this.isPlaceholderCustomerName(order?.deliveryAddress?.recipientName)
+              ? String(order?.deliveryAddress?.recipientName).trim()
+              : '');
           if (candidate) {
             recipientName = candidate;
           }
