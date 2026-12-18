@@ -789,6 +789,8 @@ export interface EmailEngineConfig {
   fromName: string;
   fromAddress: string;
   replyTo?: string;
+  brandLogoUrl: string;
+  inlineLogoCid: boolean;
   resend: {
     apiKey: string;
     fromEmail: string;
@@ -1026,6 +1028,19 @@ export function resolveEmailConfig(): EmailEngineConfig {
     process.env.EMAIL_SANDBOX === 'true' ||
     process.env.SMTP_SANDBOX === 'true';
 
+  const rawPublicOrigin = (
+    process.env.BACKEND_PUBLIC_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    process.env.API_BASE_URL ||
+    'https://souqnaa.onrender.com'
+  )
+    .replace(/\/api\/v1\/?$/i, '')
+    .replace(/\/+$/, '');
+  const brandLogoUrl = (
+    process.env.EMAIL_BRAND_LOGO_URL || `${rawPublicOrigin}/assets/brand/souqna_app_icon.png`
+  ).trim();
+  const inlineLogoCid = process.env.EMAIL_INLINE_LOGO_CID === 'true';
+
   const baseConfig: EmailEngineConfig = {
     mode,
     primaryProvider,
@@ -1035,6 +1050,8 @@ export function resolveEmailConfig(): EmailEngineConfig {
     fromName,
     fromAddress,
     replyTo,
+    brandLogoUrl,
+    inlineLogoCid,
     resend: {
       apiKey: resendApiKey,
       fromEmail: resendFromEmail,

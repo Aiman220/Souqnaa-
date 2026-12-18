@@ -240,6 +240,17 @@ export class ResendEmailAdapter implements EmailAdapter {
       body.reply_to = sanitizeEmailHeaderValue(payload.replyTo);
     }
 
+    if (payload.attachments?.length) {
+      body.attachments = payload.attachments.map((att) => ({
+        filename: att.filename,
+        content: Buffer.isBuffer(att.content)
+          ? att.content.toString('base64')
+          : Buffer.from(String(att.content)).toString('base64'),
+        ...(att.contentType ? { content_type: att.contentType } : {}),
+        ...(att.cid ? { content_id: att.cid } : {}),
+      }));
+    }
+
     return body;
   }
 
@@ -469,6 +480,17 @@ export class ResendEmailAdapter implements EmailAdapter {
         subject: sanitizeEmailHeaderValue(payload.subject),
         text: payload.text,
         html: payload.html,
+        ...(payload.attachments?.length
+          ? {
+              attachments: payload.attachments.map((att) => ({
+                filename: att.filename,
+                content: att.content,
+                contentType: att.contentType,
+                cid: att.cid,
+                contentDisposition: att.contentDisposition,
+              })),
+            }
+          : {}),
         headers: {
           'X-Souqnaa-Idempotency-Key': sanitizeEmailHeaderValue(payload.idempotencyKey),
           ...(payload.correlationId ? { 'X-Correlation-ID': sanitizeEmailHeaderValue(payload.correlationId) } : {}),

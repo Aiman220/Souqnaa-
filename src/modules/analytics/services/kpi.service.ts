@@ -19,78 +19,128 @@ export class KPIService {
     range: DateRange
   ): Promise<SellerOverviewKPIs> {
     // Current period aggregations
-    const [currentOrders, prevOrders, currentItems, prevItems, pendingSettlements, completedSettlements] =
-      await Promise.all([
-        prisma.sellerOrder.findMany({
-          where: {
+    const [
+      currentOrders,
+      prevOrders,
+      currentItems,
+      prevItems,
+      pendingSettlements,
+      completedSettlements,
+      sellerBalance,
+      pendingWithdrawals,
+      completedWithdrawals,
+      curTaxSnapshotAgg,
+      prevTaxSnapshotAgg,
+      curEngagement,
+      prevEngagement,
+    ] = await Promise.all([
+      prisma.sellerOrder.findMany({
+        where: {
+          sellerId,
+          createdAt: { gte: range.startDate, lte: range.endDate },
+        },
+        select: {
+          id: true,
+          status: true,
+          subtotal: true,
+          commissionAmount: true,
+          taxAmount: true,
+          sellerPayout: true,
+          order: { select: { userId: true } },
+        },
+      }),
+      prisma.sellerOrder.findMany({
+        where: {
+          sellerId,
+          createdAt: { gte: range.previousStartDate, lte: range.previousEndDate },
+        },
+        select: {
+          id: true,
+          status: true,
+          subtotal: true,
+          commissionAmount: true,
+          taxAmount: true,
+          sellerPayout: true,
+          order: { select: { userId: true } },
+        },
+      }),
+      prisma.orderItem.aggregate({
+        where: {
+          sellerOrder: {
             sellerId,
             createdAt: { gte: range.startDate, lte: range.endDate },
           },
-          select: {
-            id: true,
-            status: true,
-            subtotal: true,
-            commissionAmount: true,
-            taxAmount: true,
-            sellerPayout: true,
-            order: { select: { userId: true } },
-          },
-        }),
-        prisma.sellerOrder.findMany({
-          where: {
+        },
+        _sum: { quantity: true },
+      }),
+      prisma.orderItem.aggregate({
+        where: {
+          sellerOrder: {
             sellerId,
             createdAt: { gte: range.previousStartDate, lte: range.previousEndDate },
           },
-          select: {
-            id: true,
-            status: true,
-            subtotal: true,
-            commissionAmount: true,
-            taxAmount: true,
-            sellerPayout: true,
-            order: { select: { userId: true } },
-          },
-        }),
-        prisma.orderItem.aggregate({
-          where: {
-            sellerOrder: {
-              sellerId,
-              createdAt: { gte: range.startDate, lte: range.endDate },
-            },
-          },
-          _sum: { quantity: true },
-        }),
-        prisma.orderItem.aggregate({
-          where: {
-            sellerOrder: {
-              sellerId,
-              createdAt: { gte: range.previousStartDate, lte: range.previousEndDate },
-            },
-          },
-          _sum: { quantity: true },
-        }),
-        prisma.settlement.aggregate({
-          where: {
-            sellerId,
-            status: { in: ['PENDING' as any, 'PROCESSING' as any] },
-          },
-          _sum: { netSettlementAmount: true },
-        }),
-        prisma.settlement.aggregate({
-          where: {
-            sellerId,
-            status: 'COMPLETED' as any,
-          },
-          _sum: { netSettlementAmount: true },
-        }),
-      ]);
+        },
+        _sum: { quantity: true },
+      }),
+      prisma.settlement.aggregate({
+        where: {
+          sellerId,
+          status: { in: ['PENDING' as any, 'PROCESSING' as any] },
+        },
+        _sum: { netSettlementAmount: true },
+      }),
+      prisma.settlement.aggregate({
+        where: {
+          sellerId,
+          status: 'COMPLETED' as any,
+        },
+        _sum: { netSettlementAmount: true },
+      }),
+      prisma.sellerBalance.findUnique({
+        where: { sellerId },
+        select: { pendingBalance: true, availableBalance: true, withdrawnBalance: true },
+      }),
+      prisma.withdrawal.aggregate({
+        where: {
+          sellerId,
+          status: { in: ['PENDING' as any, 'PROCESSING' as any, 'APPROVED' as any] },
+        },
+        _sum: { amount: true },
+      }),
+      prisma.withdrawal.aggregate({
+        where: {
+          sellerId,
+          status: 'COMPLETED' as any,
+        },
+        _sum: { amount: true },
+      }),
+      prisma.orderTaxSnapshot.aggregate({
+        where: {
+          sellerId,
+          calculatedAt: { gte: range.startDate, lte: range.endDate },
+        },
+        _sum: { taxAmount: true },
+      }),
+      prisma.orderTaxSnapshot.aggregate({
+        where: {
+          sellerId,
+          calculatedAt: { gte: range.previousStartDate, lte: range.previousEndDate },
+        },
+        _sum: { taxAmount: true },
+      }),
+      this.getSellerEngagementMetrics(sellerId, range.startDate, range.endDate),
+      this.getSellerEngagementMetrics(sellerId, range.previousStartDate, range.previousEndDate),
+    ]);
 
     // Current metrics computation
     const curTotalOrders = currentOrders.length;
     const curGrossSales = TaxMath.sumExact(currentOrders.map((o) => o.subtotal));
     const curNetEarnings = TaxMath.sumExact(currentOrders.map((o) => o.sellerPayout));
     const curCommission = TaxMath.sumExact(currentOrders.map((o) => o.commissionAmount));
-    const curTax = TaxMath.sumExact(currentOrders.map((o) => o.taxAmount));
+    const curTaxFromOrders = TaxMath.sumExact(currentOrders.map((o) => o.taxAmount));
+    const curTax = curTaxFromOrders.gt(0)
+      ? curTaxFromOrders
+      : TaxMath.toDecimal(curTaxSnapshotAgg._sum.taxAmount);
     const curCompleted = currentOrders.filter((o) => o.status === SellerOrderStatus.DELIVERED).length;
     const curCancelled = currentOrders.filter(
       (o) =>
@@ -119,7 +169,10 @@ export class KPIService {
     const prevGrossSales = TaxMath.sumExact(prevOrders.map((o) => o.subtotal));
     const prevNetEarnings = TaxMath.sumExact(prevOrders.map((o) => o.sellerPayout));
     const prevCommission = TaxMath.sumExact(prevOrders.map((o) => o.commissionAmount));
-    const prevTax = TaxMath.sumExact(prevOrders.map((o) => o.taxAmount));
+    const prevTaxFromOrders = TaxMath.sumExact(prevOrders.map((o) => o.taxAmount));
+    const prevTax = prevTaxFromOrders.gt(0)
+      ? prevTaxFromOrders
+      : TaxMath.toDecimal(prevTaxSnapshotAgg._sum.taxAmount);
     const prevCompleted = prevOrders.filter((o) => o.status === SellerOrderStatus.DELIVERED).length;
     const prevCancelled = prevOrders.filter(
       (o) =>
@@ -158,6 +211,26 @@ export class KPIService {
     const curNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(curGrossSales, curRefundAmount));
     const prevNetSales = TaxMath.nonNegativeExact(TaxMath.subtractExact(prevGrossSales, prevRefundAmount));
 
+    const curViews = curEngagement.viewsCount;
+    const curWishlist = curEngagement.wishlistAdds;
+    const curCart = curEngagement.cartAdds;
+    const curConversionRate = curViews > 0 ? Number(Math.min(100, (curTotalOrders / curViews) * 100).toFixed(2)) : 0;
+
+    const prevViews = prevEngagement.viewsCount;
+    const prevWishlist = prevEngagement.wishlistAdds;
+    const prevCart = prevEngagement.cartAdds;
+    const prevConversionRate = prevViews > 0 ? Number(Math.min(100, (prevTotalOrders / prevViews) * 100).toFixed(2)) : 0;
+
+    const pendingSettlementAmount = Math.max(
+      TaxMath.toNumber(pendingSettlements._sum.netSettlementAmount),
+      TaxMath.toNumber(sellerBalance?.pendingBalance) + TaxMath.toNumber(pendingWithdrawals._sum.amount)
+    );
+    const completedSettlementAmount = Math.max(
+      TaxMath.toNumber(completedSettlements._sum.netSettlementAmount),
+      TaxMath.toNumber(completedWithdrawals._sum.amount),
+      TaxMath.toNumber(sellerBalance?.withdrawnBalance)
+    );
+
     return {
       grossSales: ComparisonService.compare(TaxMath.toNumber(curGrossSales), TaxMath.toNumber(prevGrossSales), 'REAL_TIME', curTotalOrders),
       netSales: {
@@ -176,13 +249,13 @@ export class KPIService {
       commissionAmount: ComparisonService.compare(TaxMath.toNumber(curCommission), TaxMath.toNumber(prevCommission), 'REAL_TIME', curTotalOrders),
       netEarnings: ComparisonService.compare(TaxMath.toNumber(curNetEarnings), TaxMath.toNumber(prevNetEarnings), 'REAL_TIME', curTotalOrders),
       pendingSettlement: ComparisonService.compare(
-        TaxMath.toNumber(pendingSettlements._sum.netSettlementAmount),
-        TaxMath.toNumber(pendingSettlements._sum.netSettlementAmount),
+        pendingSettlementAmount,
+        pendingSettlementAmount,
         'REAL_TIME'
       ),
       completedSettlement: ComparisonService.compare(
-        TaxMath.toNumber(completedSettlements._sum.netSettlementAmount),
-        TaxMath.toNumber(completedSettlements._sum.netSettlementAmount),
+        completedSettlementAmount,
+        completedSettlementAmount,
         'REAL_TIME'
       ),
       refundAmount: {
@@ -191,9 +264,103 @@ export class KPIService {
         previousValueExact: prevRefundAmount.toFixed(2),
       },
       taxAmount: ComparisonService.compare(TaxMath.toNumber(curTax), TaxMath.toNumber(prevTax), 'REAL_TIME', curTotalOrders),
+      productViews: ComparisonService.compare(curViews, prevViews, 'REAL_TIME', curViews),
+      wishlistAdds: ComparisonService.compare(curWishlist, prevWishlist, 'REAL_TIME', curWishlist),
+      cartAdds: ComparisonService.compare(curCart, prevCart, 'REAL_TIME', curCart),
+      conversionRate: ComparisonService.compare(curConversionRate, prevConversionRate, 'REAL_TIME', curTotalOrders),
       currency: 'YER',
       freshness: 'REAL_TIME',
       generatedAt: new Date().toISOString(),
+    };
+  }
+
+  private static async getSellerEngagementMetrics(
+    sellerId: string,
+    startDate: Date,
+    endDate: Date
+  ): Promise<{ viewsCount: number; wishlistAdds: number; cartAdds: number }> {
+    const [
+      recViews,
+      recWishlist,
+      recCart,
+      evtViews,
+      evtWishlist,
+      evtCart,
+      wishlistItemsCount,
+      cartItemsCount,
+      dailyMetricsAgg,
+    ] = await Promise.all([
+      prisma.recommendationEvent.count({
+        where: {
+          OR: [{ sellerId }, { product: { store: { sellerId } } }],
+          eventType: { in: ['PRODUCT_VIEW', 'PRODUCT_CLICK', 'PRODUCT_IMAGE_VIEW'] as any },
+          timestamp: { gte: startDate, lte: endDate },
+        },
+      }),
+      prisma.recommendationEvent.count({
+        where: {
+          OR: [{ sellerId }, { product: { store: { sellerId } } }],
+          eventType: 'ADD_TO_WISHLIST' as any,
+          timestamp: { gte: startDate, lte: endDate },
+        },
+      }),
+      prisma.recommendationEvent.count({
+        where: {
+          OR: [{ sellerId }, { product: { store: { sellerId } } }],
+          eventType: 'ADD_TO_CART' as any,
+          timestamp: { gte: startDate, lte: endDate },
+        },
+      }),
+      prisma.analyticsEvent.count({
+        where: {
+          sellerId,
+          eventType: { in: ['PRODUCT_VIEWED', 'PRODUCT_VIEW', 'GUEST_PRODUCT_VIEW'] },
+          createdAt: { gte: startDate, lte: endDate },
+        },
+      }),
+      prisma.analyticsEvent.count({
+        where: {
+          sellerId,
+          eventType: { in: ['WISHLIST_ADD', 'ADD_TO_WISHLIST'] },
+          createdAt: { gte: startDate, lte: endDate },
+        },
+      }),
+      prisma.analyticsEvent.count({
+        where: {
+          sellerId,
+          eventType: { in: ['CART_ADD', 'ADD_TO_CART'] },
+          createdAt: { gte: startDate, lte: endDate },
+        },
+      }),
+      prisma.wishlistItem.count({
+        where: {
+          product: { store: { sellerId } },
+          createdAt: { gte: startDate, lte: endDate },
+        },
+      }),
+      prisma.cartItem.count({
+        where: {
+          product: { store: { sellerId } },
+          createdAt: { gte: startDate, lte: endDate },
+        },
+      }),
+      prisma.analyticsProductMetric.aggregate({
+        where: {
+          sellerId,
+          date: { gte: startDate, lte: endDate },
+        },
+        _sum: {
+          viewsCount: true,
+          wishlistAddsCount: true,
+          cartAddsCount: true,
+        },
+      }),
+    ]);
+
+    return {
+      viewsCount: Math.max(recViews + evtViews, dailyMetricsAgg._sum.viewsCount || 0),
+      wishlistAdds: Math.max(wishlistItemsCount, recWishlist + evtWishlist, dailyMetricsAgg._sum.wishlistAddsCount || 0),
+      cartAdds: Math.max(cartItemsCount, recCart + evtCart, dailyMetricsAgg._sum.cartAddsCount || 0),
     };
   }
 

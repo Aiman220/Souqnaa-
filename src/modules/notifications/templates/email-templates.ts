@@ -121,6 +121,7 @@ export interface EmailTemplateData {
   supportTicketId?: string;
   actionUrl?: string;
   actionText?: string;
+  brandLogoUrl?: string;
   [key: string]: any;
 }
 
@@ -157,6 +158,55 @@ function escapeHtml(value: unknown): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function resolveDefaultBrandLogoUrl(): string {
+  if (process.env.EMAIL_BRAND_LOGO_URL?.trim()) {
+    return process.env.EMAIL_BRAND_LOGO_URL.trim();
+  }
+  const rawOrigin = (
+    process.env.BACKEND_PUBLIC_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    process.env.API_BASE_URL ||
+    'https://souqnaa.onrender.com'
+  )
+    .replace(/\/api\/v1\/?$/i, '')
+    .replace(/\/+$/, '');
+  return `${rawOrigin}/assets/brand/souqna_app_icon.png`;
+}
+
+function sanitizeLogoSrc(rawUrl: unknown): string {
+  const fallback = resolveDefaultBrandLogoUrl();
+  const candidate = String(rawUrl || '').trim();
+  if (!candidate) return escapeHtml(fallback);
+  if (
+    /^https?:\/\//i.test(candidate) ||
+    /^cid:[a-zA-Z0-9._@-]+$/i.test(candidate)
+  ) {
+    return escapeHtml(candidate);
+  }
+  return escapeHtml(fallback);
+}
+
+function resolveCustomerNameFromData(data: EmailTemplateData, locale: LocaleCode): string {
+  const combinedFull = [data.firstName, data.lastName]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .join(' ')
+    .trim();
+  const candidates = [
+    data.name,
+    data.customerName,
+    data.userName,
+    data.fullName,
+    data.recipientName,
+    combinedFull,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim();
+    }
+  }
+  return locale === 'ar' ? 'عميلنا العزيز' : 'Valued Customer';
 }
 
 function sanitizeHref(rawUrl: unknown, fallback = 'https://souqnaa.com'): string {
@@ -564,6 +614,7 @@ function wrapEmailLayout(options: {
   badgeBg?: string;
   badgeFg?: string;
   headerAccentColor?: string;
+  brandLogoUrl?: string;
   contentHtml: string;
   footerNote?: string;
 }): string {
@@ -571,6 +622,7 @@ function wrapEmailLayout(options: {
   const badgeBg = options.badgeBg || BRAND_COLORS.orangeSurface;
   const badgeFg = options.badgeFg || BRAND_COLORS.orangeDark;
   const headerTopColor = options.headerAccentColor || BRAND_COLORS.orangeGradientStart;
+  const logoSrc = sanitizeLogoSrc(options.brandLogoUrl);
   const safePreheader = options.preheader ? escapeHtml(options.preheader) : escapeHtml(options.title);
   // Preheader whitespace padding prevents iOS Mail, Apple Mail, Gmail, and Samsung Email
   // from pulling visible header text into the inbox preview snippet.
@@ -686,7 +738,14 @@ function wrapEmailLayout(options: {
         <table role="presentation" class="email-shell email-card dm-card" dir="${s.dir}" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${BRAND_COLORS.cardBg}" style="width: 100%; max-width: 600px; background-color: ${BRAND_COLORS.cardBg}; border: 1px solid ${BRAND_COLORS.borderSubtle}; border-radius: 14px; border-collapse: separate; overflow: hidden;">
           <!-- Header: SOUQNAA Orange Banner (bgcolor fallback for Outlook, linear-gradient for Webkit/Gmail/Apple/Samsung) -->
           <tr>
-            <td class="header-pad" align="center" bgcolor="${headerTopColor}" style="background-color: ${headerTopColor}; background-image: linear-gradient(135deg, ${BRAND_COLORS.orangeGradientStart} 0%, ${BRAND_COLORS.orangePrimary} 55%, ${BRAND_COLORS.orangeGradientEnd} 100%); padding: 26px 22px;">
+            <td class="header-pad" align="center" bgcolor="${headerTopColor}" style="background-color: ${headerTopColor}; background-image: linear-gradient(135deg, ${BRAND_COLORS.orangeGradientStart} 0%, ${BRAND_COLORS.orangePrimary} 55%, ${BRAND_COLORS.orangeGradientEnd} 100%); padding: 24px 22px;">
+              <table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin: 0 auto 10px auto; border-collapse: collapse;">
+                <tr>
+                  <td align="center" bgcolor="#FFFFFF" style="background-color: #FFFFFF; border-radius: 16px; border: 2px solid #FFE4D1; padding: 3px;">
+                    <img src="${logoSrc}" alt="${escapeHtml(s.brandAr)} - ${escapeHtml(s.brandEn)}" width="58" height="58" style="display: block; width: 58px; height: 58px; border-radius: 13px; border: 0; outline: none; text-decoration: none;" />
+                  </td>
+                </tr>
+              </table>
               <div style="font-family: ${s.fontStack}; color: #FFFFFF; font-size: 25px; line-height: 32px; mso-line-height-rule: exactly; font-weight: 800; margin: 0;">
                 ${s.brandAr} &bull; ${s.brandEn}
               </div>
@@ -743,7 +802,7 @@ export const EmailTemplates: Record<
   // 1. Welcome Template
   WELCOME: (locale, data) => {
     const isAr = locale === 'ar';
-    const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
+    const name = resolveCustomerNameFromData(data, locale);
     const subject = isAr ? 'أهلاً بك في منصة سوقناا!' : 'Welcome to SOUQNAA Marketplace!';
     const { fontStack } = resolveLocaleStrings(locale);
 
@@ -786,7 +845,7 @@ export const EmailTemplates: Record<
   // 1a. Daily Check-in Coins Collection Template ("تسجيل دخول ناجح! 🌟")
   DAILY_CHECKIN: (locale, data) => {
     const isAr = locale === 'ar';
-    const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
+    const name = resolveCustomerNameFromData(data, locale);
     const coins = Number(data.coins ?? data.coinsAmount ?? 0);
     const streak = Number(data.streak ?? 1);
     const dayIndex = data.dayIndex !== undefined ? Number(data.dayIndex) : undefined;
@@ -851,7 +910,7 @@ export const EmailTemplates: Record<
   // 1b. Coins & Rewards Activity Template (Earned, Missions, Referrals, Redeemed, Expiring)
   COINS_REWARD: (locale, data) => {
     const isAr = locale === 'ar';
-    const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
+    const name = resolveCustomerNameFromData(data, locale);
     const coins = Number(data.coins ?? data.coinsAmount ?? 0);
     const title = data.rewardTitle || data.title || (isAr ? 'تحديث عملات سوقناا 🪙' : 'SOUQNAA Coins Update 🪙');
     const message =
@@ -909,7 +968,7 @@ export const EmailTemplates: Record<
   // 1c. Login Success Template
   LOGIN_SUCCESS: (locale, data) => {
     const isAr = locale === 'ar';
-    const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
+    const name = resolveCustomerNameFromData(data, locale);
     const subject = isAr ? 'تسجيل دخول ناجح! 🌟 — سوقناا' : 'Successful Login! 🌟 — SOUQNAA';
     const loginTime = data.timestamp || new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
     const { fontStack } = resolveLocaleStrings(locale);
@@ -935,6 +994,7 @@ export const EmailTemplates: Record<
       ${renderKeyValueTable(
         [
           { label: isAr ? 'الحساب' : 'Account', value: data.email || '' },
+          ...(data.storeName ? [{ label: isAr ? 'المتجر' : 'Store', value: data.storeName }] : []),
           { label: isAr ? 'طريقة الدخول' : 'Login Method', value: data.loginMethod || (isAr ? 'البريد الإلكتروني وكلمة المرور' : 'Email & Password') },
           { label: isAr ? 'تاريخ ووقت الدخول' : 'Login Time', value: loginTime },
           { label: isAr ? 'الجهاز / المتصفح' : 'Device / Browser', value: data.deviceInfo || '' },
@@ -975,7 +1035,7 @@ export const EmailTemplates: Record<
   // 1c. Membership Level & Tier Upgrade Template
   MEMBERSHIP_LEVEL: (locale, data) => {
     const isAr = locale === 'ar';
-    const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
+    const name = resolveCustomerNameFromData(data, locale);
     const tierDisplay =
       (isAr ? data.tierNameAr : data.tierNameEn) ||
       data.tierName ||
@@ -1072,6 +1132,7 @@ export const EmailTemplates: Record<
   // 2. Email Verification / OTP
   EMAIL_VERIFICATION: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const otp = String(data.otpCode || '').trim();
     if (!otp) {
       throw new Error('EMAIL_VERIFICATION template requires a real otpCode');
@@ -1095,8 +1156,8 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 12px 0;">
         ${
           isAr
-            ? 'لإتمام التحقق من بريدك الإلكتروني وتأمين حسابك في سوقناا، يرجى نسخ وإدخال رمز التحقق التالي:'
-            : 'To verify your email address and secure your SOUQNAA account, please copy and enter the one-time verification code below:'
+            ? `مرحباً <strong>${escapeHtml(name)}</strong>، لإتمام التحقق من بريدك الإلكتروني وتأمين حسابك في سوقناا، يرجى نسخ وإدخال رمز التحقق التالي:`
+            : `Hello <strong>${escapeHtml(name)}</strong>, to verify your email address and secure your SOUQNAA account, please copy and enter the one-time verification code below:`
         }
       </p>
       ${renderCodeBox(otp, isAr ? 'رمز التحقق السري' : 'ONE-TIME VERIFICATION CODE', BRAND_COLORS.orangeDark, { includeCopyButton: true, locale })}
@@ -1134,6 +1195,7 @@ export const EmailTemplates: Record<
   // 3. Password Reset
   PASSWORD_RESET: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const otp = data.otpCode ? String(data.otpCode).trim() : '';
     const expiryMinutes =
       typeof data.expiryMinutes === 'number' && Number.isFinite(data.expiryMinutes) && data.expiryMinutes > 0
@@ -1154,8 +1216,8 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 12px 0;">
         ${
           isAr
-            ? 'تلقينا طلباً لإعادة تعيين كلمة المرور الخاصة بحسابك في سوقناا. انسخ رمز الاستعادة أدناه للمتابعة:'
-            : 'We received a request to reset the password for your SOUQNAA account. Copy the verification code below to continue:'
+            ? `مرحباً <strong>${escapeHtml(name)}</strong>، تلقينا طلباً لإعادة تعيين كلمة المرور الخاصة بحسابك في سوقناا. انسخ رمز الاستعادة أدناه للمتابعة:`
+            : `Hello <strong>${escapeHtml(name)}</strong>, we received a request to reset the password for your SOUQNAA account. Copy the verification code below to continue:`
         }
       </p>
       ${otp ? renderCodeBox(otp, isAr ? `رمز استعادة كلمة المرور (صالح لمدة ${arExpiryLabel})` : `RESET CODE (VALID FOR ${expiryMinutes} MINUTES)`, BRAND_COLORS.orangeDark, { includeCopyButton: true, locale }) : ''}
@@ -1191,7 +1253,7 @@ export const EmailTemplates: Record<
   ORDER_CONFIRMATION: (locale, data) => {
     const isAr = locale === 'ar';
     const orderNumber = data.orderNumber || data.orderId || 'SQ-9001';
-    const name = data.name || (isAr ? 'عميلنا العزيز' : 'Valued Customer');
+    const name = resolveCustomerNameFromData(data, locale);
     const storeName = resolveStoreNameFromData(data);
     const subject = isAr ? `تم استلام طلبك #${orderNumber} في سوقناا!` : `Order #${orderNumber} Confirmed — SOUQNAA`;
     const { fontStack } = resolveLocaleStrings(locale);
@@ -1209,6 +1271,7 @@ export const EmailTemplates: Record<
       ${renderKeyValueTable(
         [
           { label: isAr ? 'رقم الطلب' : 'Order Number', value: `#${orderNumber}`, highlight: true },
+          { label: isAr ? 'اسم العميل' : 'Customer Name', value: name },
           ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
           { label: isAr ? 'وسيلة الدفع' : 'Payment Method', value: data.paymentMethod || (isAr ? 'الدفع عند الاستلام (COD)' : 'Cash on Delivery (COD)') },
           { label: isAr ? 'عنوان التوصيل' : 'Shipping Address', value: data.shippingAddress || '' },
@@ -1239,6 +1302,7 @@ export const EmailTemplates: Record<
   // 5. Payment Receipt (Online + COD + Wallet)
   PAYMENT_RECEIPT: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const currency = data.currency || 'SAR';
     const txId = data.transactionId || 'TXN-884120';
     const orderNum = data.orderNumber || 'SQ-9001';
@@ -1251,8 +1315,8 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
         ${
           isAr
-            ? `تم ${isCod ? 'تسجيل تحصيل مبلغ الدفع عند الاستلام' : 'اعتماد عملية الدفع الإلكتروني'} للطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong> بنجاح.`
-            : `Your ${isCod ? 'Cash on Delivery (COD) collection' : 'payment transaction'} for order <strong>#${escapeHtml(orderNum)}</strong> has been recorded.`
+            ? `مرحباً <strong>${escapeHtml(name)}</strong>، تم ${isCod ? 'تسجيل تحصيل مبلغ الدفع عند الاستلام' : 'اعتماد عملية الدفع الإلكتروني'} للطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong> بنجاح.`
+            : `Hello <strong>${escapeHtml(name)}</strong>, your ${isCod ? 'Cash on Delivery (COD) collection' : 'payment transaction'} for order <strong>#${escapeHtml(orderNum)}</strong> has been recorded.`
         }
       </p>
       ${renderSellerStrip(storeName, locale)}
@@ -1268,6 +1332,7 @@ export const EmailTemplates: Record<
         [
           { label: isAr ? 'رقم المعاملة' : 'Transaction ID', value: txId, monospace: true },
           { label: isAr ? 'رقم الطلب' : 'Order Number', value: `#${orderNum}`, highlight: true },
+          { label: isAr ? 'اسم العميل' : 'Customer Name', value: name },
           ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
           { label: isAr ? 'طريقة الدفع' : 'Payment Method', value: data.paymentMethod || (isAr ? 'بطاقة بنكية' : 'Card / Wallet') },
           { label: isAr ? 'تاريخ العملية' : 'Paid At', value: data.paidAt || new Date().toISOString().slice(0, 16).replace('T', ' ') },
@@ -1302,6 +1367,7 @@ export const EmailTemplates: Record<
   // 6. Tax / Commercial Invoice
   INVOICE: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const invoiceNum = data.invoiceNumber || 'INV-2026-0041';
     const orderNum = data.orderNumber || 'SQ-9001';
     const storeName = resolveStoreNameFromData(data);
@@ -1312,8 +1378,8 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
         ${
           isAr
-            ? `مرفق ملخص الفاتورة الضريبية الرسمية رقم <strong>${wrapLtrToken(`#${invoiceNum}`)}</strong> الخاصة بالطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong>.`
-            : `Please find below your official invoice summary <strong>#${escapeHtml(invoiceNum)}</strong> for order <strong>#${escapeHtml(orderNum)}</strong>.`
+            ? `مرحباً <strong>${escapeHtml(name)}</strong>، مرفق ملخص الفاتورة الضريبية الرسمية رقم <strong>${wrapLtrToken(`#${invoiceNum}`)}</strong> الخاصة بالطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong>.`
+            : `Hello <strong>${escapeHtml(name)}</strong>, please find below your official invoice summary <strong>#${escapeHtml(invoiceNum)}</strong> for order <strong>#${escapeHtml(orderNum)}</strong>.`
         }
       </p>
       ${renderSellerStrip(storeName, locale)}
@@ -1322,7 +1388,7 @@ export const EmailTemplates: Record<
           { label: isAr ? 'رقم الفاتورة' : 'Invoice Number', value: `#${invoiceNum}`, highlight: true },
           { label: isAr ? 'رقم الطلب' : 'Order Reference', value: `#${orderNum}` },
           ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
-          { label: isAr ? 'اسم العميل' : 'Billed To', value: data.name || (isAr ? 'عميل سوقناا' : 'Customer') },
+          { label: isAr ? 'اسم العميل' : 'Billed To', value: name },
         ],
         locale
       )}
@@ -1349,6 +1415,7 @@ export const EmailTemplates: Record<
   // 7. Order Shipped
   ORDER_SHIPPED: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const orderNum = data.orderNumber || 'SQ-9001';
     const trackNum = data.trackingNumber || 'TRK-5582910';
     const carrier = data.carrierName || (isAr ? 'شركة سوقناا إكسبرس' : 'SOUQNAA Express');
@@ -1360,14 +1427,15 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
         ${
           isAr
-            ? `أخبار رائعة! شحنتك للطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong>${storeName ? ` من <strong>${escapeHtml(storeName)}</strong>` : ''} غادرت مستودع المتجر وهي الآن في طريقها إليك.`
-            : `Great news! Your order <strong>#${escapeHtml(orderNum)}</strong>${storeName ? ` from <strong>${escapeHtml(storeName)}</strong>` : ''} has left the store and is now on its way to you.`
+            ? `مرحباً <strong>${escapeHtml(name)}</strong>، أخبار رائعة! شحنتك للطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong>${storeName ? ` من <strong>${escapeHtml(storeName)}</strong>` : ''} غادرت مستودع المتجر وهي الآن في طريقها إليك.`
+            : `Hello <strong>${escapeHtml(name)}</strong>, great news! Your order <strong>#${escapeHtml(orderNum)}</strong>${storeName ? ` from <strong>${escapeHtml(storeName)}</strong>` : ''} has left the store and is now on its way to you.`
         }
       </p>
       ${renderDeliveryTimeline(3, locale)}
       ${renderSellerStrip(storeName, locale)}
       ${renderKeyValueTable(
         [
+          { label: isAr ? 'اسم العميل' : 'Customer Name', value: name },
           ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
           { label: isAr ? 'شركة الشحن' : 'Shipping Carrier', value: carrier },
           { label: isAr ? 'رقم التتبع' : 'Tracking Number', value: trackNum, highlight: true, monospace: true },
@@ -1398,6 +1466,7 @@ export const EmailTemplates: Record<
   // 8. Order Delivered
   ORDER_DELIVERED: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const orderNum = data.orderNumber || 'SQ-9001';
     const storeName = resolveStoreNameFromData(data);
     const subject = isAr ? `تم توصيل طلبك #${orderNum} بنجاح — سوقناا` : `Order #${orderNum} Delivered! — SOUQNAA`;
@@ -1407,12 +1476,21 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
         ${
           isAr
-            ? `نتمنى أن تنال مشترياتك إعجابك! تم تسليم الطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong>${storeName ? ` من <strong>${escapeHtml(storeName)}</strong>` : ''} بنجاح.`
-            : `We hope you love your purchase! Order <strong>#${escapeHtml(orderNum)}</strong>${storeName ? ` from <strong>${escapeHtml(storeName)}</strong>` : ''} has been delivered successfully.`
+            ? `مرحباً <strong>${escapeHtml(name)}</strong>، نتمنى أن تنال مشترياتك إعجابك! تم تسليم الطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong>${storeName ? ` من <strong>${escapeHtml(storeName)}</strong>` : ''} بنجاح.`
+            : `Hello <strong>${escapeHtml(name)}</strong>, we hope you love your purchase! Order <strong>#${escapeHtml(orderNum)}</strong>${storeName ? ` from <strong>${escapeHtml(storeName)}</strong>` : ''} has been delivered successfully.`
         }
       </p>
       ${renderDeliveryTimeline(4, locale)}
       ${renderSellerStrip(storeName, locale)}
+      ${renderKeyValueTable(
+        [
+          { label: isAr ? 'رقم الطلب' : 'Order Number', value: `#${orderNum}`, highlight: true },
+          { label: isAr ? 'اسم العميل' : 'Customer Name', value: name },
+          ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
+        ],
+        locale,
+        BRAND_COLORS.tealSecondary
+      )}
       ${renderStatusBanner({
         locale,
         accentColor: BRAND_COLORS.tealSecondary,
@@ -1447,6 +1525,7 @@ export const EmailTemplates: Record<
   // 9. Refund / Wallet Status Update
   REFUND_COMPLETED: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const orderNum = data.orderNumber || 'SQ-9001';
     const amount = data.refundAmount ?? data.totalAmount ?? 0;
     const currency = data.currency || 'SAR';
@@ -1458,8 +1537,8 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
         ${
           isAr
-            ? `تمت معالجة واعتماد طلب استرداد المبلغ الخاص بالطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong> بنجاح.`
-            : `Your refund request for order <strong>#${escapeHtml(orderNum)}</strong> has been processed and completed.`
+            ? `مرحباً <strong>${escapeHtml(name)}</strong>، تمت معالجة واعتماد طلب استرداد المبلغ الخاص بالطلب <strong>${wrapLtrToken(`#${orderNum}`)}</strong> بنجاح.`
+            : `Hello <strong>${escapeHtml(name)}</strong>, your refund request for order <strong>#${escapeHtml(orderNum)}</strong> has been processed and completed.`
         }
       </p>
       ${renderSellerStrip(storeName, locale)}
@@ -1475,6 +1554,7 @@ export const EmailTemplates: Record<
         [
           { label: isAr ? 'مرجع الاسترداد' : 'Refund Reference', value: data.refundId || `#RF-${orderNum}`, monospace: true },
           { label: isAr ? 'رقم الطلب' : 'Order Number', value: `#${orderNum}` },
+          { label: isAr ? 'اسم العميل' : 'Customer Name', value: name },
           ...(storeName ? [{ label: isAr ? 'المتجر البائع' : 'Seller Store', value: storeName }] : []),
           { label: isAr ? 'الحالة' : 'Status', value: data.refundStatus || (isAr ? 'مكتمل ومضاف للرصيد' : 'Credited / Refunded'), highlight: true },
           { label: isAr ? 'السبب' : 'Reason', value: data.refundReason || (isAr ? 'بناءً على طلب الاسترجاع' : 'Per return/cancellation resolution') },
@@ -1506,6 +1586,7 @@ export const EmailTemplates: Record<
   // 10. Exclusive Voucher
   VOUCHER: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const code = data.voucherCode || 'SOUQNA25';
     const discountVal = data.discountValue || (isAr ? 'خصم 25%' : '25% OFF');
     const storeName = resolveStoreNameFromData(data);
@@ -1516,8 +1597,8 @@ export const EmailTemplates: Record<
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
         ${
           isAr
-            ? `استمتع بتوفير إضافي <strong>${escapeHtml(discountVal)}</strong> على طلبك القادم في سوقناا! انسخ الرمز التالي عند إتمام الدفع:`
-            : `Enjoy an exclusive <strong>${escapeHtml(discountVal)}</strong> on your next SOUQNAA order! Apply the voucher code below at checkout:`
+            ? `مرحباً <strong>${escapeHtml(name)}</strong>، استمتع بتوفير إضافي <strong>${escapeHtml(discountVal)}</strong> على طلبك القادم في سوقناا! انسخ الرمز التالي عند إتمام الدفع:`
+            : `Hello <strong>${escapeHtml(name)}</strong>, enjoy an exclusive <strong>${escapeHtml(discountVal)}</strong> on your next SOUQNAA order! Apply the voucher code below at checkout:`
         }
       </p>
       ${renderSellerStrip(storeName, locale)}
@@ -1552,6 +1633,7 @@ export const EmailTemplates: Record<
   // 11. Promotion / Flash Sale
   PROMOTION: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const title = data.promotionTitle || (isAr ? 'عروض التوفير الكبرى في سوقناا!' : 'Flash Deals Live Now on SOUQNAA!');
     const desc = data.promotionDescription || (isAr ? 'خصومات فورية لفترة محدودة على الإلكترونيات والأزياء والمنزل.' : 'Limited-time markdowns across electronics, fashion, and home essentials.');
     const storeName = resolveStoreNameFromData(data);
@@ -1559,6 +1641,9 @@ export const EmailTemplates: Record<
     const { fontStack } = resolveLocaleStrings(locale);
 
     const contentHtml = `
+      <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 6px 0;">
+        ${isAr ? `مرحباً <strong>${escapeHtml(name)}</strong>،` : `Hello <strong>${escapeHtml(name)}</strong>,`}
+      </p>
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
         ${escapeHtml(desc)}
       </p>
@@ -1590,6 +1675,7 @@ export const EmailTemplates: Record<
   // 12. Mega Campaign
   CAMPAIGN: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const campaignName = data.campaignName || (isAr ? 'مهرجان تسوق سوقناا الكبير' : 'SOUQNAA Mega Shopping Festival');
     const discount = data.campaignDiscount || (isAr ? 'خصومات تصل حتى 70%' : 'Up to 70% OFF');
     const subject = `${campaignName} — ${discount}`;
@@ -1609,6 +1695,9 @@ export const EmailTemplates: Record<
     );
 
     const contentHtml = `
+      <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 8px 0;">
+        ${isAr ? `مرحباً <strong>${escapeHtml(name)}</strong>،` : `Hello <strong>${escapeHtml(name)}</strong>,`}
+      </p>
       ${heroCard}
       <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 8px 0 0 0;">
         ${
@@ -1637,11 +1726,20 @@ export const EmailTemplates: Record<
   // 13. Seller Center Notification
   SELLER_NOTIFICATION: (locale, data) => {
     const isAr = locale === 'ar';
+    const storeName = resolveStoreNameFromData(data);
+    const hasCustomName = Boolean(
+      (typeof data.name === 'string' && data.name.trim()) ||
+      (typeof data.customerName === 'string' && data.customerName.trim()) ||
+      (typeof data.userName === 'string' && data.userName.trim())
+    );
+    const recipientDisplay = hasCustomName
+      ? resolveCustomerNameFromData(data, locale)
+      : storeName || (isAr ? 'شريكنا العزيز' : 'Valued Partner');
     const title = data.sellerTitle || (isAr ? 'تحديث مركز البائعين — سوقناا' : 'Seller Center Update — SOUQNAA');
     const msg = data.sellerMessage || (isAr ? 'يوجد نشاط جديد يتطلب متابعتك في لوحة تحكم متجرك.' : 'You have a new update requiring your attention in Seller Center.');
     const currency = data.currency || 'SAR';
-    const storeName = resolveStoreNameFromData(data);
     const subject = `${title}`;
+    const { fontStack } = resolveLocaleStrings(locale);
 
     const sellerMetricsRows = [
       { label: isAr ? 'المتجر البائع' : 'Store Name', value: storeName || '' },
@@ -1658,6 +1756,9 @@ export const EmailTemplates: Record<
     ];
 
     const contentHtml = `
+      <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
+        ${isAr ? `مرحباً <strong>${escapeHtml(recipientDisplay)}</strong>،` : `Hello <strong>${escapeHtml(recipientDisplay)}</strong>,`}
+      </p>
       ${renderSellerStrip(storeName, locale)}
       ${renderStatusBanner({
         locale,
@@ -1687,11 +1788,15 @@ export const EmailTemplates: Record<
   // 14. Security & Admin Operational Alert
   SECURITY_ALERT: (locale, data) => {
     const isAr = locale === 'ar';
+    const name = resolveCustomerNameFromData(data, locale);
     const alertType = data.alertType || (isAr ? 'تنبيه أمني أو تشغيلي هام' : 'Critical Security / System Alert');
     const subject = isAr ? `تنبيه عاجل: ${alertType} — سوقناا` : `URGENT Alert: ${alertType} — SOUQNAA`;
     const { fontStack } = resolveLocaleStrings(locale);
 
     const contentHtml = `
+      <p class="dm-text" style="font-family: ${fontStack}; font-size: 15px; color: ${BRAND_COLORS.inkSecondary}; line-height: 24px; mso-line-height-rule: exactly; margin: 0 0 10px 0;">
+        ${isAr ? `مرحباً <strong>${escapeHtml(name)}</strong>،` : `Hello <strong>${escapeHtml(name)}</strong>,`}
+      </p>
       ${renderStatusBanner({
         locale,
         accentColor: BRAND_COLORS.danger,
@@ -1706,6 +1811,7 @@ export const EmailTemplates: Record<
       })}
       ${renderKeyValueTable(
         [
+          { label: isAr ? 'المستخدم / العميل' : 'Account / Customer', value: name },
           { label: isAr ? 'نوع الحدث' : 'Event Type', value: alertType, highlight: true },
           { label: isAr ? 'التاريخ والوقت' : 'Timestamp', value: data.timestamp || new Date().toISOString() },
           { label: isAr ? 'عنوان IP' : 'IP Address', value: data.ipAddress || '', monospace: true },
@@ -1754,5 +1860,16 @@ export function renderEmailTemplate(
   data: EmailTemplateData = {}
 ): RenderedEmail {
   const templateFn = EmailTemplates[key] || EmailTemplates.WELCOME;
-  return templateFn(locale, data);
+  const rendered = templateFn(locale, data);
+  if (data.brandLogoUrl) {
+    const defaultEscaped = escapeHtml(resolveDefaultBrandLogoUrl());
+    const customEscaped = sanitizeLogoSrc(data.brandLogoUrl);
+    if (customEscaped !== defaultEscaped) {
+      return {
+        ...rendered,
+        html: rendered.html.split(`src="${defaultEscaped}"`).join(`src="${customEscaped}"`),
+      };
+    }
+  }
+  return rendered;
 }

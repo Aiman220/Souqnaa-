@@ -6,6 +6,7 @@ import { JwtUtil } from '../../../utils/jwt.util';
 import { AppError } from '../../../middleware/error.middleware';
 import { UserRoleType, SellerStatus, MembershipStatus, MembershipAuditChangeType } from '@prisma/client';
 import { smtpEmailProvider } from '../../notifications/providers/email.provider';
+import { dispatchLoginSuccessEmail, LoginNotificationMethod } from '../login-notification.helper';
 import {
   SocialProvider,
   SocialAccountType,
@@ -141,6 +142,17 @@ export class SocialAuthenticationService {
       const requiresOnboarding =
         user.role === UserRoleType.SELLER && user.seller ? !user.seller.isOnboarded : false;
 
+      const loginMethod: LoginNotificationMethod =
+        profile.provider === SocialProvider.FACEBOOK ? 'FACEBOOK' : 'GOOGLE';
+      dispatchLoginSuccessEmail({
+        user,
+        sessionId: tokens.sessionId,
+        method: loginMethod,
+        locale: input.locale,
+        ipAddress: input.ipAddress,
+        deviceInfo: input.deviceInfo || input.platform,
+      });
+
       return {
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
@@ -244,6 +256,17 @@ export class SocialAuthenticationService {
               existingUserByEmail.role === UserRoleType.SELLER && existingUserByEmail.seller
                 ? !existingUserByEmail.seller.isOnboarded
                 : false;
+
+            const loginMethod: LoginNotificationMethod =
+              profile.provider === SocialProvider.FACEBOOK ? 'FACEBOOK' : 'GOOGLE';
+            dispatchLoginSuccessEmail({
+              user: existingUserByEmail,
+              sessionId: tokens.sessionId,
+              method: loginMethod,
+              locale: input.locale,
+              ipAddress: input.ipAddress,
+              deviceInfo: input.deviceInfo || input.platform,
+            });
 
             return {
               accessToken: tokens.accessToken,

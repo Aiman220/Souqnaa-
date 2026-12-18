@@ -26,6 +26,14 @@ export interface EmailErrorClassification {
   retryAfterMs?: number;
 }
 
+export interface EmailAttachmentPayload {
+  filename: string;
+  content: Buffer | string;
+  contentType?: string;
+  cid?: string;
+  contentDisposition?: 'inline' | 'attachment';
+}
+
 export interface EmailSendPayload {
   to: string;
   fromEmail: string;
@@ -44,6 +52,7 @@ export interface EmailSendPayload {
   notificationId?: string;
   tags?: Record<string, string>;
   headers?: Record<string, string>;
+  attachments?: EmailAttachmentPayload[];
 }
 
 export interface EmailAdapterSendResult {

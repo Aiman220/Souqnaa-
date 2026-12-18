@@ -496,6 +496,27 @@ export const createApp = (): Application => {
     }
   );
 
+  // Static brand assets (used by email templates & public branding across Resend, SES, SMTP)
+  const brandAssetsCandidates = [
+    path.resolve(process.cwd(), 'assets', 'brand'),
+    path.resolve(__dirname, '..', 'assets', 'brand'),
+    path.resolve(process.cwd(), 'backend', 'assets', 'brand'),
+  ];
+  const brandAssetsDir = brandAssetsCandidates.find((dir) => fs.existsSync(dir));
+  if (brandAssetsDir) {
+    app.use(
+      '/assets/brand',
+      express.static(brandAssetsDir, {
+        maxAge: '7d',
+        setHeaders: (res) => {
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+          res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=2592000');
+        },
+      })
+    );
+  }
+
   // Static uploads directory fallback for legacy /uploads/... paths
   const uploadDir = path.resolve(process.cwd(), config.storage.uploadDir || './uploads');
   if (fs.existsSync(uploadDir)) {

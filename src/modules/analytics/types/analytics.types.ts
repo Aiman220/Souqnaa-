@@ -293,6 +293,10 @@ export interface SellerOverviewKPIs {
   completedSettlement: MetricComparison;
   refundAmount: MetricComparison;
   taxAmount: MetricComparison;
+  productViews: MetricComparison;
+  wishlistAdds: MetricComparison;
+  cartAdds: MetricComparison;
+  conversionRate: MetricComparison;
   currency: string;
   freshness: FreshnessType;
   generatedAt: string;

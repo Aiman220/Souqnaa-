@@ -319,6 +319,54 @@ export class SesEmailAdapter implements EmailAdapter {
       })),
     ];
 
+    let emailContent: SendEmailCommandInput['Content'] = {
+      Simple: {
+        Subject: {
+          Data: sanitizeEmailHeaderValue(payload.subject),
+          Charset: 'UTF-8',
+        },
+        Body: {
+          Html: {
+            Data: payload.html,
+            Charset: 'UTF-8',
+          },
+          Text: {
+            Data: payload.text,
+            Charset: 'UTF-8',
+          },
+        },
+        Headers: customHeaders,
+      },
+    };
+
+    if (payload.attachments?.length) {
+      // Build RFC-2822 MIME message when inline CID / binary attachments are attached
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const MailComposer = require('nodemailer/lib/mail-composer');
+      const composer = new MailComposer({
+        from: formatFromHeader(payload.fromName, fromEmail),
+        to: payload.to,
+        replyTo: payload.replyTo,
+        subject: sanitizeEmailHeaderValue(payload.subject),
+        text: payload.text,
+        html: payload.html,
+        attachments: payload.attachments.map((att) => ({
+          filename: att.filename,
+          content: att.content,
+          contentType: att.contentType,
+          cid: att.cid,
+          contentDisposition: att.contentDisposition,
+        })),
+        headers: Object.fromEntries(customHeaders.map((h) => [h.Name, h.Value])),
+      });
+      const rawMimeBuffer: Buffer = await composer.compile().build();
+      emailContent = {
+        Raw: {
+          Data: rawMimeBuffer,
+        },
+      };
+    }
+
     const input: SendEmailCommandInput = {
       FromEmailAddress: formatFromHeader(payload.fromName, fromEmail),
       Destination: {
@@ -327,25 +375,7 @@ export class SesEmailAdapter implements EmailAdapter {
       ...(payload.replyTo ? { ReplyToAddresses: [sanitizeEmailHeaderValue(payload.replyTo)] } : {}),
       ...(cfg.ses.configurationSet ? { ConfigurationSetName: cfg.ses.configurationSet } : {}),
       EmailTags: emailTags,
-      Content: {
-        Simple: {
-          Subject: {
-            Data: sanitizeEmailHeaderValue(payload.subject),
-            Charset: 'UTF-8',
-          },
-          Body: {
-            Html: {
-              Data: payload.html,
-              Charset: 'UTF-8',
-            },
-            Text: {
-              Data: payload.text,
-              Charset: 'UTF-8',
-            },
-          },
-          Headers: customHeaders,
-        },
-      },
+      Content: emailContent,
     };
 
     try {
@@ -430,6 +460,17 @@ export class SesEmailAdapter implements EmailAdapter {
         subject: sanitizeEmailHeaderValue(payload.subject),
         text: payload.text,
         html: payload.html,
+        ...(payload.attachments?.length
+          ? {
+              attachments: payload.attachments.map((att) => ({
+                filename: att.filename,
+                content: att.content,
+                contentType: att.contentType,
+                cid: att.cid,
+                contentDisposition: att.contentDisposition,
+              })),
+            }
+          : {}),
         headers,
       });
 

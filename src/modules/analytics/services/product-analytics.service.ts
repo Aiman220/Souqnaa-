@@ -67,23 +67,76 @@ export class ProductAnalyticsService {
       }
     }
 
-    // Cart and Wishlist tracking
-    const [wishlistAgg, cartAgg] = await Promise.all([
+    // Cart, Wishlist, and Views tracking (filtered by range & optional seller)
+    const [wishlistAgg, cartAgg, recViewsAgg, recWishlistAgg, recCartAgg] = await Promise.all([
       prisma.wishlistItem.groupBy({
         by: ['productId'],
+        where: {
+          createdAt: { gte: range.startDate, lte: range.endDate },
+          ...(sellerId ? { product: { store: { sellerId } } } : {}),
+        },
         _count: { id: true },
       }),
       prisma.cartItem.groupBy({
         by: ['productId'],
+        where: {
+          createdAt: { gte: range.startDate, lte: range.endDate },
+          ...(sellerId ? { product: { store: { sellerId } } } : {}),
+        },
+        _count: { id: true },
+      }),
+      prisma.recommendationEvent.groupBy({
+        by: ['productId'],
+        where: {
+          productId: { not: null },
+          eventType: { in: ['PRODUCT_VIEW', 'PRODUCT_CLICK', 'PRODUCT_IMAGE_VIEW'] as any },
+          timestamp: { gte: range.startDate, lte: range.endDate },
+          ...(sellerId ? { OR: [{ sellerId }, { product: { store: { sellerId } } }] } : {}),
+        },
+        _count: { id: true },
+      }),
+      prisma.recommendationEvent.groupBy({
+        by: ['productId'],
+        where: {
+          productId: { not: null },
+          eventType: 'ADD_TO_WISHLIST' as any,
+          timestamp: { gte: range.startDate, lte: range.endDate },
+          ...(sellerId ? { OR: [{ sellerId }, { product: { store: { sellerId } } }] } : {}),
+        },
+        _count: { id: true },
+      }),
+      prisma.recommendationEvent.groupBy({
+        by: ['productId'],
+        where: {
+          productId: { not: null },
+          eventType: 'ADD_TO_CART' as any,
+          timestamp: { gte: range.startDate, lte: range.endDate },
+          ...(sellerId ? { OR: [{ sellerId }, { product: { store: { sellerId } } }] } : {}),
+        },
         _count: { id: true },
       }),
     ]);
 
     const wishlistMap = new Map<string, number>();
     for (const w of wishlistAgg) wishlistMap.set(w.productId, w._count.id);
+    for (const rw of recWishlistAgg) {
+      if (rw.productId) {
+        wishlistMap.set(rw.productId, Math.max(wishlistMap.get(rw.productId) || 0, rw._count.id));
+      }
+    }
 
     const cartMap = new Map<string, number>();
     for (const c of cartAgg) cartMap.set(c.productId, c._count.id);
+    for (const rc of recCartAgg) {
+      if (rc.productId) {
+        cartMap.set(rc.productId, Math.max(cartMap.get(rc.productId) || 0, rc._count.id));
+      }
+    }
+
+    const viewsMap = new Map<string, number>();
+    for (const rv of recViewsAgg) {
+      if (rv.productId) viewsMap.set(rv.productId, rv._count.id);
+    }
 
     // Group items by productId
     const productStats = new Map<string, {
@@ -129,7 +182,7 @@ export class ProductAnalyticsService {
         : (Array.isArray(p.variants) && p.variants.length > 0
             ? p.variants.reduce((acc: number, v: any) => acc + (v.stockQuantity || v.stock || 0), 0)
             : 0);
-      const views = (p.soldCount || 0) * 3;
+      const views = viewsMap.get(pid) || 0;
       const wishlistAdds = wishlistMap.get(pid) || 0;
       const cartAdds = cartMap.get(pid) || 0;
       const refunds = refundCountMap.get(pid) || 0;

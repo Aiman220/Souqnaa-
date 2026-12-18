@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { prisma } from '../../../database/prisma';
 import { config, EmailProviderId, EmailProviderSelectionMode, resolveEmailConfig } from '../../../config';
 import { NotificationChannel, NotificationDeliveryStatus } from '../notification.types';
@@ -10,6 +12,7 @@ import {
 import {
   EmailAdapter,
   EmailAdapterSendResult,
+  EmailAttachmentPayload,
   EmailErrorCode,
   EmailSendPayload,
   ProviderIdentityHealth,
@@ -43,6 +46,31 @@ export class EmailEngineProvider implements NotificationProvider {
   public providerName = 'EMAIL_ENGINE';
 
   private adapters: Record<EmailProviderId, EmailAdapter>;
+  private cachedBrandLogoBuffer?: Buffer | null;
+
+  private getBrandLogoAttachment(): EmailAttachmentPayload[] | undefined {
+    if (this.cachedBrandLogoBuffer === undefined) {
+      const candidates = [
+        path.resolve(process.cwd(), 'assets', 'brand', 'souqna_app_icon.png'),
+        path.resolve(__dirname, '../../../../assets/brand/souqna_app_icon.png'),
+        path.resolve(process.cwd(), 'backend', 'assets', 'brand', 'souqna_app_icon.png'),
+        path.resolve(process.cwd(), '../apps/customer/assets/images/souqna_app_icon.png'),
+        path.resolve(process.cwd(), 'apps/customer/assets/images/souqna_app_icon.png'),
+      ];
+      const found = candidates.find((p) => fs.existsSync(p));
+      this.cachedBrandLogoBuffer = found ? fs.readFileSync(found) : null;
+    }
+    if (!this.cachedBrandLogoBuffer) return undefined;
+    return [
+      {
+        filename: 'souqna_app_icon.png',
+        content: this.cachedBrandLogoBuffer,
+        contentType: 'image/png',
+        cid: 'souqnaa-app-icon',
+        contentDisposition: 'inline',
+      },
+    ];
+  }
 
   constructor(customAdapters?: Partial<Record<EmailProviderId, EmailAdapter>>) {
     this.adapters = {
@@ -301,9 +329,46 @@ export class EmailEngineProvider implements NotificationProvider {
     return `email_${templateKey || 'DIRECT'}_${emailHash}_${crypto.randomUUID()}`;
   }
 
+  private isPlaceholderCustomerName(val: unknown): boolean {
+    if (typeof val !== 'string') return true;
+    const trimmed = val.trim().toLowerCase();
+    return (
+      !trimmed ||
+      trimmed === 'عميلنا العزيز' ||
+      trimmed === 'عميل سوقناا' ||
+      trimmed === 'valued customer' ||
+      trimmed === 'valued user' ||
+      trimmed === 'customer'
+    );
+  }
+
+  private extractExplicitRecipientName(source?: Record<string, any>): string | undefined {
+    if (!source || typeof source !== 'object') return undefined;
+    const combined = [source.firstName, source.lastName]
+      .filter((v) => typeof v === 'string' && v.trim())
+      .join(' ')
+      .trim();
+    const candidates = [
+      source.name,
+      source.customerName,
+      source.userName,
+      source.fullName,
+      source.recipientName,
+      combined,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && !this.isPlaceholderCustomerName(candidate)) {
+        return candidate.trim();
+      }
+    }
+    return undefined;
+  }
+
   private async resolveRecipient(params: ProviderSendParams): Promise<{ email?: string; name?: string }> {
     let email = params.recipientEmail || params.data?.recipientEmail || params.metadata?.recipientEmail;
-    let recipientName = params.data?.name || params.metadata?.name;
+    let recipientName =
+      this.extractExplicitRecipientName(params.data) ||
+      this.extractExplicitRecipientName(params.metadata);
 
     if ((!email || !recipientName) && params.recipientId && params.recipientId !== 'direct') {
       try {
@@ -313,9 +378,64 @@ export class EmailEngineProvider implements NotificationProvider {
         });
         if (!email && user?.email) email = user.email;
         if (!recipientName && user) {
-          recipientName = `${user.firstName || ''} ${user.lastName || ''}`.trim();
+          const fullName = `${user.firstName || ''} ${user.lastName || ''}`.trim();
+          if (!this.isPlaceholderCustomerName(fullName)) {
+            recipientName = fullName;
+          }
         }
       } catch (_) {}
+    }
+
+    // Fallback: when called directly with only an email (e.g., EMAIL_VERIFICATION OTP or password reset),
+    // resolve the customer's real name by looking up their user profile via email.
+    if (!recipientName && email) {
+      const cleanEmail = String(email).trim().toLowerCase();
+      try {
+        let user = await prisma.user.findUnique({
+          where: { email: cleanEmail },
+          select: { firstName: true, lastName: true },
+        });
+        if (!user && typeof prisma.user.findFirst === 'function') {
+          user = await prisma.user.findFirst({
+            where: { email: { equals: String(email).trim(), mode: 'insensitive' } },
+            select: { firstName: true, lastName: true },
+          });
+        }
+        if (user) {
+          const fullName = `${user.firstName || ''} ${user.lastName || ''}`.trim();
+          if (!this.isPlaceholderCustomerName(fullName)) {
+            recipientName = fullName;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // Fallback: resolve customer name from linked order / shipping address if still missing
+    if (!recipientName) {
+      const orderId =
+        params.data?.orderId ||
+        params.metadata?.orderId ||
+        (params.entityType === 'order' ? params.entityId : undefined);
+      if (orderId) {
+        try {
+          const order = await prisma.order.findUnique({
+            where: { id: String(orderId) },
+            select: {
+              user: { select: { firstName: true, lastName: true } },
+              address: { select: { fullName: true } },
+            },
+          });
+          const orderUserName = order?.user
+            ? `${order.user.firstName || ''} ${order.user.lastName || ''}`.trim()
+            : '';
+          const candidate =
+            (!this.isPlaceholderCustomerName(orderUserName) ? orderUserName : '') ||
+            (!this.isPlaceholderCustomerName(order?.address?.fullName) ? String(order?.address?.fullName).trim() : '');
+          if (candidate) {
+            recipientName = candidate;
+          }
+        } catch (_) {}
+      }
     }
 
     return {
@@ -449,8 +569,7 @@ export class EmailEngineProvider implements NotificationProvider {
       ...mergedData,
       name:
         recipientName ||
-        mergedData.customerName ||
-        mergedData.userName ||
+        this.extractExplicitRecipientName(mergedData) ||
         (locale === 'ar' ? 'عميلنا العزيز' : 'Valued Customer'),
       email,
       eventType: mergedData.eventType,
@@ -557,6 +676,9 @@ export class EmailEngineProvider implements NotificationProvider {
       expiryDays: mergedData.expiryDays !== undefined ? Number(mergedData.expiryDays) : undefined,
       discountAmount: mergedData.discountAmount !== undefined ? Number(mergedData.discountAmount) : undefined,
       actionUrl: resolvedActionUrl,
+      brandLogoUrl:
+        mergedData.brandLogoUrl ||
+        (resolveEmailConfig().inlineLogoCid ? 'cid:souqnaa-app-icon' : resolveEmailConfig().brandLogoUrl),
       title: locale === 'ar' ? params.content.titleAr : params.content.titleEn,
       body: locale === 'ar' ? params.content.bodyAr : params.content.bodyEn,
     };
@@ -1083,6 +1205,8 @@ export class EmailEngineProvider implements NotificationProvider {
         }
       : {};
 
+    const inlineAttachments = cfg.inlineLogoCid ? this.getBrandLogoAttachment() : undefined;
+
     const buildPayloadForProvider = (pid: EmailProviderId): EmailSendPayload => ({
       to: email,
       fromEmail: fromEmailForProvider(pid),
@@ -1101,6 +1225,7 @@ export class EmailEngineProvider implements NotificationProvider {
       notificationId: params.notificationId,
       tags: params.tags,
       headers: marketingHeaders,
+      ...(inlineAttachments ? { attachments: inlineAttachments } : {}),
     });
 
     // If locked onto Resend due to prior ambiguous timeout, ONLY attempt Resend with same Idempotency-Key
@@ -1513,7 +1638,37 @@ export class EmailEngineProvider implements NotificationProvider {
         continue;
       }
 
-      const rendered = renderEmailTemplate(item.templateKey, item.locale || 'ar', item.data || {});
+      const batchBrandLogoUrl =
+        item.data?.brandLogoUrl ||
+        (cfg.inlineLogoCid ? 'cid:souqnaa-app-icon' : cfg.brandLogoUrl);
+      let batchRecipientName = this.extractExplicitRecipientName(item.data);
+      if (!batchRecipientName) {
+        try {
+          let user: { firstName: string | null; lastName: string | null } | null = null;
+          if (item.recipientId && item.recipientId !== 'direct') {
+            user = await prisma.user.findUnique({
+              where: { id: item.recipientId },
+              select: { firstName: true, lastName: true },
+            });
+          } else {
+            user = await prisma.user.findUnique({
+              where: { email: cleanEmail },
+              select: { firstName: true, lastName: true },
+            });
+          }
+          if (user) {
+            const fullName = `${user.firstName || ''} ${user.lastName || ''}`.trim();
+            if (!this.isPlaceholderCustomerName(fullName)) {
+              batchRecipientName = fullName;
+            }
+          }
+        } catch (_) {}
+      }
+      const rendered = renderEmailTemplate(item.templateKey, item.locale || 'ar', {
+        ...(item.data || {}),
+        ...(batchRecipientName ? { name: batchRecipientName } : {}),
+        brandLogoUrl: batchBrandLogoUrl,
+      });
       const idempotencyKey =
         item.idempotencyKey ||
         `batch_${item.templateKey}_${emailTrackingService.hashEmail(cleanEmail).slice(0, 12)}_${crypto.randomUUID()}`;
@@ -1530,6 +1685,8 @@ export class EmailEngineProvider implements NotificationProvider {
         };
         continue;
       }
+
+      const inlineBatchAttachments = cfg.inlineLogoCid ? this.getBrandLogoAttachment() : undefined;
 
       eligibleEntries.push({
         idx: i,
@@ -1548,6 +1705,7 @@ export class EmailEngineProvider implements NotificationProvider {
           priority: item.priority || 'P3',
           templateKey: item.templateKey,
           recipientId: item.recipientId || 'direct',
+          ...(inlineBatchAttachments ? { attachments: inlineBatchAttachments } : {}),
         },
       });
     }

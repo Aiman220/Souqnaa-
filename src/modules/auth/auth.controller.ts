@@ -11,6 +11,7 @@ import { AppError } from '../../middleware/error.middleware';
 import { UserRoleType, SellerStatus, MembershipStatus, MembershipAuditChangeType } from '@prisma/client';
 import { otpService } from './otp.service';
 import { smtpEmailProvider } from '../notifications/providers/email.provider';
+import { dispatchLoginSuccessEmail } from './login-notification.helper';
 import { socialAuthService } from './social/social-auth.service';
 import { SocialProvider, SocialAccountType } from './social/social-auth.types';
 import crypto from 'crypto';
@@ -314,6 +315,16 @@ export class AuthController {
       const sanitizedUser = AuthController.sanitizeUser(user, {
         isPhoneVerified,
         ...adminRbac,
+      });
+
+      const loginLocale = (req.headers['accept-language']?.includes('en') ? 'en' : 'ar') as 'ar' | 'en';
+      dispatchLoginSuccessEmail({
+        user,
+        sessionId: tokens.sessionId,
+        method: 'PASSWORD',
+        locale: loginLocale,
+        ipAddress: req.ip || req.socket?.remoteAddress,
+        deviceInfo: (req.headers['user-agent'] as string | undefined) || (req.headers['x-app-platform'] as string | undefined),
       });
 
       ResponseUtil.success(res, {
@@ -670,11 +681,15 @@ export class AuthController {
       }
 
       // Delegate strictly to verified social auth pipeline with audience, expiry & signature checks
+      const locale = (req.headers['accept-language']?.includes('en') ? 'en' : 'ar') as 'ar' | 'en';
       const result = await socialAuthService.authenticateSocialLogin({
         provider: SocialProvider.GOOGLE,
         credential: rawToken,
         applicationType: SocialAccountType.CUSTOMER,
         platform: platform || (req.headers['x-app-platform'] as string | undefined),
+        ipAddress: req.ip || req.socket?.remoteAddress,
+        deviceInfo: (req.headers['user-agent'] as string | undefined) || (req.headers['x-app-platform'] as string | undefined),
+        locale,
       });
 
       const message = result.isNewAccount
@@ -707,11 +722,15 @@ export class AuthController {
         throw new AppError('جلسة تسجيل الدخول الاجتماعي منتهية الصلاحية أو غير صالحة', 401, 'SOCIAL_SESSION_EXPIRED');
       }
 
+      const locale = (req.headers['accept-language']?.includes('en') ? 'en' : 'ar') as 'ar' | 'en';
       const result = await socialAuthService.authenticateSocialLogin({
         provider,
         credential,
         applicationType: applicationType || SocialAccountType.CUSTOMER,
         platform,
+        ipAddress: req.ip || req.socket?.remoteAddress,
+        deviceInfo: (req.headers['user-agent'] as string | undefined) || (req.headers['x-app-platform'] as string | undefined),
+        locale,
       });
 
       const message = result.isNewAccount
@@ -1052,6 +1071,9 @@ export class AuthController {
         credential: credentialToken,
         applicationType: oauthState.role,
         platform: oauthState.platform,
+        ipAddress: req.ip || req.socket?.remoteAddress,
+        deviceInfo: req.headers['user-agent'] as string | undefined,
+        locale: req.headers['accept-language']?.includes('en') ? 'en' : 'ar',
       });
 
       // Persist verified session in PostgreSQL for client poll and single-use exchange

@@ -18,6 +18,9 @@ export interface SocialAuthLoginInput {
   credential: string;
   applicationType: SocialAccountType;
   platform?: 'android' | 'ios' | 'web' | 'windows' | string;
+  ipAddress?: string;
+  deviceInfo?: string;
+  locale?: 'ar' | 'en';
 }
 
 export interface SocialAuthLinkInput {
