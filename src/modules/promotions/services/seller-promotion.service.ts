@@ -1230,18 +1230,6 @@ class SellerPromotionService {
     const msg = messages[eventType];
     if (!msg) return;
 
-    await prisma.notification.create({
-      data: {
-        userId: seller.userId,
-        titleAr: msg.titleAr,
-        titleEn: msg.titleAr,
-        bodyAr: msg.bodyAr,
-        bodyEn: msg.bodyAr,
-        type: eventType as any,
-        data: JSON.stringify({ promotionId }),
-      },
-    });
-
     notificationDispatcher.dispatch({
       eventId: randomUUID(),
       idempotencyKey: `seller_promo_${promotionId}_${eventType}`,

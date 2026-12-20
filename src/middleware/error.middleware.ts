@@ -9,7 +9,8 @@ export class AppError extends Error {
     public statusCode = 500,
     public code?: string,
     public fieldErrors?: Record<string, string[]>,
-    public localizedMessage?: { ar: string; en: string }
+    public localizedMessage?: { ar: string; en: string },
+    public retryAfterSeconds?: number
   ) {
     super(message);
     Object.setPrototypeOf(this, new.target.prototype);
@@ -54,10 +55,18 @@ export const errorHandler = (
   if (err instanceof AppError || (err && typeof err.statusCode === 'number')) {
     const statusCode = err.statusCode || 400;
     const msg = err.messageAr || err.message || 'Error';
+    const retryAfter =
+      typeof err.retryAfterSeconds === 'number' && Number.isFinite(err.retryAfterSeconds) && err.retryAfterSeconds > 0
+        ? Math.max(1, Math.ceil(err.retryAfterSeconds))
+        : undefined;
+    if (statusCode === 429 && retryAfter !== undefined) {
+      res.setHeader('Retry-After', String(retryAfter));
+    }
     ResponseUtil.error(res, msg, statusCode, err.fieldErrors, {
       code: err.code || ResponseUtil.defaultErrorCodeForStatus(statusCode),
       requestId,
       localizedMessage: err.localizedMessage,
+      details: retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : undefined,
     });
     return;
   }

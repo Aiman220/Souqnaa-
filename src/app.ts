@@ -10,6 +10,7 @@ import fs from 'fs';
 import { config } from './config';
 import { errorHandler } from './middleware/error.middleware';
 import { globalLimiter } from './middleware/rate-limiter.middleware';
+import { resolveTrustProxySetting } from './utils/client-ip.util';
 import { requestIdMiddleware } from './middleware/request-id.middleware';
 import { performanceLoggerMiddleware } from './middleware/performance-logger.middleware';
 import { backendTelemetry } from './services/telemetry/backend-telemetry.service';
@@ -95,13 +96,15 @@ import {
   adminSellerPerformanceRouter,
 } from './modules/seller-performance/seller-performance.routes';
 import integrityRoutes from './modules/integrity/integrity.routes';
+import { legalPublicRoutes, legalAdminRoutes } from './modules/legal/legal.routes';
 
 export const createApp = (): Application => {
   const app = express();
 
   // Disable automatic ETag generation for API routes to prevent 304 empty responses in Flutter Web
   app.set('etag', false);
-  app.set('trust proxy', 1);
+  // Render = 1 hop; Cloudflare -> Render = 2 hops (override via TRUST_PROXY_HOPS)
+  app.set('trust proxy', resolveTrustProxySetting());
 
   // Security & Middleware
   app.use(
@@ -249,6 +252,7 @@ export const createApp = (): Application => {
       'RateLimit-Limit',
       'RateLimit-Remaining',
       'RateLimit-Reset',
+      'Retry-After',
       'ETag',
       'Content-Range',
       'Accept-Ranges',
@@ -286,6 +290,8 @@ export const createApp = (): Application => {
       '/config/remote',
       '/remote-config',
       '/app-lifecycle/public',
+      '/legal/documents',
+      '/legal/contact',
       '/products',
       '/promotions/customer/banners',
       '/flash-sales/customer',
@@ -804,6 +810,10 @@ export const createApp = (): Application => {
   app.use(`${p}/seller/me`, sellerPerformanceRouter);
   app.use(`${p}/sellers/me`, sellerPerformanceRouter);
   app.use(`${p}/admin`, adminSellerPerformanceRouter);
+
+  // Dynamic Legal Document CMS (Privacy Policy, Terms & Conditions, Acceptance Tracking)
+  app.use(`${p}/legal`, legalPublicRoutes);
+  app.use(`${p}/admin/legal`, legalAdminRoutes);
 
   // 404 Route handler — do NOT echo raw req.originalUrl to avoid reflected path info leakage
   app.use((req: Request, res: Response) => {

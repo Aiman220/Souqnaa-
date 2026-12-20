@@ -17,6 +17,7 @@ import { SocialProvider, SocialAccountType } from './social/social-auth.types';
 import crypto from 'crypto';
 import { config } from '../../config';
 import { MembershipEligibilityService } from '../membership/membership-eligibility.service';
+import { resolveClientIp } from '../../utils/client-ip.util';
 
 export class AuthController {
   private static sanitizeUser(user: any, extra: Record<string, any> = {}) {
@@ -236,11 +237,11 @@ export class AuthController {
       const { AdminSessionService } = await import('../admin/admin-session.service');
       const lockout = await AdminSessionService.isAccountLocked(cleanEmail);
       if (lockout.locked) {
-        throw new AppError(
-          `تم قفل الحساب مؤقتاً لمدة ${Math.ceil(lockout.lockTtlSeconds / 60)} دقيقة بسبب تكرار المحاولات غير الصحيحة.`,
-          429,
-          'ACCOUNT_LOCKED'
-        );
+        const retrySec = Math.max(1, Math.ceil(lockout.lockTtlSeconds || 60));
+        const waitMins = Math.ceil(retrySec / 60);
+        const arMsg = `تم قفل الحساب مؤقتاً لمدة ${waitMins} دقيقة بسبب تكرار المحاولات غير الصحيحة.`;
+        const enMsg = `Account temporarily locked for ${waitMins} minute(s) due to repeated failed login attempts.`;
+        throw new AppError(arMsg, 429, 'ACCOUNT_LOCKED', undefined, { ar: arMsg, en: enMsg }, retrySec);
       }
 
       const user = await prisma.user.findUnique({
@@ -272,11 +273,11 @@ export class AuthController {
           });
         }
         if (attemptResult.locked) {
-          throw new AppError(
-            'تم تجاوز الحد الأقصى للمحاولات الخاطئة وتم قفل الحساب مؤقتاً لمدة 15 دقيقة.',
-            429,
-            'ACCOUNT_LOCKED'
-          );
+          const retrySec = Math.max(1, Math.ceil(attemptResult.lockTtlSeconds || 900));
+          const waitMins = Math.ceil(retrySec / 60);
+          const arMsg = `تم تجاوز الحد الأقصى للمحاولات الخاطئة وتم قفل الحساب مؤقتاً لمدة ${waitMins} دقيقة.`;
+          const enMsg = `Maximum failed attempts exceeded. Account temporarily locked for ${waitMins} minute(s).`;
+          throw new AppError(arMsg, 429, 'ACCOUNT_LOCKED', undefined, { ar: arMsg, en: enMsg }, retrySec);
         }
         throw new AppError('بيانات الدخول غير صحيحة.', 401);
       }
@@ -417,7 +418,7 @@ export class AuthController {
       const locale = (req.headers['accept-language']?.includes('en') ? 'en' : 'ar') as 'ar' | 'en';
       const correlationId = (req.headers['x-correlation-id'] || req.headers['x-request-id'] || (req as any).requestId) as string | undefined;
       const idempotencyKey = (req.headers['x-idempotency-key'] || req.headers['idempotency-key']) as string | undefined;
-      const requestIp = req.ip || req.socket?.remoteAddress;
+      const requestIp = resolveClientIp(req);
       const result = await otpService.generateAndSendOtp({
         target,
         type,
@@ -425,6 +426,7 @@ export class AuthController {
         correlationId,
         requestIp,
         idempotencyKey,
+        skipIpRateLimit: Boolean((req as any)._otpIpLimitChecked),
       });
       ResponseUtil.success(res, result, locale === 'ar' ? 'تم إرسال رمز التحقق بنجاح' : 'OTP sent successfully');
     } catch (error) {
@@ -456,7 +458,7 @@ export class AuthController {
       const locale = (req.headers['accept-language']?.includes('en') ? 'en' : 'ar') as 'ar' | 'en';
       const correlationId = (req.headers['x-correlation-id'] || req.headers['x-request-id'] || (req as any).requestId) as string | undefined;
       const idempotencyKey = (req.headers['x-idempotency-key'] || req.headers['idempotency-key']) as string | undefined;
-      const requestIp = req.ip || req.socket?.remoteAddress;
+      const requestIp = resolveClientIp(req);
       const result = await otpService.sendPasswordResetOtp(email, locale, {
         correlationId,
         requestIp,
@@ -1304,10 +1306,49 @@ export class AuthController {
     }
   }
 
+  static async getDeleteAccountEligibility(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const userId = req.user!.userId;
+      const { LegalService } = await import('../legal/legal.service');
+      const eligibility = await LegalService.checkCustomerDeletionEligibility(userId);
+      ResponseUtil.success(res, eligibility);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   static async deleteAccount(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const userId = req.user!.userId;
-      const { reason } = req.body || {};
+      const { reason, acknowledgedRetention } = req.body || {};
+
+      // Enforce customer eligibility check (active orders, refunds, disputes, wallet balance)
+      // Sellers must use the dedicated seller financial clearance closure endpoint.
+      const userRecord = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
+      if (userRecord?.role === 'SELLER') {
+        throw new AppError(
+          'حسابات البائعين تخضع لمسار براءة الذمة المالية وإغلاق المتجر المخصص.',
+          409,
+          'SELLER_CLOSURE_FLOW_REQUIRED'
+        );
+      }
+
+      const { LegalService } = await import('../legal/legal.service');
+      const eligibility = await LegalService.checkCustomerDeletionEligibility(userId);
+      if (!eligibility.eligible) {
+        throw new AppError(
+          `لا يمكن إتمام حذف الحساب حالياً لوجود التزامات قائمة:\n${eligibility.reasonsAr.join('\n')}`,
+          409,
+          'ACCOUNT_DELETION_BLOCKED',
+          undefined,
+          {
+            ar: `لا يمكن إتمام حذف الحساب حالياً لوجود التزامات قائمة: ${eligibility.reasonsAr.join(' • ')}`,
+            en: `Account deletion is currently blocked by active obligations: ${eligibility.reasonsEn.join(' • ')}`,
+          }
+        );
+      }
+
+      const submittedAt = new Date().toISOString();
 
       await prisma.user.update({
         where: { id: userId },
@@ -1321,11 +1362,27 @@ export class AuthController {
           userId,
           action: 'USER_ACCOUNT_DELETED',
           resource: 'users',
-          details: JSON.stringify({ reason: reason || 'Customer requested account deletion' }),
+          ipAddress: req.ip || req.socket?.remoteAddress,
+          userAgent: req.headers['user-agent'] as string | undefined,
+          details: JSON.stringify({
+            reason: reason || 'Customer requested account deletion',
+            acknowledgedRetention: Boolean(acknowledgedRetention),
+            submittedAt,
+            legalRetentionApplied: true,
+          }),
         },
       });
 
-      ResponseUtil.success(res, null, 'تم إغلاق وحذف الحساب بنجاح.');
+      ResponseUtil.success(
+        res,
+        {
+          status: 'DEACTIVATED_PENDING_RETENTION_REVIEW',
+          submittedAt,
+          retentionNoticeAr: eligibility.retentionNoticeAr,
+          retentionNoticeEn: eligibility.retentionNoticeEn,
+        },
+        'تم تقديم طلب إغلاق وحذف الحساب بنجاح وإلغاء جميع جلسات الدخول.'
+      );
     } catch (error) {
       next(error);
     }
@@ -1360,12 +1417,22 @@ export class AuthController {
         where: { key: `user_settings_${userId}` },
       });
 
-      let userSettings = defaultSettings;
+      let userSettings = { ...defaultSettings };
       if (record?.value) {
         try {
           userSettings = { ...defaultSettings, ...JSON.parse(record.value) };
         } catch (_) {}
       }
+
+      // Hydrate quick notification flags from canonical NotificationPreference rows
+      try {
+        const { notificationPreferenceService } = await import('../notifications/services/notification-preference.service');
+        const prefs = await notificationPreferenceService.getUserPreferences(userId);
+        if (prefs.ORDER) userSettings.notifyOrderUpdates = prefs.ORDER.pushEnabled;
+        if (prefs.PROMOTION) userSettings.notifyPromotions = prefs.PROMOTION.pushEnabled;
+        if (prefs.CHAT) userSettings.notifyChatMessages = prefs.CHAT.pushEnabled;
+        (userSettings as any).notifyRewards = prefs.REWARDS ? prefs.REWARDS.pushEnabled : true;
+      } catch (_) {}
 
       await redis.set(`user:settings:${userId}`, JSON.stringify(userSettings), 600).catch(() => {});
 
@@ -1424,6 +1491,17 @@ export class AuthController {
           group: 'customer_settings',
         },
       });
+
+      // Keep canonical NotificationPreference rows in sync with quick notification toggles
+      if (
+        typeof incoming.notifyOrderUpdates === 'boolean' ||
+        typeof incoming.notifyPromotions === 'boolean' ||
+        typeof incoming.notifyChatMessages === 'boolean' ||
+        typeof incoming.notifyRewards === 'boolean'
+      ) {
+        const { notificationPreferenceService } = await import('../notifications/services/notification-preference.service');
+        await notificationPreferenceService.syncQuickSettings(userId, incoming);
+      }
 
       await redis.set(`user:settings:${userId}`, JSON.stringify(merged), 600).catch(() => {});
 

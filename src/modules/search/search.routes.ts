@@ -9,7 +9,13 @@ import { visualSearchService } from './visual/visual-search.service';
 import { catalogVisualIndexService } from './visual/catalog-visual-index.service';
 import { validateImageBuffer } from './visual/image-hasher.util';
 import { AppError } from '../../middleware/error.middleware';
-import { searchLimiter } from '../../middleware/rate-limiter.middleware';
+import {
+  searchLimiter,
+  createSharedRateLimitStore,
+  sendRateLimitResponse,
+} from '../../middleware/rate-limiter.middleware';
+import { config } from '../../config';
+import { hashClientIp, resolveClientIp } from '../../utils/client-ip.util';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
 
 const router = Router();
@@ -28,15 +34,27 @@ const visualUpload = multer({
 });
 
 // Stricter rate limiter specifically for visual search to protect computation & storage
+const visualSearchWindowMs = 60 * 1000;
 const visualSearchLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
-  max: 30, // 30 visual searches per minute per IP
-  message: {
-    success: false,
-    message: 'Too many visual search requests. Please slow down.',
-  },
+  windowMs: visualSearchWindowMs,
+  max: config.env === 'development' ? 1000 : (config.rateLimits.visualSearchPerMinute || 30),
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { xForwardedForHeader: false },
+  store: createSharedRateLimitStore({ prefix: 'visual_search', windowMs: visualSearchWindowMs, pgFallback: false }),
+  keyGenerator: (req) => {
+    const userId = (req as any).user?.userId;
+    if (userId) return `u:${userId}`;
+    return `ip:${hashClientIp(resolveClientIp(req))}`;
+  },
+  handler: (req, res) => {
+    sendRateLimitResponse(req, res, {
+      code: 'VISUAL_SEARCH_RATE_LIMITED',
+      ar: 'تم تجاوز حد طلبات البحث بالصورة. يرجى الانتظار {seconds} ثانية.',
+      en: 'Too many visual search requests. Please wait {seconds} seconds and try again.',
+      fallbackWindowMs: visualSearchWindowMs,
+    });
+  },
 });
 
 // ── 1. Full Catalog Search ──────────────────────────────────────────────────

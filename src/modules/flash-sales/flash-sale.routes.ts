@@ -8,20 +8,37 @@ import { FlashSaleStatus, FlashSaleItemStatus, FlashSaleReservationStatus } from
 import rateLimit from 'express-rate-limit';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
 import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
+import { config } from '../../config';
+import { hashClientIp, resolveClientIp } from '../../utils/client-ip.util';
+import {
+  createSharedRateLimitStore,
+  sendRateLimitResponse,
+} from '../../middleware/rate-limiter.middleware';
 
 const router = Router();
 
-// Anti-bot & high-traffic rate limiter for reservations
+// Anti-bot & high-traffic rate limiter for reservations (shared Redis + PG fallback)
+const reservationWindowMs = 15 * 1000;
 const reservationLimiter = rateLimit({
-  windowMs: 15 * 1000, // 15 seconds
-  max: 10, // max 10 reservation attempts per 15s
-  message: {
-    success: false,
-    message: 'Too many reservation requests. Please slow down.',
-    errorCode: 'FLASH_SALE_RATE_LIMITED',
-  },
+  windowMs: reservationWindowMs,
+  max: config.env === 'development' ? 1000 : (config.rateLimits.flashSaleReservationPer15Sec || 15),
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { xForwardedForHeader: false },
+  store: createSharedRateLimitStore({ prefix: 'flash_sale_res', windowMs: reservationWindowMs, pgFallback: true }),
+  keyGenerator: (req) => {
+    const userId = (req as any).user?.userId;
+    if (userId) return `u:${userId}`;
+    return `ip:${hashClientIp(resolveClientIp(req))}`;
+  },
+  handler: (req, res) => {
+    sendRateLimitResponse(req, res, {
+      code: 'FLASH_SALE_RATE_LIMITED',
+      ar: 'تم إرسال طلبات حجز كثيرة خلال فترة قصيرة. يرجى الانتظار {seconds} ثانية.',
+      en: 'Too many reservation requests. Please wait {seconds} seconds and try again.',
+      fallbackWindowMs: reservationWindowMs,
+    });
+  },
 });
 
 // GET /api/v1/flash-sales — List all public campaigns

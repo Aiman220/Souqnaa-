@@ -6485,6 +6485,8 @@ router.get('/audit-logs', requirePermission('audit:view'), async (req: Request, 
 const DEFAULT_SYSTEM_SETTINGS = [
   { key: 'app_name', value: 'سوقناا', type: 'string', group: 'general' },
   { key: 'support_email', value: 'support@souqnaa.online', type: 'string', group: 'general' },
+  { key: 'privacy_email', value: 'privacy@souqnaa.com', type: 'string', group: 'legal' },
+  { key: 'official_website', value: 'https://www.souqnaa.com', type: 'string', group: 'legal' },
   { key: 'support_phone', value: '+966500000000', type: 'string', group: 'general' },
   { key: 'maintenance_mode', value: 'false', type: 'boolean', group: 'general' },
   { key: 'default_commission_rate', value: '10', type: 'number', group: 'finance' },

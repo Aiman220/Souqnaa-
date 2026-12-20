@@ -467,10 +467,15 @@ export class NotificationDispatcher {
     const allowedChannels = channelAllowlist
       ? preferenceResult.allowedChannels.filter((channel) => channelAllowlist.includes(channel))
       : preferenceResult.allowedChannels;
-    const fallbackChannels = channelAllowlist
-      ? channelAllowlist.filter((channel) => channel === NotificationChannel.IN_APP)
-      : [NotificationChannel.IN_APP, NotificationChannel.PUSH];
-    const effectiveChannels = allowedChannels.length > 0 ? allowedChannels : fallbackChannels;
+
+    // Respect explicit user opt-out instead of overriding with default channels
+    if (allowedChannels.length === 0) {
+      return {
+        deduplicated: false,
+        allowedChannels: [],
+      };
+    }
+    const effectiveChannels = allowedChannels;
 
     const hasInApp = effectiveChannels.includes(NotificationChannel.IN_APP);
     const hasExternalChannels = effectiveChannels.some(

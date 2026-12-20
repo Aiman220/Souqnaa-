@@ -26,6 +26,9 @@ async function main() {
         storeName: 'متجر السلام',
       });
       assert(r.html.includes('souqna_app_icon.png'), `${k} ${loc} missing brand logo image`);
+      assert(r.html.includes('https://') && r.html.includes('/api/v1/storage/file/branding/souqna_app_icon.png'), `${k} ${loc} must use public HTTPS EMAIL_LOGO_URL`);
+      assert(!r.html.includes('cid:'), `${k} ${loc} must not reference cid: by default`);
+      assert(r.html.includes(loc === 'ar' ? 'dir="rtl"' : 'dir="ltr"'), `${k} ${loc} wrong text direction`);
       assert(r.html.includes('<img src="'), `${k} ${loc} missing <img> tag`);
       assert(r.html.includes('alt="'), `${k} ${loc} missing alt text`);
       assert(r.html.includes(testName), `${k} ${loc} missing customer name (${testName})`);
@@ -73,10 +76,77 @@ async function main() {
   const customHtml = renderEmailTemplate('WELCOME', 'ar', { brandLogoUrl: 'https://cdn.example.com/logo.png' }).html;
   assert(customHtml.includes('https://cdn.example.com/logo.png'), 'custom logo URL not applied');
 
-  // 5. Inline CID override works (used by provider engine when EMAIL_INLINE_LOGO_CID=true)
-  const cidHtml = renderEmailTemplate('WELCOME', 'ar', { brandLogoUrl: 'cid:souqnaa-app-icon' }).html;
-  assert(cidHtml.includes('src="cid:souqnaa-app-icon"'), 'CID logo override not applied');
+  // 5. Inline CID is blocked unless explicitly paired with an inline attachment
+  const blockedCidHtml = renderEmailTemplate('WELCOME', 'ar', { brandLogoUrl: 'cid:souqnaa-app-icon' }).html;
+  assert(blockedCidHtml.includes('src="cid:souqnaa-app-icon"') === false, 'CID logo must be blocked without explicit inline attachment');
+  assert(blockedCidHtml.includes('https://'), 'fallback logo must be an absolute HTTPS URL');
+
+  const cidHtml = renderEmailTemplate('WELCOME', 'ar', {
+    brandLogoUrl: 'cid:souqnaa-app-icon',
+    allowInlineCidLogo: true,
+  }).html;
+  assert(cidHtml.includes('src="cid:souqnaa-app-icon"'), 'CID logo override must work when allowInlineCidLogo=true');
   assert(defaultHtml.includes('src="cid:souqnaa-app-icon"') === false, 'default should not be CID');
+
+  // 5b. Private R2 / presigned / HTTP / localhost logo URLs are rejected and replaced with safe public HTTPS URL
+  const unsafeUrls = [
+    'https://49cfa6aa0b990dada1989f72df796a7f.eu.r2.cloudflarestorage.com/sogana/branding/souqna_app_icon.png',
+    'https://example.com/logo.png?X-Amz-Signature=deadbeef',
+    'http://insecure.example.com/logo.png',
+    'https://localhost:3000/branding/souqna_app_icon.png',
+  ];
+  for (const unsafeUrl of unsafeUrls) {
+    const safeHtml = renderEmailTemplate('COINS_REWARD', 'ar', { brandLogoUrl: unsafeUrl }).html;
+    assert(!safeHtml.includes(unsafeUrl), `Unsafe logo URL must be rejected: ${unsafeUrl}`);
+    assert(safeHtml.includes('souqna_app_icon.png'), 'Must fall back to official PNG logo');
+    assert(!safeHtml.includes('cid:'), 'Fallback must never emit cid:');
+  }
+
+  // 5c. EmailEngineProvider never emits cid: when attachment file is missing or inlineLogoCid=false
+  const prevCidFlag = process.env.EMAIL_INLINE_LOGO_CID;
+  try {
+    process.env.EMAIL_INLINE_LOGO_CID = 'false';
+    const disabledRes = (engine as any).resolveLogoForPayload(
+      { inlineLogoCid: false, brandLogoUrl: 'https://souqnaa.onrender.com/api/v1/storage/file/branding/souqna_app_icon.png' },
+      'cid:souqnaa-app-icon'
+    );
+    assert.strictEqual(disabledRes.allowInlineCidLogo, false);
+    assert.strictEqual(disabledRes.attachments, undefined);
+    assert(disabledRes.brandLogoUrl.startsWith('https://'), 'Must use HTTPS logo URL when inlineLogoCid=false');
+
+    // Simulate missing logo buffer while inlineLogoCid=true
+    (engine as any).cachedBrandLogoBuffer = null;
+    const missingBufRes = (engine as any).resolveLogoForPayload({
+      inlineLogoCid: true,
+      brandLogoUrl: 'https://souqnaa.onrender.com/api/v1/storage/file/branding/souqna_app_icon.png',
+    });
+    assert.strictEqual(missingBufRes.allowInlineCidLogo, false);
+    assert.strictEqual(missingBufRes.attachments, undefined);
+    assert(!missingBufRes.brandLogoUrl.startsWith('cid:'), 'Must NOT emit cid: when attachment buffer is missing');
+    (engine as any).cachedBrandLogoBuffer = undefined;
+  } finally {
+    if (prevCidFlag === undefined) delete process.env.EMAIL_INLINE_LOGO_CID;
+    else process.env.EMAIL_INLINE_LOGO_CID = prevCidFlag;
+  }
+
+  // 5d. Verify key event mappings requested for regression (including ORDER_CONFIRMED & STORE_VERIFICATION)
+  const expectedEventMappings: Array<[string, string, string]> = [
+    ['COINS_REWARD', 'CUSTOMER', 'COINS_REWARD'],
+    ['ORDER_DELIVERED', 'CUSTOMER', 'ORDER_DELIVERED'],
+    ['ORDER_CONFIRMED', 'CUSTOMER', 'ORDER_CONFIRMATION'],
+    ['ORDER_SHIPPED', 'CUSTOMER', 'ORDER_SHIPPED'],
+    ['STORE_VERIFICATION_APPROVED', 'SELLER', 'SELLER_NOTIFICATION'],
+    ['PASSWORD_RESET', 'CUSTOMER', 'PASSWORD_RESET'],
+    ['EMAIL_VERIFICATION', 'CUSTOMER', 'EMAIL_VERIFICATION'],
+  ];
+  for (const [eventType, recipientType, expectedKey] of expectedEventMappings) {
+    const resolvedKey = engine.resolveTemplateFromEvent({
+      recipientId: 'direct',
+      content: { titleAr: 't', titleEn: 't', bodyAr: 'b', bodyEn: 'b' },
+      metadata: { eventType, recipientType },
+    });
+    assert.strictEqual(resolvedKey, expectedKey, `Event ${eventType} should map to ${expectedKey}`);
+  }
 
   // 6. Resend adapter maps payload.attachments (with cid) into API body
   const resendAdapter = new ResendEmailAdapter();

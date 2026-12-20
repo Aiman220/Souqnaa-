@@ -542,34 +542,12 @@ router.post(
           });
           if (!existingClaim) newlyGrantedCount += 1;
 
-          // 2. Create in-app notification
-          const notif = await prisma.notification.create({
-            data: {
-              userId: customerId,
-              titleAr: notificationTitleAr,
-              titleEn: notificationTitleEn,
-              bodyAr: notificationBodyAr,
-              bodyEn: notificationBodyEn,
-              type: 'STORE_PROMOTION_TO_FOLLOWERS',
-              data: JSON.stringify({
-                type: 'VOUCHER_RECEIVED',
-                voucherId: voucher.id,
-                voucherCode: voucher.code,
-                storeId: store?.id,
-                storeSlug: store?.slug,
-                storeName,
-                discountText,
-                discountValue: voucher.discountValue,
-                discountType: voucher.discountType,
-              }),
-            },
-          });
-
-          notificationDispatcher.dispatch({
+          // 2. Dispatch notification through canonical pipeline so user COUPON preferences & quiet hours are respected
+          const dispatchResult = await notificationDispatcher.dispatch({
             eventId: randomUUID(),
             idempotencyKey: `voucher_gift_${voucher.id}_${customerId}`,
             eventType: 'VOUCHER_RECEIVED',
-            category: NotificationCategory.PROMOTION,
+            category: NotificationCategory.COUPON,
             priority: NotificationPriority.NORMAL,
             recipientId: customerId,
             recipientType: AppType.CUSTOMER,
@@ -583,22 +561,27 @@ router.post(
               voucherId: voucher.id,
               voucherCode: voucher.code,
               storeId: store?.id,
+              storeSlug: store?.slug,
+              storeName,
               discountText,
+              discountValue: voucher.discountValue,
+              discountType: voucher.discountType,
               deepLink: 'souqnaa://vouchers',
             },
             createdAt: new Date(),
-          }).catch(() => {});
+          }).catch(() => null);
 
-          // 3. Socket real-time push
+          // 3. Emit voucher:received real-time event (notification:received is already emitted by dispatcher when IN_APP/REAL_TIME allowed)
           try {
             const socketSvc = (await import('../../../services/websocket/socket.service')).SocketService.get();
-            socketSvc?.emitToUser(customerId, 'notification:new', notif);
-            socketSvc?.emitToUser(customerId, 'voucher:received', {
-              voucherId: voucher.id,
-              voucherCode: voucher.code,
-              storeName,
-              discountText,
-            });
+            if (dispatchResult?.channelsSent?.includes('REAL_TIME' as any)) {
+              socketSvc?.emitToUser(customerId, 'voucher:received', {
+                voucherId: voucher.id,
+                voucherCode: voucher.code,
+                storeName,
+                discountText,
+              });
+            }
           } catch (_) {}
         } catch (_) {}
       }

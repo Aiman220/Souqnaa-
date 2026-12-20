@@ -7,6 +7,8 @@
  * Apple Mail (macOS/iOS), Samsung Email, Android stock/third-party clients, Yahoo, and Thunderbird.
  */
 
+import { isSafePublicHttpsLogoUrl, resolveEmailLogoUrl } from '../../../config';
+
 export type EmailTemplateKey =
   | 'WELCOME'
   | 'DAILY_CHECKIN'
@@ -122,6 +124,7 @@ export interface EmailTemplateData {
   actionUrl?: string;
   actionText?: string;
   brandLogoUrl?: string;
+  allowInlineCidLogo?: boolean;
   [key: string]: any;
 }
 
@@ -161,28 +164,17 @@ function escapeHtml(value: unknown): string {
 }
 
 function resolveDefaultBrandLogoUrl(): string {
-  if (process.env.EMAIL_BRAND_LOGO_URL?.trim()) {
-    return process.env.EMAIL_BRAND_LOGO_URL.trim();
-  }
-  const rawOrigin = (
-    process.env.BACKEND_PUBLIC_URL ||
-    process.env.RENDER_EXTERNAL_URL ||
-    process.env.API_BASE_URL ||
-    'https://souqnaa.onrender.com'
-  )
-    .replace(/\/api\/v1\/?$/i, '')
-    .replace(/\/+$/, '');
-  return `${rawOrigin}/assets/brand/souqna_app_icon.png`;
+  return resolveEmailLogoUrl();
 }
 
-function sanitizeLogoSrc(rawUrl: unknown): string {
+function sanitizeLogoSrc(rawUrl: unknown, allowCid = false): string {
   const fallback = resolveDefaultBrandLogoUrl();
   const candidate = String(rawUrl || '').trim();
   if (!candidate) return escapeHtml(fallback);
-  if (
-    /^https?:\/\//i.test(candidate) ||
-    /^cid:[a-zA-Z0-9._@-]+$/i.test(candidate)
-  ) {
+  if (isSafePublicHttpsLogoUrl(candidate)) {
+    return escapeHtml(candidate);
+  }
+  if (allowCid && /^cid:[a-zA-Z0-9._@-]+$/i.test(candidate)) {
     return escapeHtml(candidate);
   }
   return escapeHtml(fallback);
@@ -615,6 +607,7 @@ function wrapEmailLayout(options: {
   badgeFg?: string;
   headerAccentColor?: string;
   brandLogoUrl?: string;
+  allowInlineCidLogo?: boolean;
   contentHtml: string;
   footerNote?: string;
 }): string {
@@ -622,7 +615,7 @@ function wrapEmailLayout(options: {
   const badgeBg = options.badgeBg || BRAND_COLORS.orangeSurface;
   const badgeFg = options.badgeFg || BRAND_COLORS.orangeDark;
   const headerTopColor = options.headerAccentColor || BRAND_COLORS.orangeGradientStart;
-  const logoSrc = sanitizeLogoSrc(options.brandLogoUrl);
+  const logoSrc = sanitizeLogoSrc(options.brandLogoUrl, options.allowInlineCidLogo === true);
   const safePreheader = options.preheader ? escapeHtml(options.preheader) : escapeHtml(options.title);
   // Preheader whitespace padding prevents iOS Mail, Apple Mail, Gmail, and Samsung Email
   // from pulling visible header text into the inbox preview snippet.
@@ -742,7 +735,7 @@ function wrapEmailLayout(options: {
               <table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin: 0 auto 10px auto; border-collapse: collapse;">
                 <tr>
                   <td align="center" bgcolor="#FFFFFF" style="background-color: #FFFFFF; border-radius: 16px; border: 2px solid #FFE4D1; padding: 3px;">
-                    <img src="${logoSrc}" alt="${escapeHtml(s.brandAr)} - ${escapeHtml(s.brandEn)}" width="58" height="58" style="display: block; width: 58px; height: 58px; border-radius: 13px; border: 0; outline: none; text-decoration: none;" />
+                    <img src="${logoSrc}" alt="${escapeHtml(s.brandAr)} - ${escapeHtml(s.brandEn)}" width="58" height="58" border="0" style="display: block; width: 58px; height: 58px; max-width: 58px; border-radius: 13px; border: 0; outline: none; text-decoration: none; -ms-interpolation-mode: bicubic; font-family: ${s.fontStack}; font-size: 11px; line-height: 14px; font-weight: 700; color: ${BRAND_COLORS.orangeDark}; text-align: center;" />
                   </td>
                 </tr>
               </table>
@@ -1863,7 +1856,7 @@ export function renderEmailTemplate(
   const rendered = templateFn(locale, data);
   if (data.brandLogoUrl) {
     const defaultEscaped = escapeHtml(resolveDefaultBrandLogoUrl());
-    const customEscaped = sanitizeLogoSrc(data.brandLogoUrl);
+    const customEscaped = sanitizeLogoSrc(data.brandLogoUrl, data.allowInlineCidLogo === true);
     if (customEscaped !== defaultEscaped) {
       return {
         ...rendered,

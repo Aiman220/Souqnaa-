@@ -49,6 +49,9 @@ RUN npm ci --omit=dev && npx prisma generate && npm cache clean --force
 # Copy built JavaScript from builder stage
 COPY --from=builder /usr/src/app/dist ./dist
 
+# Copy static brand assets (email/branding fallback alongside Cloudflare R2)
+COPY assets ./assets
+
 # Create uploads directory structure with proper permissions for unprivileged node user
 RUN mkdir -p ./uploads/branding && chown -R node:node /usr/src/app
 

@@ -5,27 +5,40 @@ import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { cleanAddressText, containsCoordinates } from '../locations/address-sanitizer.util';
 import { config } from '../../config';
+import { hashClientIp, isLoopbackIp, resolveClientIp } from '../../utils/client-ip.util';
+import {
+  createSharedRateLimitStore,
+  sendRateLimitResponse,
+} from '../../middleware/rate-limiter.middleware';
 import { GuestService } from './guest.service';
 
 const router = Router();
 
-// Anti-abuse rate limiter for public guest APIs (§26)
+// Anti-abuse rate limiter for public guest APIs (§26) — shared Redis store with CGNAT-safe headroom
+const guestWindowMs = 60 * 1000;
 const guestLimiter = rateLimit({
-  windowMs: 1 * 60 * 1000, // 1 minute
-  max: config.env === 'development' ? 5000 : 120, // 120 requests per minute
+  windowMs: guestWindowMs,
+  max: config.env === 'development' ? 5000 : (config.rateLimits.guestPerMinute || 180),
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { xForwardedForHeader: false },
+  store: createSharedRateLimitStore({ prefix: 'guest', windowMs: guestWindowMs, pgFallback: false }),
+  keyGenerator: (req) => {
+    const guestId = String(req.headers['x-guest-session-id'] || '').trim();
+    if (guestId && guestId.length >= 6 && guestId.length <= 128) return `g:${guestId}`;
+    return `ip:${hashClientIp(resolveClientIp(req))}`;
+  },
   skip: (req) => {
     if (config.env === 'development') return true;
-    const ip = req.ip || req.socket.remoteAddress || '';
-    return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+    return isLoopbackIp(resolveClientIp(req));
   },
   handler: (req, res) => {
-    ResponseUtil.error(
-      res,
-      'تم تجاوز معدل الطلبات المسموح به كزائر. يرجى الانتظار لحظات والمحاولة مجدداً.',
-      429
-    );
+    sendRateLimitResponse(req, res, {
+      code: 'GUEST_RATE_LIMITED',
+      ar: 'تم تجاوز معدل الطلبات المسموح به كزائر. يرجى الانتظار {seconds} ثانية والمحاولة مجدداً.',
+      en: 'Too many guest requests. Please wait {seconds} seconds and try again.',
+      fallbackWindowMs: guestWindowMs,
+    });
   },
 });
 

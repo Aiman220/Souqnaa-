@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { prisma } from '../../../database/prisma';
-import { config, EmailProviderId, EmailProviderSelectionMode, resolveEmailConfig } from '../../../config';
+import { config, EmailEngineConfig, EmailProviderId, EmailProviderSelectionMode, isSafePublicHttpsLogoUrl, resolveEmailConfig } from '../../../config';
 import { NotificationChannel, NotificationDeliveryStatus } from '../notification.types';
 import {
   NotificationProvider,
@@ -70,6 +70,50 @@ export class EmailEngineProvider implements NotificationProvider {
         contentDisposition: 'inline',
       },
     ];
+  }
+
+  /**
+   * Single source of truth for outgoing email logo rendering & optional inline attachments.
+   * Defaults strictly to a publicly accessible HTTPS PNG URL (EMAIL_LOGO_URL).
+   * Never emits "cid:" unless EMAIL_INLINE_LOGO_CID=true AND the matching inline attachment
+   * buffer was loaded successfully.
+   */
+  private resolveLogoForPayload(
+    cfg: EmailEngineConfig,
+    explicitBrandLogoUrl?: unknown
+  ): {
+    brandLogoUrl: string;
+    attachments?: EmailAttachmentPayload[];
+    allowInlineCidLogo: boolean;
+  } {
+    if (typeof explicitBrandLogoUrl === 'string' && explicitBrandLogoUrl.trim()) {
+      const candidate = explicitBrandLogoUrl.trim();
+      if (isSafePublicHttpsLogoUrl(candidate)) {
+        return {
+          brandLogoUrl: candidate,
+          attachments: undefined,
+          allowInlineCidLogo: false,
+        };
+      }
+    }
+
+    if (cfg.inlineLogoCid) {
+      const inlineAttachments = this.getBrandLogoAttachment();
+      const logoCid = inlineAttachments?.[0]?.cid;
+      if (inlineAttachments?.length && logoCid) {
+        return {
+          brandLogoUrl: `cid:${logoCid}`,
+          attachments: inlineAttachments,
+          allowInlineCidLogo: true,
+        };
+      }
+    }
+
+    return {
+      brandLogoUrl: cfg.brandLogoUrl,
+      attachments: undefined,
+      allowInlineCidLogo: false,
+    };
   }
 
   constructor(customAdapters?: Partial<Record<EmailProviderId, EmailAdapter>>) {
@@ -557,11 +601,14 @@ export class EmailEngineProvider implements NotificationProvider {
     params: ProviderSendParams,
     email: string,
     recipientName?: string,
-    resolvedStore?: { storeName?: string; items?: any[] }
+    resolvedStore?: { storeName?: string; items?: any[] },
+    resolvedLogo?: { brandLogoUrl: string; allowInlineCidLogo: boolean }
   ): { templateKey?: EmailTemplateKey; locale: LocaleCode; subject: string; html: string; text: string } {
     const mergedData = { ...(params.data || {}), ...(params.metadata || {}) };
     const templateKey = this.resolveTemplateFromEvent(params);
     const locale: LocaleCode = (mergedData.locale as LocaleCode) === 'en' ? 'en' : 'ar';
+    const effectiveLogo =
+      resolvedLogo || this.resolveLogoForPayload(resolveEmailConfig(), mergedData.brandLogoUrl);
 
     const resolvedActionUrl =
       this.resolveWebActionUrl(mergedData.actionUrl || params.content.deepLink) ||
@@ -678,9 +725,8 @@ export class EmailEngineProvider implements NotificationProvider {
       expiryDays: mergedData.expiryDays !== undefined ? Number(mergedData.expiryDays) : undefined,
       discountAmount: mergedData.discountAmount !== undefined ? Number(mergedData.discountAmount) : undefined,
       actionUrl: resolvedActionUrl,
-      brandLogoUrl:
-        mergedData.brandLogoUrl ||
-        (resolveEmailConfig().inlineLogoCid ? 'cid:souqnaa-app-icon' : resolveEmailConfig().brandLogoUrl),
+      brandLogoUrl: effectiveLogo.brandLogoUrl,
+      allowInlineCidLogo: effectiveLogo.allowInlineCidLogo,
       title: locale === 'ar' ? params.content.titleAr : params.content.titleEn,
       body: locale === 'ar' ? params.content.bodyAr : params.content.bodyEn,
     };
@@ -705,6 +751,8 @@ export class EmailEngineProvider implements NotificationProvider {
       promotionTitle: fallbackSubject,
       promotionDescription: fallbackBody,
       actionUrl: resolvedActionUrl,
+      brandLogoUrl: effectiveLogo.brandLogoUrl,
+      allowInlineCidLogo: effectiveLogo.allowInlineCidLogo,
     });
 
     return {
@@ -1046,8 +1094,10 @@ export class EmailEngineProvider implements NotificationProvider {
     // 1.5 Resolve real seller store name & items when missing from event payload
     const resolvedStore = await this.resolveStoreContext(params);
 
-    // 2. Render provider-independent Shopee-inspired template
-    const rendered = this.buildRenderedEmail(params, email, recipientName, resolvedStore);
+    // 2. Render provider-independent Shopee-inspired template with verified logo source
+    const mergedLogoInput = (params.data?.brandLogoUrl ?? params.metadata?.brandLogoUrl);
+    const resolvedLogo = this.resolveLogoForPayload(cfg, mergedLogoInput);
+    const rendered = this.buildRenderedEmail(params, email, recipientName, resolvedStore, resolvedLogo);
     const idempotencyKey = this.resolveDeterministicIdempotencyKey(params, email, rendered.templateKey);
 
     // 3. Suppression list check (bounces & spam complaints)
@@ -1207,7 +1257,7 @@ export class EmailEngineProvider implements NotificationProvider {
         }
       : {};
 
-    const inlineAttachments = cfg.inlineLogoCid ? this.getBrandLogoAttachment() : undefined;
+    const inlineAttachments = resolvedLogo.attachments;
 
     const buildPayloadForProvider = (pid: EmailProviderId): EmailSendPayload => ({
       to: email,
@@ -1640,9 +1690,7 @@ export class EmailEngineProvider implements NotificationProvider {
         continue;
       }
 
-      const batchBrandLogoUrl =
-        item.data?.brandLogoUrl ||
-        (cfg.inlineLogoCid ? 'cid:souqnaa-app-icon' : cfg.brandLogoUrl);
+      const batchLogo = this.resolveLogoForPayload(cfg, item.data?.brandLogoUrl);
       let batchRecipientName = this.extractExplicitRecipientName(item.data);
       if (!batchRecipientName) {
         try {
@@ -1669,7 +1717,8 @@ export class EmailEngineProvider implements NotificationProvider {
       const rendered = renderEmailTemplate(item.templateKey, item.locale || 'ar', {
         ...(item.data || {}),
         ...(batchRecipientName ? { name: batchRecipientName } : {}),
-        brandLogoUrl: batchBrandLogoUrl,
+        brandLogoUrl: batchLogo.brandLogoUrl,
+        allowInlineCidLogo: batchLogo.allowInlineCidLogo,
       });
       const idempotencyKey =
         item.idempotencyKey ||
@@ -1688,7 +1737,7 @@ export class EmailEngineProvider implements NotificationProvider {
         continue;
       }
 
-      const inlineBatchAttachments = cfg.inlineLogoCid ? this.getBrandLogoAttachment() : undefined;
+      const inlineBatchAttachments = batchLogo.attachments;
 
       eligibleEntries.push({
         idx: i,

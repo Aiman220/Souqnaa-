@@ -40,6 +40,61 @@ export class NotificationPreferenceService {
     NotificationCategory.SYSTEM,
   ]);
 
+  private static readonly VALID_CATEGORIES = new Set<string>(
+    Object.values(NotificationCategory)
+  );
+
+  private static readonly HHMM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+  public static isValidCategory(category: string): category is NotificationCategory {
+    return NotificationPreferenceService.VALID_CATEGORIES.has(category);
+  }
+
+  public static normalizeCategory(raw: unknown): NotificationCategory | null {
+    if (typeof raw !== 'string') return null;
+    const upper = raw.trim().toUpperCase();
+    if (!NotificationPreferenceService.VALID_CATEGORIES.has(upper)) {
+      return null;
+    }
+    return upper as NotificationCategory;
+  }
+
+  public static isValidTimeHHmm(value: unknown): value is string {
+    return typeof value === 'string' && NotificationPreferenceService.HHMM_REGEX.test(value.trim());
+  }
+
+  private getAllowedCategoriesForRole(userRole: string): NotificationCategory[] {
+    return Object.values(NotificationCategory).filter((cat) => {
+      if (userRole === 'CUSTOMER' && (cat === NotificationCategory.ADMIN || cat === NotificationCategory.SELLER)) {
+        return false;
+      }
+      if (userRole === 'SELLER' && cat === NotificationCategory.ADMIN) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  public getDefaultCategoryPreference(cat: NotificationCategory) {
+    const isMarketing =
+      cat === NotificationCategory.PROMOTION ||
+      cat === NotificationCategory.FLASH_SALE ||
+      cat === NotificationCategory.MEGA_CAMPAIGN ||
+      cat === NotificationCategory.CART_ABANDONMENT ||
+      cat === NotificationCategory.CHAT;
+
+    return {
+      pushEnabled: true,
+      emailEnabled: !isMarketing,
+      smsEnabled: false,
+      inAppEnabled: true,
+      quietHoursEnabled: isMarketing,
+      quietHoursStart: '22:00',
+      quietHoursEnd: '08:00',
+      timezone: 'Asia/Riyadh',
+    };
+  }
+
   /**
    * Get all preferences for a user, filling in defaults for any missing category.
    */
@@ -49,6 +104,7 @@ export class NotificationPreferenceService {
       select: { role: true },
     });
     const userRole = user?.role || 'CUSTOMER';
+    const allowedCategories = new Set<string>(this.getAllowedCategoriesForRole(userRole));
 
     const records = await prisma.notificationPreference.findMany({
       where: { userId },
@@ -56,14 +112,12 @@ export class NotificationPreferenceService {
 
     const map: UserPreferencesMap = {};
     for (const r of records) {
-      if (userRole === 'CUSTOMER' && (r.category === NotificationCategory.ADMIN || r.category === NotificationCategory.SELLER)) {
-        continue;
-      }
-      if (userRole === 'SELLER' && r.category === NotificationCategory.ADMIN) {
+      const normalized = r.category.trim().toUpperCase();
+      if (!allowedCategories.has(normalized)) {
         continue;
       }
 
-      map[r.category] = {
+      map[normalized] = {
         pushEnabled: r.pushEnabled,
         emailEnabled: r.emailEnabled,
         smsEnabled: r.smsEnabled,
@@ -76,32 +130,9 @@ export class NotificationPreferenceService {
     }
 
     // Default for categories not yet saved
-    const allCategories = Object.values(NotificationCategory);
-    for (const cat of allCategories) {
-      if (userRole === 'CUSTOMER' && (cat === NotificationCategory.ADMIN || cat === NotificationCategory.SELLER)) {
-        continue;
-      }
-      if (userRole === 'SELLER' && cat === NotificationCategory.ADMIN) {
-        continue;
-      }
-
+    for (const cat of allowedCategories) {
       if (!map[cat]) {
-        const isMarketing =
-          cat === NotificationCategory.PROMOTION ||
-          cat === NotificationCategory.FLASH_SALE ||
-          cat === NotificationCategory.MEGA_CAMPAIGN ||
-          cat === NotificationCategory.CART_ABANDONMENT;
-
-        map[cat] = {
-          pushEnabled: true,
-          emailEnabled: !isMarketing, // Email off by default for high-volume marketing
-          smsEnabled: false, // SMS off by default to conserve cost
-          inAppEnabled: true,
-          quietHoursEnabled: isMarketing, // Marketing respects quiet hours by default
-          quietHoursStart: '22:00',
-          quietHoursEnd: '08:00',
-          timezone: 'Asia/Riyadh',
-        };
+        map[cat] = this.getDefaultCategoryPreference(cat as NotificationCategory);
       }
     }
 
@@ -125,35 +156,185 @@ export class NotificationPreferenceService {
       timezone?: string;
     }
   ) {
-    // If mandatory, push & in-app cannot be disabled
-    if (this.mandatoryCategories.has(category)) {
-      if (data.pushEnabled === false) data.pushEnabled = true;
-      if (data.inAppEnabled === false) data.inAppEnabled = true;
+    const normalizedCategory = NotificationPreferenceService.normalizeCategory(category);
+    if (!normalizedCategory) {
+      throw new Error(`Invalid notification category: ${String(category)}`);
     }
+
+    const sanitizedData: {
+      pushEnabled?: boolean;
+      emailEnabled?: boolean;
+      smsEnabled?: boolean;
+      inAppEnabled?: boolean;
+      quietHoursEnabled?: boolean;
+      quietHoursStart?: string;
+      quietHoursEnd?: string;
+      timezone?: string;
+    } = {};
+
+    if (typeof data.pushEnabled === 'boolean') sanitizedData.pushEnabled = data.pushEnabled;
+    if (typeof data.emailEnabled === 'boolean') sanitizedData.emailEnabled = data.emailEnabled;
+    if (typeof data.smsEnabled === 'boolean') sanitizedData.smsEnabled = data.smsEnabled;
+    if (typeof data.inAppEnabled === 'boolean') sanitizedData.inAppEnabled = data.inAppEnabled;
+    if (typeof data.quietHoursEnabled === 'boolean') sanitizedData.quietHoursEnabled = data.quietHoursEnabled;
+    if (NotificationPreferenceService.isValidTimeHHmm(data.quietHoursStart)) {
+      sanitizedData.quietHoursStart = data.quietHoursStart.trim();
+    }
+    if (NotificationPreferenceService.isValidTimeHHmm(data.quietHoursEnd)) {
+      sanitizedData.quietHoursEnd = data.quietHoursEnd.trim();
+    }
+    if (typeof data.timezone === 'string' && data.timezone.trim().length > 0) {
+      sanitizedData.timezone = data.timezone.trim();
+    }
+
+    // If mandatory, push & in-app cannot be disabled
+    if (this.mandatoryCategories.has(normalizedCategory)) {
+      if (sanitizedData.pushEnabled === false) sanitizedData.pushEnabled = true;
+      if (sanitizedData.inAppEnabled === false) sanitizedData.inAppEnabled = true;
+    }
+
+    const defaults = this.getDefaultCategoryPreference(normalizedCategory);
 
     return prisma.notificationPreference.upsert({
       where: {
         userId_category: {
           userId,
-          category,
+          category: normalizedCategory,
         },
       },
-      update: {
-        ...data,
-      },
+      update: sanitizedData,
       create: {
         userId,
-        category,
-        pushEnabled: data.pushEnabled ?? true,
-        emailEnabled: data.emailEnabled ?? true,
-        smsEnabled: data.smsEnabled ?? false,
-        inAppEnabled: data.inAppEnabled ?? true,
-        quietHoursEnabled: data.quietHoursEnabled ?? false,
-        quietHoursStart: data.quietHoursStart || '22:00',
-        quietHoursEnd: data.quietHoursEnd || '08:00',
-        timezone: data.timezone || 'Asia/Riyadh',
+        category: normalizedCategory,
+        pushEnabled: sanitizedData.pushEnabled ?? defaults.pushEnabled,
+        emailEnabled: sanitizedData.emailEnabled ?? defaults.emailEnabled,
+        smsEnabled: sanitizedData.smsEnabled ?? defaults.smsEnabled,
+        inAppEnabled: sanitizedData.inAppEnabled ?? defaults.inAppEnabled,
+        quietHoursEnabled: sanitizedData.quietHoursEnabled ?? defaults.quietHoursEnabled,
+        quietHoursStart: sanitizedData.quietHoursStart || defaults.quietHoursStart,
+        quietHoursEnd: sanitizedData.quietHoursEnd || defaults.quietHoursEnd,
+        timezone: sanitizedData.timezone || defaults.timezone,
       },
     });
+  }
+
+  /**
+   * Atomically update quiet hours settings across all allowed categories for a user.
+   */
+  async updateQuietHoursForAllCategories(
+    userId: string,
+    data: {
+      quietHoursEnabled?: boolean;
+      quietHoursStart?: string;
+      quietHoursEnd?: string;
+      timezone?: string;
+    }
+  ): Promise<UserPreferencesMap> {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true },
+    });
+    const userRole = user?.role || 'CUSTOMER';
+    const categories = this.getAllowedCategoriesForRole(userRole);
+
+    const sanitized: {
+      quietHoursEnabled?: boolean;
+      quietHoursStart?: string;
+      quietHoursEnd?: string;
+      timezone?: string;
+    } = {};
+
+    if (typeof data.quietHoursEnabled === 'boolean') {
+      sanitized.quietHoursEnabled = data.quietHoursEnabled;
+    }
+    if (NotificationPreferenceService.isValidTimeHHmm(data.quietHoursStart)) {
+      sanitized.quietHoursStart = data.quietHoursStart.trim();
+    }
+    if (NotificationPreferenceService.isValidTimeHHmm(data.quietHoursEnd)) {
+      sanitized.quietHoursEnd = data.quietHoursEnd.trim();
+    }
+    if (typeof data.timezone === 'string' && data.timezone.trim().length > 0) {
+      sanitized.timezone = data.timezone.trim();
+    }
+
+    if (Object.keys(sanitized).length > 0) {
+      await prisma.$transaction(
+        categories.map((category) => {
+          const defaults = this.getDefaultCategoryPreference(category);
+          return prisma.notificationPreference.upsert({
+            where: {
+              userId_category: {
+                userId,
+                category,
+              },
+            },
+            update: sanitized,
+            create: {
+              userId,
+              category,
+              pushEnabled: defaults.pushEnabled,
+              emailEnabled: defaults.emailEnabled,
+              smsEnabled: defaults.smsEnabled,
+              inAppEnabled: defaults.inAppEnabled,
+              quietHoursEnabled: sanitized.quietHoursEnabled ?? defaults.quietHoursEnabled,
+              quietHoursStart: sanitized.quietHoursStart || defaults.quietHoursStart,
+              quietHoursEnd: sanitized.quietHoursEnd || defaults.quietHoursEnd,
+              timezone: sanitized.timezone || defaults.timezone,
+            },
+          });
+        })
+      );
+    }
+
+    return this.getUserPreferences(userId);
+  }
+
+  /**
+   * Sync quick-toggle notification flags from user settings into canonical NotificationPreference rows.
+   */
+  async syncQuickSettings(
+    userId: string,
+    incoming: Record<string, any>
+  ): Promise<void> {
+    const updates: Array<{ categories: NotificationCategory[]; enabled: boolean }> = [];
+
+    if (typeof incoming.notifyOrderUpdates === 'boolean') {
+      updates.push({
+        categories: [NotificationCategory.ORDER, NotificationCategory.DELIVERY],
+        enabled: incoming.notifyOrderUpdates,
+      });
+    }
+    if (typeof incoming.notifyPromotions === 'boolean') {
+      updates.push({
+        categories: [
+          NotificationCategory.PROMOTION,
+          NotificationCategory.FLASH_SALE,
+          NotificationCategory.COUPON,
+        ],
+        enabled: incoming.notifyPromotions,
+      });
+    }
+    if (typeof incoming.notifyChatMessages === 'boolean') {
+      updates.push({
+        categories: [NotificationCategory.CHAT],
+        enabled: incoming.notifyChatMessages,
+      });
+    }
+    if (typeof incoming.notifyRewards === 'boolean') {
+      updates.push({
+        categories: [NotificationCategory.REWARDS],
+        enabled: incoming.notifyRewards,
+      });
+    }
+
+    for (const group of updates) {
+      for (const category of group.categories) {
+        await this.updateCategoryPreference(userId, category, {
+          pushEnabled: group.enabled,
+          inAppEnabled: group.enabled,
+        });
+      }
+    }
   }
 
   /**
@@ -582,19 +763,22 @@ export class NotificationPreferenceService {
     }
 
     // =========================================================================
-    // B. CUSTOMER & SELLER NOTIFICATION PREFERENCES (PRESERVED)
+    // B. CUSTOMER & SELLER NOTIFICATION PREFERENCES
     // =========================================================================
     const preferences = await this.getUserPreferences(event.recipientId);
-    const catPref = preferences[event.category] || {
-      pushEnabled: true,
-      emailEnabled: true,
-      smsEnabled: false,
-      inAppEnabled: true,
-      quietHoursEnabled: false,
-    };
+    const catPref = preferences[event.category] || this.getDefaultCategoryPreference(event.category);
 
     const isMandatory = this.mandatoryCategories.has(event.category);
     const isQuiet = !event.bypassQuietHours && this.isQuietHoursActive(catPref);
+
+    // If user explicitly disabled IN_APP for a non-mandatory category, remove IN_APP & REAL_TIME
+    if (!isMandatory && catPref.inAppEnabled === false) {
+      const inAppIdx = allowedChannels.indexOf(NotificationChannel.IN_APP);
+      if (inAppIdx !== -1) allowedChannels.splice(inAppIdx, 1);
+      const rtIdx = allowedChannels.indexOf(NotificationChannel.REAL_TIME);
+      if (rtIdx !== -1) allowedChannels.splice(rtIdx, 1);
+      suppressedChannels.push(NotificationChannel.IN_APP, NotificationChannel.REAL_TIME);
+    }
 
     // Push Notification
     if (isMandatory || (catPref.pushEnabled && !isQuiet)) {
@@ -645,7 +829,8 @@ export class NotificationPreferenceService {
         minute: '2-digit',
       });
 
-      const [currentHour, currentMin] = userTimeString.split(':').map(Number);
+      const [rawCurrentHour, currentMin] = userTimeString.split(':').map(Number);
+      const currentHour = rawCurrentHour % 24;
       const currentMinutes = currentHour * 60 + currentMin;
 
       const [startHour, startMin] = (pref.quietHoursStart || '22:00').split(':').map(Number);

@@ -227,6 +227,18 @@ export const config = {
     reportsPerHour: parseInt(process.env.CHAT_RATE_LIMIT_REPORTS_PER_HOUR || '15', 10),
     uploadFilesPer10Min: parseInt(process.env.UPLOAD_RATE_LIMIT_PER_10_MIN || '300', 10),
     uploadUrlsPer10Min: parseInt(process.env.UPLOAD_BY_URL_RATE_LIMIT_PER_10_MIN || '120', 10),
+    globalWindowSeconds: parseInt(process.env.GLOBAL_RATE_LIMIT_WINDOW_SECONDS || '900', 10),
+    globalMax: parseInt(process.env.GLOBAL_RATE_LIMIT_MAX || '5000', 10),
+    // Tuned for shared mobile carrier IPs (CGNAT in Yemen) while per-account lockout stays strict
+    authWindowSeconds: parseInt(process.env.AUTH_RATE_LIMIT_WINDOW_SECONDS || '600', 10),
+    authIpMax: parseInt(process.env.AUTH_RATE_LIMIT_IP_MAX || '60', 10),
+    authAccountMax: parseInt(process.env.AUTH_RATE_LIMIT_ACCOUNT_MAX || '15', 10),
+    otpVerifyWindowSeconds: parseInt(process.env.OTP_VERIFY_RATE_LIMIT_WINDOW_SECONDS || '900', 10),
+    otpVerifyIpMax: parseInt(process.env.OTP_VERIFY_RATE_LIMIT_IP_MAX || '80', 10),
+    otpVerifyTargetMax: parseInt(process.env.OTP_VERIFY_RATE_LIMIT_TARGET_MAX || '15', 10),
+    guestPerMinute: parseInt(process.env.GUEST_RATE_LIMIT_PER_MIN || '180', 10),
+    flashSaleReservationPer15Sec: parseInt(process.env.FLASH_SALE_RESERVATION_RATE_LIMIT || '15', 10),
+    visualSearchPerMinute: parseInt(process.env.VISUAL_SEARCH_RATE_LIMIT_PER_MIN || '30', 10),
   },
 
   appVersion: {
@@ -694,7 +706,7 @@ export function resolveSmsConfig(): SmsEngineConfig {
         perIpMaxRequests:
           typeof ov?.otp?.perIpMaxRequests === 'number'
             ? Math.min(500, Math.max(1, Math.floor(ov.otp.perIpMaxRequests)))
-            : parseBoundedInt(process.env.OTP_RATE_LIMIT_IP_MAX, 15, 1, 500),
+            : parseBoundedInt(process.env.OTP_RATE_LIMIT_IP_MAX, 60, 1, 500),
       },
     },
     failover: {
@@ -885,6 +897,107 @@ function parseBoundedInt(raw: string | undefined, fallback: number, min: number,
   return bounded;
 }
 
+export const DEFAULT_EMAIL_LOGO_OBJECT_KEY = 'branding/souqna_app_icon.png';
+export const DEFAULT_PUBLIC_EMAIL_LOGO_URL = `https://souqnaa.onrender.com/api/v1/storage/file/${DEFAULT_EMAIL_LOGO_OBJECT_KEY}`;
+
+/**
+ * Validates that a candidate email logo URL is a safe, publicly reachable absolute HTTPS URL.
+ * Rejects cid:, data:, http://, relative paths, localhost/private hosts, private R2 S3 endpoints,
+ * and presigned URLs so transactional emails never leak credentials or render broken logos.
+ */
+export function isSafePublicHttpsLogoUrl(rawUrl: unknown): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const candidate = rawUrl.trim();
+  if (!candidate || !/^https:\/\//i.test(candidate)) return false;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return false;
+
+    const host = parsed.hostname.toLowerCase();
+    // Reject private R2 API/storage endpoints (require SigV4 auth; never publicly readable)
+    if (host.endsWith('.r2.cloudflarestorage.com') || host === 'r2.cloudflarestorage.com') {
+      return false;
+    }
+    // Reject local loopback hosts that external email client proxies (Gmail/Outlook) cannot fetch
+    if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1') {
+      return false;
+    }
+    // Reject presigned/credential-bearing URLs
+    const lowerSearch = parsed.search.toLowerCase();
+    if (
+      lowerSearch.includes('x-amz-signature=') ||
+      lowerSearch.includes('x-amz-credential=') ||
+      lowerSearch.includes('x-amz-security-token=') ||
+      lowerSearch.includes('awsaccesskeyid=') ||
+      lowerSearch.includes('signature=')
+    ) {
+      return false;
+    }
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Centralized email branding logo resolver (EMAIL_LOGO_URL).
+ * Priority:
+ *  1. EMAIL_LOGO_URL (if valid public HTTPS URL)
+ *  2. EMAIL_BRAND_LOGO_URL (legacy alias, if valid public HTTPS URL)
+ *  3. ASSETS_BASE_URL / S3_PUBLIC_URL (only when non-private public CDN origin) + object key
+ *  4. Public backend origin (BACKEND_PUBLIC_URL / RENDER_EXTERNAL_URL / API_BASE_URL)
+ *     + /api/v1/storage/file/branding/souqna_app_icon.png
+ *  5. Safe default HTTPS URL (DEFAULT_PUBLIC_EMAIL_LOGO_URL)
+ */
+export function resolveEmailLogoUrl(): string {
+  const explicitCandidates = [
+    process.env.EMAIL_LOGO_URL,
+    process.env.EMAIL_BRAND_LOGO_URL,
+  ];
+  for (const candidate of explicitCandidates) {
+    if (isSafePublicHttpsLogoUrl(candidate)) {
+      return String(candidate).trim();
+    }
+  }
+
+  const publicCdnBases = [
+    process.env.ASSETS_BASE_URL,
+    process.env.S3_PUBLIC_URL,
+  ];
+  for (const base of publicCdnBases) {
+    if (typeof base === 'string' && base.trim()) {
+      const derived = `${base.trim().replace(/\/+$/, '')}/${DEFAULT_EMAIL_LOGO_OBJECT_KEY}`;
+      if (isSafePublicHttpsLogoUrl(derived)) {
+        return derived;
+      }
+    }
+  }
+
+  const originCandidates = [
+    process.env.BACKEND_PUBLIC_URL,
+    process.env.RENDER_EXTERNAL_URL,
+    process.env.API_BASE_URL,
+  ];
+  for (const origin of originCandidates) {
+    if (typeof origin === 'string' && origin.trim()) {
+      const normalizedOrigin = origin
+        .trim()
+        .replace(/\/api\/v1\/?$/i, '')
+        .replace(/\/+$/, '');
+      const derived = `${normalizedOrigin}/api/v1/storage/file/${DEFAULT_EMAIL_LOGO_OBJECT_KEY}`;
+      if (isSafePublicHttpsLogoUrl(derived)) {
+        return derived;
+      }
+    }
+  }
+
+  return DEFAULT_PUBLIC_EMAIL_LOGO_URL;
+}
+
 /**
  * Resolves authoritative backend-only email engine settings dynamically from environment variables.
  * Isolates Amazon SES credentials/region from Cloudflare R2 S3 storage variables when AWS_REGION=auto.
@@ -1028,17 +1141,7 @@ export function resolveEmailConfig(): EmailEngineConfig {
     process.env.EMAIL_SANDBOX === 'true' ||
     process.env.SMTP_SANDBOX === 'true';
 
-  const rawPublicOrigin = (
-    process.env.BACKEND_PUBLIC_URL ||
-    process.env.RENDER_EXTERNAL_URL ||
-    process.env.API_BASE_URL ||
-    'https://souqnaa.onrender.com'
-  )
-    .replace(/\/api\/v1\/?$/i, '')
-    .replace(/\/+$/, '');
-  const brandLogoUrl = (
-    process.env.EMAIL_BRAND_LOGO_URL || `${rawPublicOrigin}/assets/brand/souqna_app_icon.png`
-  ).trim();
+  const brandLogoUrl = resolveEmailLogoUrl();
   const inlineLogoCid = process.env.EMAIL_INLINE_LOGO_CID === 'true';
 
   const baseConfig: EmailEngineConfig = {

@@ -8041,4 +8041,124 @@ model SchedulerLease {
   @@map("scheduler_leases")
 }
 
+// ==========================================
+// DYNAMIC LEGAL DOCUMENT CMS
+// Immutable published versions, AR/EN content,
+// scheduled publishing, version-specific acceptance,
+// and full publication audit trail.
+// ==========================================
+
+enum LegalAudience {
+  CUSTOMER
+  SELLER
+}
+
+enum LegalDocumentType {
+  PRIVACY_POLICY
+  TERMS_CONDITIONS
+}
+
+enum LegalDocumentStatus {
+  DRAFT
+  IN_REVIEW
+  SCHEDULED
+  PUBLISHED
+  ARCHIVED
+}
+
+model LegalDocument {
+  id                        String                   @id @default(uuid())
+  audience                  LegalAudience
+  type                      LegalDocumentType
+  slug                      String                   @unique // e.g. 'customer-privacy-policy'
+  currentPublishedVersionId String?
+  isActive                  Boolean                  @default(true)
+  createdAt                 DateTime                 @default(now())
+  updatedAt                 DateTime                 @updatedAt
+  versions                  LegalDocumentVersion[]
+  acceptances               LegalDocumentAcceptance[]
+  auditLogs                 LegalDocumentAuditLog[]
+
+  @@unique([audience, type])
+  @@index([audience, isActive])
+  @@map("legal_documents")
+}
+
+model LegalDocumentVersion {
+  id                      String                    @id @default(uuid())
+  documentId              String
+  document                LegalDocument             @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  versionNumber           Int
+  versionLabel            String                    // e.g. '1.0', '1.1', '2.0'
+  status                  LegalDocumentStatus       @default(DRAFT)
+  titleAr                 String
+  titleEn                 String
+  summaryAr               String?                   @db.Text
+  summaryEn               String?                   @db.Text
+  contentHtmlAr           String                    @db.Text
+  contentHtmlEn           String                    @db.Text
+  effectiveAt             DateTime?
+  scheduledPublishAt      DateTime?
+  publishedAt             DateTime?
+  archivedAt              DateTime?
+  requiresReacceptance    Boolean                   @default(false)
+  changeNote              String?                   @db.Text
+  rolledBackFromVersionId String?
+  createdById             String?
+  reviewedById            String?
+  publishedById           String?
+  createdAt               DateTime                  @default(now())
+  updatedAt               DateTime                  @updatedAt
+  acceptances             LegalDocumentAcceptance[]
+  auditLogs               LegalDocumentAuditLog[]
+
+  @@unique([documentId, versionNumber])
+  @@index([documentId, status])
+  @@index([status, scheduledPublishAt])
+  @@map("legal_document_versions")
+}
+
+model LegalDocumentAcceptance {
+  id                String               @id @default(uuid())
+  userId            String
+  audience          LegalAudience
+  documentId        String
+  document          LegalDocument        @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  documentType      LegalDocumentType
+  documentVersionId String
+  documentVersion   LegalDocumentVersion @relation(fields: [documentVersionId], references: [id], onDelete: Cascade)
+  versionLabel      String
+  appType           String               // 'CUSTOMER' | 'SELLER' | 'WEB'
+  acceptedAt        DateTime             @default(now())
+  ipAddress         String?
+  userAgent         String?
+
+  @@unique([userId, documentVersionId, audience])
+  @@index([userId, audience, documentType])
+  @@index([documentVersionId])
+  @@map("legal_document_acceptances")
+}
+
+model LegalDocumentAuditLog {
+  id                String                @id @default(uuid())
+  documentId        String
+  document          LegalDocument         @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  documentVersionId String?
+  documentVersion   LegalDocumentVersion? @relation(fields: [documentVersionId], references: [id], onDelete: SetNull)
+  actorId           String?
+  action            String                // 'DRAFT_CREATED', 'DRAFT_UPDATED', 'SUBMITTED_REVIEW', 'SCHEDULED', 'SCHEDULE_CANCELLED', 'PUBLISHED', 'ROLLBACK_CREATED', 'ARCHIVED'
+  fromStatus        LegalDocumentStatus?
+  toStatus          LegalDocumentStatus?
+  detailsJson       String?               @db.Text
+  ipAddress         String?
+  userAgent         String?
+  createdAt         DateTime              @default(now())
+
+  @@index([documentId, createdAt])
+  @@index([documentVersionId])
+  @@index([action])
+  @@map("legal_document_audit_logs")
+}
+
+
 

@@ -12,6 +12,7 @@ import { NotificationScheduler } from './modules/notifications/services/notifica
 import { CartAbandonmentJob } from './services/jobs/cart-abandonment.job';
 import { SellerReserveScheduler } from './services/jobs/seller-reserve.job';
 import { LauncherCampaignScheduler } from './services/jobs/launcher-campaign.job';
+import { LegalPublishScheduler } from './services/jobs/legal-publish.job';
 import { QueueService } from './services/jobs/queue.service';
 import { prisma } from './database/prisma';
 import { redis } from './database/redis';
@@ -83,6 +84,9 @@ const startServer = async () => {
     });
     LauncherCampaignScheduler.start(60 * 1000);
 
+    // Initialize Dynamic Legal CMS Scheduled Publication Worker
+    LegalPublishScheduler.start(60 * 1000);
+
     // Start PostgreSQL durable background job workers & hourly housekeeping
     QueueService.startWorkers();
 
@@ -114,6 +118,7 @@ const startServer = async () => {
       CartAbandonmentJob.stop();
       SellerReserveScheduler.stop();
       LauncherCampaignScheduler.stop();
+      LegalPublishScheduler.stop();
       RecommendationJobs.stop();
       await QueueService.stopWorkers();
 

@@ -4,7 +4,7 @@ import express, { Router, Request, Response, NextFunction } from 'express';
 import { prisma } from '../../database/prisma';
 import { authenticate } from '../../middleware/auth.middleware';
 import { ResponseUtil } from '../../utils/response.util';
-import { notificationPreferenceService } from './services/notification-preference.service';
+import { NotificationPreferenceService, notificationPreferenceService } from './services/notification-preference.service';
 import { notificationTokenService } from './services/notification-token.service';
 import { notificationTemplateService } from './services/notification-template.service';
 import { notificationAnalyticsService, NotificationAnalyticsService } from './services/notification-analytics.service';
@@ -519,26 +519,75 @@ router.get('/preferences', async (req: Request, res: Response, next: NextFunctio
   }
 });
 
-// PUT /api/v1/notifications/preferences — Update category preference
-router.put('/preferences', async (req: Request, res: Response, next: NextFunction) => {
+// PUT /api/v1/notifications/preferences/quiet-hours — Atomically update quiet hours across all allowed categories
+router.put('/preferences/quiet-hours', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { category, pushEnabled, emailEnabled, smsEnabled, inAppEnabled, quietHoursEnabled, quietHoursStart, quietHoursEnd, timezone } = req.body;
+    const { quietHoursEnabled, quietHoursStart, quietHoursEnd, timezone } = req.body || {};
+
+    if (quietHoursStart !== undefined && !NotificationPreferenceService.isValidTimeHHmm(quietHoursStart)) {
+      return ResponseUtil.badRequest(res, 'quietHoursStart must be in HH:mm format');
+    }
+    if (quietHoursEnd !== undefined && !NotificationPreferenceService.isValidTimeHHmm(quietHoursEnd)) {
+      return ResponseUtil.badRequest(res, 'quietHoursEnd must be in HH:mm format');
+    }
+
+    const updatedPreferences = await notificationPreferenceService.updateQuietHoursForAllCategories(
+      req.user!.userId,
+      {
+        quietHoursEnabled: typeof quietHoursEnabled === 'boolean' ? quietHoursEnabled : undefined,
+        quietHoursStart: typeof quietHoursStart === 'string' ? quietHoursStart : undefined,
+        quietHoursEnd: typeof quietHoursEnd === 'string' ? quietHoursEnd : undefined,
+        timezone: typeof timezone === 'string' ? timezone : undefined,
+      }
+    );
+
+    ResponseUtil.success(res, updatedPreferences, 'Quiet hours preferences updated');
+  } catch (error) {
+    next(error);
+  }
+});
+
+// PUT / PATCH /api/v1/notifications/preferences — Update category preference
+router.all('/preferences', async (req: Request, res: Response, next: NextFunction) => {
+  if (req.method !== 'PUT' && req.method !== 'PATCH') return next();
+  try {
+    const { category, pushEnabled, emailEnabled, smsEnabled, inAppEnabled, quietHoursEnabled, quietHoursStart, quietHoursEnd, timezone } = req.body || {};
     if (!category) {
       return ResponseUtil.badRequest(res, 'Category is required');
     }
 
+    const normalizedCategory = NotificationPreferenceService.normalizeCategory(category);
+    if (!normalizedCategory) {
+      return ResponseUtil.badRequest(res, `Invalid notification category: ${String(category)}`);
+    }
+
+    const role = req.user!.role;
+    if (role === 'CUSTOMER' && (normalizedCategory === NotificationCategory.ADMIN || normalizedCategory === NotificationCategory.SELLER)) {
+      return ResponseUtil.forbidden(res, 'Category is not editable for customer accounts');
+    }
+    if (role === 'SELLER' && normalizedCategory === NotificationCategory.ADMIN) {
+      return ResponseUtil.forbidden(res, 'Category is not editable for seller accounts');
+    }
+
+    if (quietHoursStart !== undefined && !NotificationPreferenceService.isValidTimeHHmm(quietHoursStart)) {
+      return ResponseUtil.badRequest(res, 'quietHoursStart must be in HH:mm format');
+    }
+    if (quietHoursEnd !== undefined && !NotificationPreferenceService.isValidTimeHHmm(quietHoursEnd)) {
+      return ResponseUtil.badRequest(res, 'quietHoursEnd must be in HH:mm format');
+    }
+
     const updated = await notificationPreferenceService.updateCategoryPreference(
       req.user!.userId,
-      category,
+      normalizedCategory,
       {
-        pushEnabled,
-        emailEnabled,
-        smsEnabled,
-        inAppEnabled,
-        quietHoursEnabled,
-        quietHoursStart,
-        quietHoursEnd,
-        timezone,
+        pushEnabled: typeof pushEnabled === 'boolean' ? pushEnabled : undefined,
+        emailEnabled: typeof emailEnabled === 'boolean' ? emailEnabled : undefined,
+        smsEnabled: typeof smsEnabled === 'boolean' ? smsEnabled : undefined,
+        inAppEnabled: typeof inAppEnabled === 'boolean' ? inAppEnabled : undefined,
+        quietHoursEnabled: typeof quietHoursEnabled === 'boolean' ? quietHoursEnabled : undefined,
+        quietHoursStart: typeof quietHoursStart === 'string' ? quietHoursStart : undefined,
+        quietHoursEnd: typeof quietHoursEnd === 'string' ? quietHoursEnd : undefined,
+        timezone: typeof timezone === 'string' ? timezone : undefined,
       }
     );
     ResponseUtil.success(res, updated, 'Notification preferences updated');

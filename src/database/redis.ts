@@ -493,6 +493,47 @@ class RedisService {
     return next;
   }
 
+  /**
+   * Atomically increments a distributed rate-limit counter with fixed-window TTL
+   * in a single Redis Lua round-trip (no INCR/PEXPIRE race condition).
+   * Returns `null` when Redis is disabled, disconnected, or errors so callers can
+   * fall back to shared PostgreSQL / bounded memory and auto-recover when Redis returns.
+   */
+  async atomicRateLimitIncrement(
+    key: string,
+    windowMs: number
+  ): Promise<{ totalHits: number; resetTimeMs: number } | null> {
+    if (!this.isConnected || !this.client) {
+      return null;
+    }
+    const fullKey = this.prefixedKey(key);
+    const safeWindowMs = Math.max(1000, Math.floor(windowMs));
+    const lua = `
+      local hits = redis.call('INCR', KEYS[1])
+      if hits == 1 then
+        redis.call('PEXPIRE', KEYS[1], ARGV[1])
+      end
+      local ttl = redis.call('PTTL', KEYS[1])
+      if ttl < 0 then
+        redis.call('PEXPIRE', KEYS[1], ARGV[1])
+        ttl = tonumber(ARGV[1])
+      end
+      return { hits, ttl }
+    `;
+    try {
+      const result = (await this.client.eval(lua, 1, fullKey, String(safeWindowMs))) as [number | string, number | string];
+      const totalHits = Number(result?.[0] ?? 1);
+      const ttlMs = Number(result?.[1] ?? safeWindowMs);
+      return {
+        totalHits: Number.isFinite(totalHits) ? totalHits : 1,
+        resetTimeMs: Date.now() + (Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : safeWindowMs),
+      };
+    } catch (err: any) {
+      this.logThrottledError('atomicRateLimitIncrement failed', err?.message || 'unknown');
+      return null;
+    }
+  }
+
   /** Atomically decrement a counter (floor at 0 in memory fallback) and return the new value. */
   async decr(key: string): Promise<number> {
     const fullKey = this.prefixedKey(key);

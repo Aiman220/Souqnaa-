@@ -1,8 +1,10 @@
 import crypto from 'crypto';
 import { prisma } from '../../database/prisma';
+import { redis } from '../../database/redis';
 import { AuthStateService } from './auth-state.service';
 import { config, resolveEmailConfig, resolveSmsConfig } from '../../config';
 import { AppError } from '../../middleware/error.middleware';
+import { hashClientIp } from '../../utils/client-ip.util';
 import { smtpEmailProvider } from '../notifications/providers/email.provider';
 import { smsNotificationProvider } from '../notifications/providers/sms.provider';
 import {
@@ -23,6 +25,8 @@ export interface SendOtpOptions {
   requestIp?: string;
   idempotencyKey?: string;
   appSource?: SmsAppSource;
+  /** Set when route-level `otpLimiter` has already incremented the shared IP bucket. */
+  skipIpRateLimit?: boolean;
 }
 
 export interface SendOtpResult {
@@ -60,12 +64,68 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export class OtpService {
   private static instance: OtpService;
+  private inFlightOtpTargets = new Set<string>();
 
   public static get(): OtpService {
     if (!OtpService.instance) {
       OtpService.instance = new OtpService();
     }
     return OtpService.instance;
+  }
+
+  private remainingSecondsUntil(date?: Date | null, fallbackSeconds = 60): number {
+    if (!date || !(date instanceof Date) || !Number.isFinite(date.getTime())) {
+      return Math.max(1, fallbackSeconds);
+    }
+    const remaining = Math.ceil((date.getTime() - Date.now()) / 1000);
+    return remaining > 0 ? remaining : 1;
+  }
+
+  private secondsUntilUtcMidnight(): number {
+    const now = new Date();
+    const nextMidnight = Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate() + 1,
+      0,
+      0,
+      0,
+      0
+    );
+    return Math.max(60, Math.ceil((nextMidnight - now.getTime()) / 1000));
+  }
+
+  private async acquireOtpSendGuard(guardKey: string): Promise<{ acquired: boolean; redisToken?: string }> {
+    if (this.inFlightOtpTargets.has(guardKey)) {
+      return { acquired: false };
+    }
+    this.inFlightOtpTargets.add(guardKey);
+
+    if (redis.isHealthy()) {
+      try {
+        const lock = await redis.acquireLock(`otp_send:${guardKey}`, 15);
+        if (!lock.acquired) {
+          this.inFlightOtpTargets.delete(guardKey);
+          return { acquired: false };
+        }
+        return { acquired: true, redisToken: lock.token };
+      } catch {
+        // Fall back to process-local guard when Redis is transiently unavailable
+      }
+    }
+
+    return { acquired: true };
+  }
+
+  private async releaseOtpSendGuard(guardKey: string, redisToken?: string): Promise<void> {
+    this.inFlightOtpTargets.delete(guardKey);
+    if (redisToken && redis.isHealthy()) {
+      try {
+        await redis.releaseLock(`otp_send:${guardKey}`, redisToken);
+      } catch {
+        // Lock expires automatically via TTL
+      }
+    }
   }
 
   /**
@@ -173,12 +233,15 @@ export class OtpService {
       );
     }
     if (code === 'RATE_LIMITED' || code === 'QUOTA_EXCEEDED') {
+      const arMsg = 'تم تجاوز حد إرسال رسائل البريد الإلكتروني مؤقتاً. يرجى المحاولة بعد قليل.';
+      const enMsg = 'Email sending rate limit reached. Please try again shortly.';
       return new AppError(
-        locale === 'ar'
-          ? 'تم تجاوز حد إرسال رسائل البريد الإلكتروني مؤقتاً. يرجى المحاولة بعد قليل.'
-          : 'Email sending rate limit reached. Please try again shortly.',
+        locale === 'ar' ? arMsg : enMsg,
         429,
-        'EMAIL_RATE_LIMITED'
+        'EMAIL_RATE_LIMITED',
+        undefined,
+        { ar: arMsg, en: enMsg },
+        60
       );
     }
     return new AppError(
@@ -284,53 +347,66 @@ export class OtpService {
     type: string;
     requestIp?: string;
     locale: LocaleCode;
+    skipIpRateLimit?: boolean;
   }): Promise<void> {
     const otpCfg = resolveSmsConfig().otp;
     const cfg = otpCfg.rateLimits;
     const targetHash = this.hashTarget(params.target);
 
-    // Global daily OTP sending cap (atomic PostgreSQL bucket)
+    // 1. Per-phone / per-target configurable window limiter (atomic PostgreSQL bucket)
+    const phoneRlKey = `otp_rl:target:${params.type}:${targetHash}`;
+    const phoneBucket = await AuthStateService.incrementBucket(phoneRlKey, cfg.perPhoneWindowSeconds);
+    if (phoneBucket.count > cfg.perPhoneMaxRequests) {
+      const retryAfter = this.remainingSecondsUntil(phoneBucket.windowEndsAt, cfg.perPhoneWindowSeconds);
+      const arMsg = `تجاوزت الحد الأقصى لطلبات رمز التحقق لهذا الرقم. يرجى الانتظار ${retryAfter} ثانية ثم المحاولة.`;
+      const enMsg = `Too many OTP requests for this phone number. Please wait ${retryAfter} seconds and try again.`;
+      throw new AppError(
+        params.locale === 'ar' ? arMsg : enMsg,
+        429,
+        'OTP_PHONE_RATE_LIMITED',
+        undefined,
+        { ar: arMsg, en: enMsg },
+        retryAfter
+      );
+    }
+
+    // 2. Per-IP configurable window limiter (skipped when route-level otpLimiter already counted this request)
+    const cleanIp = (params.requestIp || '').trim();
+    if (cleanIp && !params.skipIpRateLimit) {
+      const ipHash = hashClientIp(cleanIp);
+      const ipRlKey = `otp_rl:ip:${ipHash}`;
+      const ipBucket = await AuthStateService.incrementBucket(ipRlKey, cfg.perIpWindowSeconds);
+      if (ipBucket.count > cfg.perIpMaxRequests) {
+        const retryAfter = this.remainingSecondsUntil(ipBucket.windowEndsAt, cfg.perIpWindowSeconds);
+        const arMsg = `تم تجاوز الحد المسموح لطلبات رمز التحقق من شبكتك. يرجى الانتظار ${retryAfter} ثانية ثم المحاولة.`;
+        const enMsg = `Too many OTP requests from your network. Please wait ${retryAfter} seconds and try again.`;
+        throw new AppError(
+          params.locale === 'ar' ? arMsg : enMsg,
+          429,
+          'OTP_IP_RATE_LIMITED',
+          undefined,
+          { ar: arMsg, en: enMsg },
+          retryAfter
+        );
+      }
+    }
+
+    // 3. Global daily OTP sending cap LAST so rejected abusive callers cannot exhaust daily quota
     if (otpCfg.dailySendingLimit > 0) {
       const dayBucket = new Date().toISOString().slice(0, 10);
       const dailyKey = `otp_rl:daily:${dayBucket}`;
       const dailyBucket = await AuthStateService.incrementBucket(dailyKey, 86400);
       if (dailyBucket.count > otpCfg.dailySendingLimit) {
+        const retryAfter = this.secondsUntilUtcMidnight();
+        const arMsg = 'تم بلوغ الحد اليومي الأقصى لإرسال رموز التحقق مؤقتاً. يرجى المحاولة لاحقاً.';
+        const enMsg = 'Daily OTP sending limit reached. Please try again later.';
         throw new AppError(
-          params.locale === 'ar'
-            ? 'تم بلوغ الحد اليومي الأقصى لإرسال رموز التحقق مؤقتاً.'
-            : 'Daily OTP sending limit reached. Please try again later.',
+          params.locale === 'ar' ? arMsg : enMsg,
           429,
-          'OTP_DAILY_LIMIT_EXCEEDED'
-        );
-      }
-    }
-
-    // Per-phone / per-target configurable window limiter (atomic PostgreSQL bucket)
-    const phoneRlKey = `otp_rl:target:${params.type}:${targetHash}`;
-    const phoneBucket = await AuthStateService.incrementBucket(phoneRlKey, cfg.perPhoneWindowSeconds);
-    if (phoneBucket.count > cfg.perPhoneMaxRequests) {
-      throw new AppError(
-        params.locale === 'ar'
-          ? 'تجاوزت الحد الأقصى لطلبات رمز التحقق لهذا الرقم. يرجى المحاولة لاحقاً.'
-          : 'Too many OTP requests for this phone number. Please try again later.',
-        429,
-        'OTP_PHONE_RATE_LIMITED'
-      );
-    }
-
-    // Per-IP configurable window limiter (atomic PostgreSQL bucket)
-    const cleanIp = (params.requestIp || '').trim();
-    if (cleanIp) {
-      const ipHash = crypto.createHash('sha256').update(cleanIp).digest('hex').slice(0, 32);
-      const ipRlKey = `otp_rl:ip:${ipHash}`;
-      const ipBucket = await AuthStateService.incrementBucket(ipRlKey, cfg.perIpWindowSeconds);
-      if (ipBucket.count > cfg.perIpMaxRequests) {
-        throw new AppError(
-          params.locale === 'ar'
-            ? 'تجاوزت الحد المسموح لطلبات التحقق من عنوان الشبكة. يرجى المحاولة لاحقاً.'
-            : 'Too many OTP requests from this IP address. Please try again later.',
-          429,
-          'OTP_IP_RATE_LIMITED'
+          'OTP_DAILY_LIMIT_EXCEEDED',
+          undefined,
+          { ar: arMsg, en: enMsg },
+          retryAfter
         );
       }
     }
@@ -375,15 +451,20 @@ export class OtpService {
 
     // 2. Enforce resend cooldown (default 60 seconds, PostgreSQL-authoritative)
     const otpCfg = resolveSmsConfig().otp;
+    const targetHash = this.hashTarget(cleanTarget);
+    const guardKey = `${type}:${targetHash}`;
     const cooldownKey = this.cooldownBucketKey(type, cleanTarget);
     const remainingCooldown = await this.getRemainingCooldownSeconds(cooldownKey, otpCfg.cooldownSeconds);
     if (remainingCooldown !== null) {
+      const arMsg = `يرجى الانتظار ${remainingCooldown} ثانية قبل طلب رمز تحقق جديد.`;
+      const enMsg = `Please wait ${remainingCooldown} seconds before requesting a new verification code.`;
       throw new AppError(
-        locale === 'ar'
-          ? `تجاوزت الحد المسموح لإعادة إرسال الرمز. يرجى الانتظار ${remainingCooldown} ثانية.`
-          : `Rate limit exceeded. Please wait ${remainingCooldown} seconds before requesting a new code.`,
+        locale === 'ar' ? arMsg : enMsg,
         429,
-        'OTP_COOLDOWN_ACTIVE'
+        'OTP_COOLDOWN_ACTIVE',
+        undefined,
+        { ar: arMsg, en: enMsg },
+        remainingCooldown
       );
     }
 
@@ -392,13 +473,45 @@ export class OtpService {
       this.assertEmailServiceConfigured(locale);
     }
 
-    // 3. Enforce configurable per-phone and per-IP rate limits
-    await this.enforceRateLimits({
-      target: cleanTarget,
-      type,
-      requestIp,
-      locale,
-    });
+    // 2b. Prevent concurrent duplicate OTP dispatch (double-tap / flaky mobile retry)
+    const sendGuard = await this.acquireOtpSendGuard(guardKey);
+    if (!sendGuard.acquired) {
+      const arMsg = 'جارٍ إرسال رمز التحقق حالياً، يرجى الانتظار 5 ثوانٍ وعدم تكرار الطلب.';
+      const enMsg = 'An OTP request for this destination is already being processed. Please wait 5 seconds.';
+      throw new AppError(
+        locale === 'ar' ? arMsg : enMsg,
+        429,
+        'OTP_SEND_IN_PROGRESS',
+        undefined,
+        { ar: arMsg, en: enMsg },
+        5
+      );
+    }
+
+    try {
+      // Re-check cooldown inside the guard in case an earlier request just completed
+      const recheckCooldown = await this.getRemainingCooldownSeconds(cooldownKey, otpCfg.cooldownSeconds);
+      if (recheckCooldown !== null) {
+        const arMsg = `يرجى الانتظار ${recheckCooldown} ثانية قبل طلب رمز تحقق جديد.`;
+        const enMsg = `Please wait ${recheckCooldown} seconds before requesting a new verification code.`;
+        throw new AppError(
+          locale === 'ar' ? arMsg : enMsg,
+          429,
+          'OTP_COOLDOWN_ACTIVE',
+          undefined,
+          { ar: arMsg, en: enMsg },
+          recheckCooldown
+        );
+      }
+
+      // 3. Enforce configurable per-phone, per-IP (unless route already checked), and daily caps
+      await this.enforceRateLimits({
+        target: cleanTarget,
+        type,
+        requestIp,
+        locale,
+        skipIpRateLimit: options.skipIpRateLimit,
+      });
 
     // 4. Generate OTP code (configurable length, default 6) & cryptographic salted hash
     const code = this.generateCode(otpCfg.codeLength);
@@ -412,15 +525,12 @@ export class OtpService {
     const expiresAtMs = Date.now() + expirySeconds * 1000;
     const expiresAt = new Date(expiresAtMs);
     const resendAvailableAt = new Date(Date.now() + cooldownSeconds * 1000);
-    const targetHash = this.hashTarget(cleanTarget);
     const maskedTarget = this.maskTarget(cleanTarget);
     // Never guess carrier from phone prefix when uncertain; start as UNKNOWN until verified DLR/MNP arrives
     const carrier = isEmail ? undefined : resolveCarrierAttribution().carrier;
     const appSource: SmsAppSource = options.appSource || 'CUSTOMER';
     const challengeKey = `${type}:${targetHash}`;
-    const requestIpHash = requestIp
-      ? crypto.createHash('sha256').update(requestIp.trim()).digest('hex').slice(0, 32)
-      : undefined;
+    const requestIpHash = requestIp ? hashClientIp(requestIp) : undefined;
 
     // 5. Persist hashed challenge authoritatively in PostgreSQL (superseding prior pending challenges)
     await prisma.otpChallenge.updateMany({
@@ -552,12 +662,15 @@ export class OtpService {
         );
       }
       if (errCode === 'RATE_LIMITED') {
+        const arMsg = 'تم تجاوز حد إرسال رسائل التحقق مؤقتاً لدى مزود الخدمة. يرجى الانتظار 60 ثانية.';
+        const enMsg = 'SMS provider rate limit exceeded. Please wait 60 seconds and try again.';
         throw new AppError(
-          locale === 'ar'
-            ? 'تجاوزت الحد المسموح لإعادة إرسال الرمز.'
-            : 'Rate limit exceeded for SMS sending.',
+          locale === 'ar' ? arMsg : enMsg,
           429,
-          'OTP_RATE_LIMITED'
+          'OTP_RATE_LIMITED',
+          undefined,
+          { ar: arMsg, en: enMsg },
+          60
         );
       }
 
@@ -580,6 +693,9 @@ export class OtpService {
       failoverAttempted: delivery.failoverAttempted,
       deduplicated: delivery.deduplicated,
     };
+    } finally {
+      await this.releaseOtpSendGuard(guardKey, sendGuard.redisToken);
+    }
   }
 
   /**
@@ -641,12 +757,16 @@ export class OtpService {
         where: { id: dbChallenge.id, status: 'PENDING' },
         data: { status: 'LOCKED', invalidatedAt: new Date() },
       });
+      const retryAfter = (await this.getRemainingCooldownSeconds(cooldownKey, otpCfg.cooldownSeconds)) ?? otpCfg.cooldownSeconds;
+      const arMsg = 'تجاوزت الحد المسموح لمحاولات التحقق. يرجى طلب رمز جديد.';
+      const enMsg = 'Maximum OTP verification attempts exceeded. Please request a new code.';
       throw new AppError(
-        locale === 'ar'
-          ? 'تجاوزت الحد المسموح لمحاولات التحقق. يرجى طلب رمز جديد.'
-          : 'Maximum OTP verification attempts exceeded. Please request a new code.',
+        locale === 'ar' ? arMsg : enMsg,
         429,
-        isResetPassword ? 'RESET_ATTEMPTS_EXCEEDED' : 'OTP_MAX_ATTEMPTS_EXCEEDED'
+        isResetPassword ? 'RESET_ATTEMPTS_EXCEEDED' : 'OTP_MAX_ATTEMPTS_EXCEEDED',
+        undefined,
+        { ar: arMsg, en: enMsg },
+        retryAfter
       );
     }
 
@@ -676,12 +796,16 @@ export class OtpService {
       const currentAttempts = await this.atomicIncrementOtpAttempts(dbChallenge.id, effectiveMaxAttempts);
       const remainingAttempts = Math.max(0, effectiveMaxAttempts - currentAttempts);
       if (remainingAttempts === 0) {
+        const retryAfter = (await this.getRemainingCooldownSeconds(cooldownKey, otpCfg.cooldownSeconds)) ?? otpCfg.cooldownSeconds;
+        const arMsg = 'تجاوزت الحد المسموح لمحاولات التحقق وتم إبطال الرمز. يرجى طلب رمز جديد.';
+        const enMsg = 'Maximum verification attempts exceeded. Code invalidated. Please request a new code.';
         throw new AppError(
-          locale === 'ar'
-            ? 'تجاوزت الحد المسموح لمحاولات التحقق وتم إبطال الرمز. يرجى طلب رمز جديد.'
-            : 'Maximum verification attempts exceeded. Code invalidated.',
+          locale === 'ar' ? arMsg : enMsg,
           429,
-          isResetPassword ? 'RESET_ATTEMPTS_EXCEEDED' : 'OTP_ATTEMPTS_EXCEEDED'
+          isResetPassword ? 'RESET_ATTEMPTS_EXCEEDED' : 'OTP_ATTEMPTS_EXCEEDED',
+          undefined,
+          { ar: arMsg, en: enMsg },
+          retryAfter
         );
       }
       throw new AppError(
@@ -783,12 +907,15 @@ export class OtpService {
 
     const remainingCooldown = await this.getRemainingCooldownSeconds(cooldownKey, cooldownSeconds);
     if (remainingCooldown !== null) {
+      const arMsg = `يرجى الانتظار ${remainingCooldown} ثانية قبل طلب رمز جديد.`;
+      const enMsg = `Please wait ${remainingCooldown} seconds before requesting a new reset code.`;
       throw new AppError(
-        locale === 'ar'
-          ? `يرجى الانتظار ${remainingCooldown} ثانية قبل طلب رمز جديد.`
-          : `Please wait ${remainingCooldown} seconds before requesting a new reset code.`,
+        locale === 'ar' ? arMsg : enMsg,
         429,
-        'OTP_COOLDOWN_ACTIVE'
+        'OTP_COOLDOWN_ACTIVE',
+        undefined,
+        { ar: arMsg, en: enMsg },
+        remainingCooldown
       );
     }
 
@@ -942,12 +1069,16 @@ export class OtpService {
 
       if (tokenRecord.attempts >= tokenRecord.maxAttempts) {
         await AuthStateService.deleteTempToken('pwd_reset_verified', cleanEmail);
+        const retryAfter = (await this.getRemainingCooldownSeconds(cooldownKey, 60)) ?? 60;
+        const arMsg = 'تم تجاوز الحد الأقصى لمحاولات إعادة ضبط كلمة المرور. يرجى طلب رمز جديد.';
+        const enMsg = 'Maximum password reset attempts exceeded. Please request a new code.';
         throw new AppError(
-          locale === 'ar'
-            ? 'تم تجاوز الحد الأقصى لمحاولات إعادة ضبط كلمة المرور. يرجى طلب رمز جديد.'
-            : 'Maximum password reset attempts exceeded. Please request a new code.',
+          locale === 'ar' ? arMsg : enMsg,
           429,
-          'RESET_ATTEMPTS_EXCEEDED'
+          'RESET_ATTEMPTS_EXCEEDED',
+          undefined,
+          { ar: arMsg, en: enMsg },
+          retryAfter
         );
       }
 
@@ -958,12 +1089,16 @@ export class OtpService {
         const limit = inc?.maxAttempts ?? tokenRecord.maxAttempts;
         if (currentAttempts >= limit) {
           await AuthStateService.deleteTempToken('pwd_reset_verified', cleanEmail);
+          const retryAfter = (await this.getRemainingCooldownSeconds(cooldownKey, 60)) ?? 60;
+          const arMsg = 'تم تجاوز الحد الأقصى للمحاولات وتم إبطال الجلسة. يرجى طلب رمز جديد.';
+          const enMsg = 'Maximum attempts exceeded. Please request a new code.';
           throw new AppError(
-            locale === 'ar'
-              ? 'تم تجاوز الحد الأقصى للمحاولات وتم إبطال الجلسة. يرجى طلب رمز جديد.'
-              : 'Maximum attempts exceeded. Please request a new code.',
+            locale === 'ar' ? arMsg : enMsg,
             429,
-            'RESET_ATTEMPTS_EXCEEDED'
+            'RESET_ATTEMPTS_EXCEEDED',
+            undefined,
+            { ar: arMsg, en: enMsg },
+            retryAfter
           );
         }
         const remaining = limit - currentAttempts;
@@ -1023,12 +1158,16 @@ export class OtpService {
         where: { id: dbChallenge.id, status: 'PENDING' },
         data: { status: 'LOCKED', invalidatedAt: new Date() },
       });
+      const retryAfter = (await this.getRemainingCooldownSeconds(cooldownKey, 60)) ?? 60;
+      const arMsg = 'تم تجاوز الحد الأقصى لمحاولات إعادة ضبط كلمة المرور. يرجى طلب رمز جديد.';
+      const enMsg = 'Maximum password reset attempts exceeded. Please request a new code.';
       throw new AppError(
-        locale === 'ar'
-          ? 'تم تجاوز الحد الأقصى لمحاولات إعادة ضبط كلمة المرور. يرجى طلب رمز جديد.'
-          : 'Maximum password reset attempts exceeded. Please request a new code.',
+        locale === 'ar' ? arMsg : enMsg,
         429,
-        'RESET_ATTEMPTS_EXCEEDED'
+        'RESET_ATTEMPTS_EXCEEDED',
+        undefined,
+        { ar: arMsg, en: enMsg },
+        retryAfter
       );
     }
 
@@ -1041,12 +1180,16 @@ export class OtpService {
     if (!isHashedMatch) {
       const currentAttempts = await this.atomicIncrementOtpAttempts(dbChallenge.id, effectiveMaxAttempts);
       if (currentAttempts >= effectiveMaxAttempts) {
+        const retryAfter = (await this.getRemainingCooldownSeconds(cooldownKey, 60)) ?? 60;
+        const arMsg = 'تم تجاوز الحد الأقصى للمحاولات وتم إبطال الرمز. يرجى طلب رمز جديد.';
+        const enMsg = 'Maximum attempts exceeded. Code invalidated. Please request a new code.';
         throw new AppError(
-          locale === 'ar'
-            ? 'تم تجاوز الحد الأقصى للمحاولات وتم إبطال الرمز. يرجى طلب رمز جديد.'
-            : 'Maximum attempts exceeded. Code invalidated.',
+          locale === 'ar' ? arMsg : enMsg,
           429,
-          'RESET_ATTEMPTS_EXCEEDED'
+          'RESET_ATTEMPTS_EXCEEDED',
+          undefined,
+          { ar: arMsg, en: enMsg },
+          retryAfter
         );
       }
       const remaining = effectiveMaxAttempts - currentAttempts;
