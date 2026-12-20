@@ -112,6 +112,10 @@ export const SYSTEM_PERMISSIONS: PermissionDefinition[] = [
 
   // System & Platform Configuration
   { action: 'settings:manage', description: 'تعديل الإعدادات العامة وضبط النظام' },
+  { action: 'legal:view', description: 'عرض الوثائق القانونية وسجل الإصدارات والمقارنات والتدقيق' },
+  { action: 'legal:edit', description: 'إنشاء وتحرير ونسخ واستعادة مسودات الوثائق القانونية' },
+  { action: 'legal:review', description: 'مراجعة مسودات الوثائق القانونية وإبداء الملاحظات واعتمادها للنشر' },
+  { action: 'legal:publish', description: 'نشر وجدولة وأرشفة إصدارات الوثائق القانونية' },
   { action: 'roles:manage', description: 'إدارة الأدوار ومصفوفة الصلاحيات (RBAC)' },
   { action: 'feature_flags:manage', description: 'التحكم عن بعد وميزات النظام (Feature Flags & Remote Config)' },
   { action: 'app_management:manage', description: 'إدارة إصدارات التطبيقات، التحديث الإجباري ووضع الصيانة' },

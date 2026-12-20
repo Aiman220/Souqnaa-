@@ -96,3 +96,35 @@ export const requirePermission = (...requiredPermissions: string[]) => {
 };
 
 export const requireSuperAdmin = requireAdminRole('SUPER_ADMIN');
+
+/**
+ * Authorizes administrators possessing at least one of the listed granular permissions.
+ * SUPER_ADMIN is always authorized.
+ */
+export const requireAnyPermission = (...allowedPermissions: string[]) => {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      if (!req.user) {
+        throw new AppError('Authentication required.', 401);
+      }
+      if (req.user.role !== UserRoleType.ADMIN) {
+        throw new AppError('Access denied: Administrator privileges required.', 403);
+      }
+
+      const { AdminRbacService } = await import('../modules/admin/admin-rbac.service');
+      const userPermissions = await AdminRbacService.getUserPermissions(req.user.userId);
+      const hasAny = allowedPermissions.some((perm) => userPermissions.has(perm));
+      if (!hasAny) {
+        throw new AppError(
+          `غير مصرح: يتطلب هذا الإجراء إحدى الصلاحيات التالية: [${allowedPermissions.join(', ')}]`,
+          403,
+          'FORBIDDEN_PERMISSION'
+        );
+      }
+
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+};

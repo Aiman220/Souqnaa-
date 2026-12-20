@@ -8097,6 +8097,11 @@ model LegalDocumentVersion {
   summaryEn               String?                   @db.Text
   contentHtmlAr           String                    @db.Text
   contentHtmlEn           String                    @db.Text
+  structuredJsonAr        String?                   @db.Text
+  structuredJsonEn        String?                   @db.Text
+  schemaVersion           Int                       @default(1)
+  reviewNotes             String?                   @db.Text
+  lastAutosavedAt         DateTime?
   effectiveAt             DateTime?
   scheduledPublishAt      DateTime?
   publishedAt             DateTime?

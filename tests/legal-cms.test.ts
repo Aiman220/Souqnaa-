@@ -12,6 +12,14 @@ import {
 } from '../src/modules/legal/legal-html-sanitizer';
 import { DEFAULT_LEGAL_DOCUMENTS, getDefaultLegalDocument } from '../src/modules/legal/legal-default-content';
 import { LegalService } from '../src/modules/legal/legal.service';
+import {
+  diffStructuredDocuments,
+  parseHtmlToStructuredDoc,
+  renderStructuredDocToSafeHtml,
+  validateAndNormalizeStructuredDoc,
+  sanitizeLinkUrl,
+} from '../src/modules/legal/legal-structured.util';
+import { SYSTEM_PERMISSIONS } from '../src/modules/admin/admin-rbac.service';
 
 let passed = 0;
 let failed = 0;
@@ -177,6 +185,146 @@ test('all default documents survive sanitizeLegalHtml cleanly', () => {
     assert(stripHtmlToText(cleanEn).length > 500);
     assert(!cleanAr.includes('<script'));
     assert(!cleanEn.includes('<script'));
+  }
+});
+
+// 4. Structured Document Engine, Safe HTML Rendering, Diff & RBAC
+test('structured document engine normalizes unique section IDs and blocks unsafe links', () => {
+  const normalized = validateAndNormalizeStructuredDoc(
+    {
+      schemaVersion: 1,
+      language: 'ar',
+      direction: 'rtl',
+      title: 'وثيقة',
+      summary: 'ملخص',
+      sections: [
+        {
+          id: 'section-dup',
+          order: 1,
+          headingLevel: 'h2',
+          title: 'ثاني',
+          blocks: [
+            {
+              id: 'b1',
+              type: 'paragraph',
+              align: 'start',
+              runs: [{ text: 'اضغط هنا', bold: true, link: 'javascript:alert(1)' }],
+            },
+          ],
+        },
+        {
+          id: 'section-dup',
+          order: 0,
+          headingLevel: 'h2',
+          title: 'أول',
+          blocks: [
+            {
+              id: 'b1',
+              type: 'paragraph',
+              align: 'center',
+              runs: [{ text: 'رابط آمن', italic: true, link: 'https://www.souqnaa.com' }],
+            },
+          ],
+        },
+      ],
+    },
+    'ar'
+  );
+  assert.strictEqual(normalized.sections.length, 2);
+  assert.notStrictEqual(normalized.sections[0].id, normalized.sections[1].id);
+  const html = renderStructuredDocToSafeHtml(normalized);
+  assert(!html.toLowerCase().includes('javascript:'));
+  assert(html.includes('href="https://www.souqnaa.com"'));
+  assert(html.includes('rel="noopener noreferrer"'));
+  assert(html.includes('<em>رابط آمن</em>'));
+  assert(html.includes('<strong>اضغط هنا</strong>'));
+  assert.strictEqual(sanitizeLinkUrl('mailto:privacy@souqnaa.com'), 'mailto:privacy@souqnaa.com');
+  assert.strictEqual(sanitizeLinkUrl('data:text/html,xss'), undefined);
+});
+
+test('structured HTML round-trip works for all 4 default AR/EN documents', () => {
+  for (const doc of DEFAULT_LEGAL_DOCUMENTS) {
+    const arStruct = parseHtmlToStructuredDoc(doc.contentHtmlAr, 'ar', doc.titleAr, doc.summaryAr);
+    const enStruct = parseHtmlToStructuredDoc(doc.contentHtmlEn, 'en', doc.titleEn, doc.summaryEn);
+    assert(arStruct.sections.length >= 11);
+    assert(enStruct.sections.length >= 11);
+    const arRendered = renderStructuredDocToSafeHtml(arStruct);
+    const enRendered = renderStructuredDocToSafeHtml(enStruct);
+    assert(!arRendered.includes('<script'));
+    assert(!enRendered.includes('<script'));
+  }
+});
+
+test('diffStructuredDocuments accurately flags added, removed, modified sections, headings, and metadata', () => {
+  const before = validateAndNormalizeStructuredDoc(
+    {
+      schemaVersion: 1,
+      language: 'en',
+      direction: 'ltr',
+      title: 'Terms v1',
+      summary: 'S1',
+      sections: [
+        {
+          id: 'section-1',
+          order: 0,
+          headingLevel: 'h2',
+          title: '1. Intro',
+          blocks: [{ id: 'b1', type: 'paragraph', align: 'start', runs: [{ text: 'Original paragraph.' }] }],
+        },
+        {
+          id: 'section-2',
+          order: 1,
+          headingLevel: 'h2',
+          title: '2. Old Clause',
+          blocks: [{ id: 'b2', type: 'paragraph', align: 'start', runs: [{ text: 'Removed text.' }] }],
+        },
+      ],
+    },
+    'en'
+  );
+  const after = validateAndNormalizeStructuredDoc(
+    {
+      schemaVersion: 1,
+      language: 'en',
+      direction: 'ltr',
+      title: 'Terms v2',
+      summary: 'S2',
+      sections: [
+        {
+          id: 'section-1',
+          order: 0,
+          headingLevel: 'h2',
+          title: '1. Introduction',
+          blocks: [{ id: 'b1', type: 'paragraph', align: 'start', runs: [{ text: 'Updated paragraph.' }] }],
+        },
+        {
+          id: 'section-3',
+          order: 1,
+          headingLevel: 'h2',
+          title: '3. New Clause',
+          blocks: [{ id: 'b3', type: 'paragraph', align: 'start', runs: [{ text: 'Brand new clause.' }] }],
+        },
+      ],
+    },
+    'en'
+  );
+
+  const diff = diffStructuredDocuments(before, after, [
+    { field: 'versionLabel', before: '1.0', after: '2.0' },
+    { field: 'status', before: 'PUBLISHED', after: 'DRAFT' },
+  ]);
+  assert.strictEqual(diff.summary.addedSections, 1);
+  assert.strictEqual(diff.summary.removedSections, 1);
+  assert.strictEqual(diff.summary.modifiedSections, 1);
+  assert.strictEqual(diff.summary.changedHeadings, 1);
+  assert.strictEqual(diff.summary.modifiedBlocks, 1);
+  assert.strictEqual(diff.metadataChanges.length, 2);
+});
+
+test('all 4 granular legal RBAC permissions are registered in SYSTEM_PERMISSIONS', () => {
+  const actions = new Set(SYSTEM_PERMISSIONS.map((p) => p.action));
+  for (const perm of ['legal:view', 'legal:edit', 'legal:review', 'legal:publish']) {
+    assert(actions.has(perm), `Missing permission: ${perm}`);
   }
 });
 

@@ -1,7 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { authenticate } from '../../middleware/auth.middleware';
-import { requireAdmin, requirePermission } from '../../middleware/rbac.middleware';
+import { requireAdmin, requireAnyPermission } from '../../middleware/rbac.middleware';
 import { validate } from '../../middleware/validate.middleware';
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
@@ -126,12 +126,22 @@ legalPublicRoutes.post(
 
 // ═══════════════════════════════════════════════════════════════
 // ADMIN LEGAL CMS ENDPOINTS (/api/v1/admin/legal)
-// Strictly protected by authenticate + requireAdmin + settings:manage
+// Granular RBAC permissions:
+//   - legal:view    (viewer)
+//   - legal:edit    (editor)
+//   - legal:review  (reviewer)
+//   - legal:publish (publisher)
+// Backward-compatible with settings:manage & SUPER_ADMIN.
 // ═══════════════════════════════════════════════════════════════
 
-legalAdminRoutes.use(authenticate, requireAdmin, requirePermission('settings:manage'));
+const canViewLegal = requireAnyPermission('legal:view', 'legal:edit', 'legal:review', 'legal:publish', 'settings:manage');
+const canEditLegal = requireAnyPermission('legal:edit', 'legal:publish', 'settings:manage');
+const canReviewLegal = requireAnyPermission('legal:review', 'legal:publish', 'settings:manage');
+const canPublishLegal = requireAnyPermission('legal:publish', 'settings:manage');
 
-legalAdminRoutes.get('/documents', async (_req: Request, res: Response, next: NextFunction) => {
+legalAdminRoutes.use(authenticate, requireAdmin);
+
+legalAdminRoutes.get('/documents', canViewLegal, async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const docs = await LegalService.adminListDocuments();
     ResponseUtil.success(res, docs);
@@ -140,10 +150,30 @@ legalAdminRoutes.get('/documents', async (_req: Request, res: Response, next: Ne
   }
 });
 
-legalAdminRoutes.get('/documents/:id', async (req: Request, res: Response, next: NextFunction) => {
+legalAdminRoutes.get('/documents/:id', canViewLegal, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const doc = await LegalService.adminGetDocumentDetail(String(req.params.id));
     ResponseUtil.success(res, doc);
+  } catch (err) {
+    next(err);
+  }
+});
+
+legalAdminRoutes.get('/documents/:id/compare', canViewLegal, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const fromVersionId = String(req.query.from || '');
+    const toVersionId = String(req.query.to || '');
+    if (!fromVersionId || !toVersionId) {
+      throw new AppError('يرجى تحديد الإصدارين للمقارنة (from و to).', 400);
+    }
+    const lang = LegalService.normalizeLang(req.query.lang as string | undefined);
+    const result = await LegalService.adminCompareVersions(
+      String(req.params.id),
+      fromVersionId,
+      toVersionId,
+      lang
+    );
+    ResponseUtil.success(res, result);
   } catch (err) {
     next(err);
   }
@@ -154,10 +184,12 @@ const createDraftSchema = z.object({
     versionLabel: z.string().max(30).optional(),
     titleAr: z.string().min(2).max(200),
     titleEn: z.string().min(2).max(200),
-    summaryAr: z.string().max(1000).optional(),
-    summaryEn: z.string().max(1000).optional(),
-    contentHtmlAr: z.string().min(10).max(500000),
-    contentHtmlEn: z.string().min(10).max(500000),
+    summaryAr: z.string().max(1500).optional(),
+    summaryEn: z.string().max(1500).optional(),
+    contentHtmlAr: z.string().max(500000).optional(),
+    contentHtmlEn: z.string().max(500000).optional(),
+    structuredJsonAr: z.any().optional(),
+    structuredJsonEn: z.any().optional(),
     effectiveAt: z.string().nullable().optional(),
     requiresReacceptance: z.boolean().optional(),
     changeNote: z.string().max(1000).optional(),
@@ -166,6 +198,7 @@ const createDraftSchema = z.object({
 
 legalAdminRoutes.post(
   '/documents/:id/drafts',
+  canEditLegal,
   validate(createDraftSchema),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -182,10 +215,12 @@ const updateDraftSchema = z.object({
     versionLabel: z.string().max(30).optional(),
     titleAr: z.string().min(2).max(200).optional(),
     titleEn: z.string().min(2).max(200).optional(),
-    summaryAr: z.string().max(1000).nullable().optional(),
-    summaryEn: z.string().max(1000).nullable().optional(),
-    contentHtmlAr: z.string().min(10).max(500000).optional(),
-    contentHtmlEn: z.string().min(10).max(500000).optional(),
+    summaryAr: z.string().max(1500).nullable().optional(),
+    summaryEn: z.string().max(1500).nullable().optional(),
+    contentHtmlAr: z.string().max(500000).optional(),
+    contentHtmlEn: z.string().max(500000).optional(),
+    structuredJsonAr: z.any().optional(),
+    structuredJsonEn: z.any().optional(),
     effectiveAt: z.string().nullable().optional(),
     requiresReacceptance: z.boolean().optional(),
     changeNote: z.string().max(1000).nullable().optional(),
@@ -194,6 +229,7 @@ const updateDraftSchema = z.object({
 
 legalAdminRoutes.put(
   '/versions/:versionId',
+  canEditLegal,
   validate(updateDraftSchema),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -205,7 +241,39 @@ legalAdminRoutes.put(
   }
 );
 
-legalAdminRoutes.post('/versions/:versionId/preview', async (req: Request, res: Response, next: NextFunction) => {
+legalAdminRoutes.patch(
+  '/versions/:versionId/autosave',
+  canEditLegal,
+  validate(updateDraftSchema),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const updated = await LegalService.adminUpdateDraft(
+        String(req.params.versionId),
+        req.body,
+        actorFromReq(req),
+        { isAutosave: true }
+      );
+      ResponseUtil.success(res, {
+        id: updated.id,
+        lastAutosavedAt: updated.lastAutosavedAt,
+        updatedAt: updated.updatedAt,
+      }, 'تم الحفظ التلقائي.');
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+legalAdminRoutes.post('/versions/:versionId/duplicate', canEditLegal, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const dup = await LegalService.adminDuplicateVersion(String(req.params.versionId), actorFromReq(req));
+    ResponseUtil.created(res, dup, 'تم نسخ الإصدار إلى مسودة جديدة بنجاح.');
+  } catch (err) {
+    next(err);
+  }
+});
+
+legalAdminRoutes.post('/versions/:versionId/preview', canViewLegal, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const htmlAr = typeof req.body?.contentHtmlAr === 'string' ? sanitizeLegalHtml(req.body.contentHtmlAr) : undefined;
     const htmlEn = typeof req.body?.contentHtmlEn === 'string' ? sanitizeLegalHtml(req.body.contentHtmlEn) : undefined;
@@ -219,7 +287,7 @@ legalAdminRoutes.post('/versions/:versionId/preview', async (req: Request, res: 
   }
 });
 
-legalAdminRoutes.post('/versions/:versionId/submit-review', async (req: Request, res: Response, next: NextFunction) => {
+legalAdminRoutes.post('/versions/:versionId/submit-review', canEditLegal, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const updated = await LegalService.adminSubmitForReview(String(req.params.versionId), actorFromReq(req));
     ResponseUtil.success(res, updated, 'تم إرسال المسودة للمراجعة.');
@@ -228,7 +296,27 @@ legalAdminRoutes.post('/versions/:versionId/submit-review', async (req: Request,
   }
 });
 
-legalAdminRoutes.post('/versions/:versionId/schedule', async (req: Request, res: Response, next: NextFunction) => {
+legalAdminRoutes.post('/versions/:versionId/review-decision', canReviewLegal, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const decision = req.body?.decision === 'REQUEST_CHANGES' ? 'REQUEST_CHANGES' : 'APPROVE';
+    const notes = typeof req.body?.reviewNotes === 'string' ? req.body.reviewNotes : undefined;
+    const updated = await LegalService.adminReviewDecision(
+      String(req.params.versionId),
+      decision,
+      notes,
+      actorFromReq(req)
+    );
+    ResponseUtil.success(
+      res,
+      updated,
+      decision === 'APPROVE' ? 'تمت الموافقة على المراجعة.' : 'تمت إعادة المسودة لإجراء التعديلات.'
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+legalAdminRoutes.post('/versions/:versionId/schedule', canPublishLegal, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const scheduledPublishAt = req.body?.scheduledPublishAt;
     if (!scheduledPublishAt || typeof scheduledPublishAt !== 'string') {
@@ -245,7 +333,7 @@ legalAdminRoutes.post('/versions/:versionId/schedule', async (req: Request, res:
   }
 });
 
-legalAdminRoutes.post('/versions/:versionId/cancel-schedule', async (req: Request, res: Response, next: NextFunction) => {
+legalAdminRoutes.post('/versions/:versionId/cancel-schedule', canPublishLegal, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const updated = await LegalService.adminCancelSchedule(String(req.params.versionId), actorFromReq(req));
     ResponseUtil.success(res, updated, 'تم إلغاء الجدولة وإعادة الإصدار إلى مسودة.');
@@ -254,7 +342,7 @@ legalAdminRoutes.post('/versions/:versionId/cancel-schedule', async (req: Reques
   }
 });
 
-legalAdminRoutes.post('/versions/:versionId/publish', async (req: Request, res: Response, next: NextFunction) => {
+legalAdminRoutes.post('/versions/:versionId/publish', canPublishLegal, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const published = await LegalService.publishVersion(String(req.params.versionId), actorFromReq(req));
     ResponseUtil.success(res, published, 'تم نشر الإصدار بنجاح وأرشفة الإصدار السابق.');
@@ -263,7 +351,16 @@ legalAdminRoutes.post('/versions/:versionId/publish', async (req: Request, res: 
   }
 });
 
-legalAdminRoutes.post('/versions/:versionId/rollback', async (req: Request, res: Response, next: NextFunction) => {
+legalAdminRoutes.post('/versions/:versionId/archive', canPublishLegal, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const archived = await LegalService.adminArchiveVersion(String(req.params.versionId), actorFromReq(req));
+    ResponseUtil.success(res, archived, 'تمت أرشفة الإصدار بنجاح.');
+  } catch (err) {
+    next(err);
+  }
+});
+
+legalAdminRoutes.post('/versions/:versionId/rollback', canEditLegal, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const created = await LegalService.adminRollbackToVersion(
       String(req.params.versionId),
@@ -285,7 +382,7 @@ legalAdminRoutes.post('/versions/:versionId/rollback', async (req: Request, res:
   }
 });
 
-legalAdminRoutes.get('/audit-logs', async (req: Request, res: Response, next: NextFunction) => {
+legalAdminRoutes.get('/audit-logs', canViewLegal, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const documentId = req.query.documentId ? String(req.query.documentId) : undefined;
     const limit = parseInt(String(req.query.limit || '50'), 10) || 50;

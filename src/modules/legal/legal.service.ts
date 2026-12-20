@@ -15,6 +15,13 @@ import {
   sanitizeLegalHtml,
   stripHtmlToText,
 } from './legal-html-sanitizer';
+import {
+  diffStructuredDocuments,
+  parseHtmlToStructuredDoc,
+  renderStructuredDocToSafeHtml,
+  validateAndNormalizeStructuredDoc,
+  type StructuredLegalDocument,
+} from './legal-structured.util';
 
 const CACHE_TTL_SECONDS = 300; // 5 min; invalidated immediately on publish/rollback
 
@@ -652,7 +659,51 @@ export class LegalService {
     });
     if (!doc) throw new AppError('الوثيقة غير موجودة', 404);
     const defaultTemplate = getDefaultLegalDocument(doc.audience, doc.type) || null;
-    return { ...doc, defaultTemplate };
+    return {
+      ...doc,
+      defaultTemplate: defaultTemplate
+        ? {
+            ...defaultTemplate,
+            structuredJsonAr: JSON.stringify(
+              parseHtmlToStructuredDoc(
+                defaultTemplate.contentHtmlAr,
+                'ar',
+                defaultTemplate.titleAr,
+                defaultTemplate.summaryAr
+              )
+            ),
+            structuredJsonEn: JSON.stringify(
+              parseHtmlToStructuredDoc(
+                defaultTemplate.contentHtmlEn,
+                'en',
+                defaultTemplate.titleEn,
+                defaultTemplate.summaryEn
+              )
+            ),
+          }
+        : null,
+    };
+  }
+
+  private static resolveStructuredAndHtml(params: {
+    structuredJson?: unknown;
+    contentHtml?: string;
+    lang: 'ar' | 'en';
+    title: string;
+    summary?: string | null;
+  }): { html: string; structuredJson: string; structured: StructuredLegalDocument } {
+    if (params.structuredJson !== undefined && params.structuredJson !== null && params.structuredJson !== '') {
+      const rawObj =
+        typeof params.structuredJson === 'string'
+          ? JSON.parse(params.structuredJson)
+          : params.structuredJson;
+      const normalized = validateAndNormalizeStructuredDoc(rawObj, params.lang);
+      const html = renderStructuredDocToSafeHtml(normalized);
+      return { html, structuredJson: JSON.stringify(normalized), structured: normalized };
+    }
+    const cleanHtml = sanitizeLegalHtml(params.contentHtml || '');
+    const parsed = parseHtmlToStructuredDoc(cleanHtml, params.lang, params.title, params.summary || '');
+    return { html: cleanHtml, structuredJson: JSON.stringify(parsed), structured: parsed };
   }
 
   static async adminCreateDraft(
@@ -663,8 +714,10 @@ export class LegalService {
       titleEn: string;
       summaryAr?: string;
       summaryEn?: string;
-      contentHtmlAr: string;
-      contentHtmlEn: string;
+      contentHtmlAr?: string;
+      contentHtmlEn?: string;
+      structuredJsonAr?: unknown;
+      structuredJsonEn?: unknown;
       effectiveAt?: string | null;
       requiresReacceptance?: boolean;
       changeNote?: string;
@@ -681,12 +734,29 @@ export class LegalService {
 
     const nextNum = (doc.versions[0]?.versionNumber || 0) + 1;
     const versionLabel = payload.versionLabel?.trim() || `${nextNum}.0`;
-    const cleanAr = sanitizeLegalHtml(payload.contentHtmlAr);
-    const cleanEn = sanitizeLegalHtml(payload.contentHtmlEn);
 
-    if (!stripHtmlToText(cleanAr) || !stripHtmlToText(cleanEn)) {
+    const ar = this.resolveStructuredAndHtml({
+      structuredJson: payload.structuredJsonAr,
+      contentHtml: payload.contentHtmlAr,
+      lang: 'ar',
+      title: payload.titleAr.trim(),
+      summary: payload.summaryAr,
+    });
+    const en = this.resolveStructuredAndHtml({
+      structuredJson: payload.structuredJsonEn,
+      contentHtml: payload.contentHtmlEn,
+      lang: 'en',
+      title: payload.titleEn.trim(),
+      summary: payload.summaryEn,
+    });
+
+    if (!stripHtmlToText(ar.html) || !stripHtmlToText(en.html)) {
       throw new AppError('محتوى الوثيقة باللغتين العربية والإنجليزية مطلوب.', 400);
     }
+
+    // Safeguard: never auto-force re-acceptance for Privacy Policy edits unless explicitly requested on Terms
+    const safeRequiresReacceptance =
+      doc.type === 'PRIVACY_POLICY' ? false : Boolean(payload.requiresReacceptance);
 
     const draft = await prisma.legalDocumentVersion.create({
       data: {
@@ -698,10 +768,13 @@ export class LegalService {
         titleEn: payload.titleEn.trim(),
         summaryAr: payload.summaryAr?.trim() || null,
         summaryEn: payload.summaryEn?.trim() || null,
-        contentHtmlAr: cleanAr,
-        contentHtmlEn: cleanEn,
+        contentHtmlAr: ar.html,
+        contentHtmlEn: en.html,
+        structuredJsonAr: ar.structuredJson,
+        structuredJsonEn: en.structuredJson,
+        schemaVersion: 1,
         effectiveAt: payload.effectiveAt ? new Date(payload.effectiveAt) : null,
-        requiresReacceptance: Boolean(payload.requiresReacceptance),
+        requiresReacceptance: safeRequiresReacceptance,
         changeNote: payload.changeNote?.trim() || null,
         createdById: actor.id,
       },
@@ -713,7 +786,12 @@ export class LegalService {
       actor,
       action: 'DRAFT_CREATED',
       toStatus: 'DRAFT',
-      details: { versionNumber: draft.versionNumber, versionLabel: draft.versionLabel },
+      details: {
+        versionNumber: draft.versionNumber,
+        versionLabel: draft.versionLabel,
+        structuredSectionsAr: ar.structured.sections.length,
+        structuredSectionsEn: en.structured.sections.length,
+      },
     });
 
     return draft;
@@ -729,13 +807,19 @@ export class LegalService {
       summaryEn?: string | null;
       contentHtmlAr?: string;
       contentHtmlEn?: string;
+      structuredJsonAr?: unknown;
+      structuredJsonEn?: unknown;
       effectiveAt?: string | null;
       requiresReacceptance?: boolean;
       changeNote?: string | null;
     },
-    actor: LegalActor
+    actor: LegalActor,
+    options: { isAutosave?: boolean } = {}
   ) {
-    const version = await prisma.legalDocumentVersion.findUnique({ where: { id: versionId } });
+    const version = await prisma.legalDocumentVersion.findUnique({
+      where: { id: versionId },
+      include: { document: true },
+    });
     if (!version) throw new AppError('الإصدار غير موجود', 404);
 
     if (!isVersionMutable(version.status)) {
@@ -746,6 +830,34 @@ export class LegalService {
       );
     }
 
+    let nextHtmlAr: string | undefined;
+    let nextStructuredAr: string | undefined;
+    if (payload.structuredJsonAr !== undefined || payload.contentHtmlAr !== undefined) {
+      const ar = this.resolveStructuredAndHtml({
+        structuredJson: payload.structuredJsonAr,
+        contentHtml: payload.contentHtmlAr ?? version.contentHtmlAr,
+        lang: 'ar',
+        title: (payload.titleAr ?? version.titleAr).trim(),
+        summary: payload.summaryAr !== undefined ? payload.summaryAr : version.summaryAr,
+      });
+      nextHtmlAr = ar.html;
+      nextStructuredAr = ar.structuredJson;
+    }
+
+    let nextHtmlEn: string | undefined;
+    let nextStructuredEn: string | undefined;
+    if (payload.structuredJsonEn !== undefined || payload.contentHtmlEn !== undefined) {
+      const en = this.resolveStructuredAndHtml({
+        structuredJson: payload.structuredJsonEn,
+        contentHtml: payload.contentHtmlEn ?? version.contentHtmlEn,
+        lang: 'en',
+        title: (payload.titleEn ?? version.titleEn).trim(),
+        summary: payload.summaryEn !== undefined ? payload.summaryEn : version.summaryEn,
+      });
+      nextHtmlEn = en.html;
+      nextStructuredEn = en.structuredJson;
+    }
+
     const updated = await prisma.legalDocumentVersion.update({
       where: { id: versionId },
       data: {
@@ -754,13 +866,101 @@ export class LegalService {
         ...(payload.titleEn !== undefined ? { titleEn: payload.titleEn.trim() } : {}),
         ...(payload.summaryAr !== undefined ? { summaryAr: payload.summaryAr ? payload.summaryAr.trim() : null } : {}),
         ...(payload.summaryEn !== undefined ? { summaryEn: payload.summaryEn ? payload.summaryEn.trim() : null } : {}),
-        ...(payload.contentHtmlAr !== undefined ? { contentHtmlAr: sanitizeLegalHtml(payload.contentHtmlAr) } : {}),
-        ...(payload.contentHtmlEn !== undefined ? { contentHtmlEn: sanitizeLegalHtml(payload.contentHtmlEn) } : {}),
+        ...(nextHtmlAr !== undefined ? { contentHtmlAr: nextHtmlAr, structuredJsonAr: nextStructuredAr } : {}),
+        ...(nextHtmlEn !== undefined ? { contentHtmlEn: nextHtmlEn, structuredJsonEn: nextStructuredEn } : {}),
         ...(payload.effectiveAt !== undefined
           ? { effectiveAt: payload.effectiveAt ? new Date(payload.effectiveAt) : null }
           : {}),
-        ...(payload.requiresReacceptance !== undefined ? { requiresReacceptance: Boolean(payload.requiresReacceptance) } : {}),
+        ...(payload.requiresReacceptance !== undefined
+          ? {
+              requiresReacceptance:
+                version.document.type === 'PRIVACY_POLICY' ? false : Boolean(payload.requiresReacceptance),
+            }
+          : {}),
         ...(payload.changeNote !== undefined ? { changeNote: payload.changeNote ? payload.changeNote.trim() : null } : {}),
+        ...(options.isAutosave ? { lastAutosavedAt: new Date() } : {}),
+      },
+    });
+
+    if (!options.isAutosave) {
+      await this.writeAudit({
+        documentId: version.documentId,
+        documentVersionId: version.id,
+        actor,
+        action: 'DRAFT_UPDATED',
+        fromStatus: version.status,
+        toStatus: updated.status,
+        details: { versionLabel: updated.versionLabel },
+      });
+    }
+
+    return updated;
+  }
+
+  static async adminDuplicateVersion(versionId: string, actor: LegalActor) {
+    const source = await prisma.legalDocumentVersion.findUnique({
+      where: { id: versionId },
+      include: {
+        document: { include: { versions: { orderBy: { versionNumber: 'desc' }, take: 1 } } },
+      },
+    });
+    if (!source) throw new AppError('الإصدار غير موجود', 404);
+
+    const nextNum = (source.document.versions[0]?.versionNumber || 0) + 1;
+    const dup = await prisma.legalDocumentVersion.create({
+      data: {
+        documentId: source.documentId,
+        versionNumber: nextNum,
+        versionLabel: `${nextNum}.0`,
+        status: 'DRAFT',
+        titleAr: source.titleAr,
+        titleEn: source.titleEn,
+        summaryAr: source.summaryAr,
+        summaryEn: source.summaryEn,
+        contentHtmlAr: source.contentHtmlAr,
+        contentHtmlEn: source.contentHtmlEn,
+        structuredJsonAr: source.structuredJsonAr,
+        structuredJsonEn: source.structuredJsonEn,
+        schemaVersion: source.schemaVersion || 1,
+        effectiveAt: new Date(),
+        requiresReacceptance:
+          source.document.type === 'PRIVACY_POLICY' ? false : source.requiresReacceptance,
+        changeNote: `Duplicated from version ${source.versionLabel}`,
+        createdById: actor.id,
+      },
+    });
+
+    await this.writeAudit({
+      documentId: source.documentId,
+      documentVersionId: dup.id,
+      actor,
+      action: 'VERSION_DUPLICATED',
+      toStatus: 'DRAFT',
+      details: { sourceVersionId: source.id, sourceVersionLabel: source.versionLabel, newVersionLabel: dup.versionLabel },
+    });
+
+    return dup;
+  }
+
+  static async adminReviewDecision(
+    versionId: string,
+    decision: 'APPROVE' | 'REQUEST_CHANGES',
+    reviewNotes: string | undefined,
+    actor: LegalActor
+  ) {
+    const version = await prisma.legalDocumentVersion.findUnique({ where: { id: versionId } });
+    if (!version) throw new AppError('الإصدار غير موجود', 404);
+    if (version.status !== 'IN_REVIEW') {
+      throw new AppError('هذا الإصدار ليس في حالة مراجعة حالياً.', 409, 'NOT_IN_REVIEW');
+    }
+
+    const nextStatus = decision === 'APPROVE' ? 'IN_REVIEW' : 'DRAFT';
+    const updated = await prisma.legalDocumentVersion.update({
+      where: { id: versionId },
+      data: {
+        status: nextStatus,
+        reviewedById: actor.id,
+        reviewNotes: reviewNotes?.trim() || null,
       },
     });
 
@@ -768,13 +968,100 @@ export class LegalService {
       documentId: version.documentId,
       documentVersionId: version.id,
       actor,
-      action: 'DRAFT_UPDATED',
+      action: decision === 'APPROVE' ? 'REVIEW_APPROVED' : 'REVIEW_CHANGES_REQUESTED',
       fromStatus: version.status,
-      toStatus: updated.status,
-      details: { versionLabel: updated.versionLabel },
+      toStatus: nextStatus,
+      details: { versionLabel: version.versionLabel, reviewNotes: reviewNotes?.trim() || '' },
     });
 
     return updated;
+  }
+
+  static async adminArchiveVersion(versionId: string, actor: LegalActor) {
+    const version = await prisma.legalDocumentVersion.findUnique({ where: { id: versionId } });
+    if (!version) throw new AppError('الإصدار غير موجود', 404);
+    if (version.status === 'ARCHIVED') {
+      return version;
+    }
+    if (version.status !== 'PUBLISHED') {
+      throw new AppError('يمكن أرشفة الإصدارات المنشورة فقط.', 409, 'INVALID_STATUS_TRANSITION');
+    }
+
+    const updated = await prisma.legalDocumentVersion.update({
+      where: { id: versionId },
+      data: { status: 'ARCHIVED', archivedAt: new Date() },
+    });
+
+    await this.invalidateCache();
+    await this.writeAudit({
+      documentId: version.documentId,
+      documentVersionId: version.id,
+      actor,
+      action: 'ARCHIVED',
+      fromStatus: 'PUBLISHED',
+      toStatus: 'ARCHIVED',
+      details: { versionLabel: version.versionLabel },
+    });
+
+    return updated;
+  }
+
+  static async adminCompareVersions(
+    documentId: string,
+    fromVersionId: string,
+    toVersionId: string,
+    lang: 'ar' | 'en'
+  ) {
+    const [fromVer, toVer] = await Promise.all([
+      prisma.legalDocumentVersion.findFirst({ where: { id: fromVersionId, documentId } }),
+      prisma.legalDocumentVersion.findFirst({ where: { id: toVersionId, documentId } }),
+    ]);
+    if (!fromVer || !toVer) {
+      throw new AppError('لم يتم العثور على أحد الإصدارين للمقارنة.', 404);
+    }
+
+    const parseDoc = (v: typeof fromVer): StructuredLegalDocument => {
+      const rawJson = lang === 'ar' ? v.structuredJsonAr : v.structuredJsonEn;
+      if (rawJson) {
+        try {
+          return validateAndNormalizeStructuredDoc(JSON.parse(rawJson), lang);
+        } catch (_) {}
+      }
+      return parseHtmlToStructuredDoc(
+        lang === 'ar' ? v.contentHtmlAr : v.contentHtmlEn,
+        lang,
+        lang === 'ar' ? v.titleAr : v.titleEn,
+        (lang === 'ar' ? v.summaryAr : v.summaryEn) || ''
+      );
+    };
+
+    const metadataPairs = [
+      { field: 'versionLabel', before: fromVer.versionLabel, after: toVer.versionLabel },
+      { field: 'status', before: fromVer.status, after: toVer.status },
+      {
+        field: 'effectiveAt',
+        before: fromVer.effectiveAt ? fromVer.effectiveAt.toISOString().slice(0, 10) : '',
+        after: toVer.effectiveAt ? toVer.effectiveAt.toISOString().slice(0, 10) : '',
+      },
+      {
+        field: 'requiresReacceptance',
+        before: String(fromVer.requiresReacceptance),
+        after: String(toVer.requiresReacceptance),
+      },
+      {
+        field: lang === 'ar' ? 'titleAr' : 'titleEn',
+        before: lang === 'ar' ? fromVer.titleAr : fromVer.titleEn,
+        after: lang === 'ar' ? toVer.titleAr : toVer.titleEn,
+      },
+      { field: 'changeNote', before: fromVer.changeNote || '', after: toVer.changeNote || '' },
+    ];
+
+    const diff = diffStructuredDocuments(parseDoc(fromVer), parseDoc(toVer), metadataPairs);
+    return {
+      fromVersion: { id: fromVer.id, versionLabel: fromVer.versionLabel, status: fromVer.status },
+      toVersion: { id: toVer.id, versionLabel: toVer.versionLabel, status: toVer.status },
+      diff,
+    };
   }
 
   static async adminSubmitForReview(versionId: string, actor: LegalActor) {
@@ -974,6 +1261,9 @@ export class LegalService {
         summaryEn: source.summaryEn,
         contentHtmlAr: source.contentHtmlAr,
         contentHtmlEn: source.contentHtmlEn,
+        structuredJsonAr: source.structuredJsonAr,
+        structuredJsonEn: source.structuredJsonEn,
+        schemaVersion: source.schemaVersion || 1,
         effectiveAt: new Date(),
         requiresReacceptance: source.requiresReacceptance,
         changeNote:
