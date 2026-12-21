@@ -32,6 +32,9 @@ router.post('/evaluate', authenticate, async (req: Request, res: Response): Prom
       originalShippingAmount,
       deliveryMethod,
       deliveryZone,
+      isHeavyDelivery,
+      deliveryMode,
+      mandatorySpecialCharges,
       productIds,
       categoryIds,
     } = req.body;
@@ -94,6 +97,23 @@ router.post('/evaluate', authenticate, async (req: Request, res: Response): Prom
       isPromotionEnabled: true,
     }));
 
+    const safeProductIds = Array.isArray(productIds)
+      ? productIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+    let resolvedCategoryIds = Array.isArray(categoryIds)
+      ? categoryIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+
+    if (resolvedCategoryIds.length === 0 && safeProductIds.length > 0) {
+      const products = await prisma.product.findMany({
+        where: { id: { in: safeProductIds } },
+        select: { categoryId: true },
+      });
+      resolvedCategoryIds = [
+        ...new Set(products.map((p) => p.categoryId).filter((id): id is string => Boolean(id))),
+      ];
+    }
+
     const result = await UniversalShippingPromotionService.evaluateCheckout({
       context: {
         customer: {
@@ -109,13 +129,16 @@ router.post('/evaluate', authenticate, async (req: Request, res: Response): Prom
           subtotal: Number(subtotal) || 0,
           itemCount: Number(itemCount) || 1,
           sellerCount: sellerIds.length || 1,
-          productIds: Array.isArray(productIds) ? productIds : [],
-          categoryIds: Array.isArray(categoryIds) ? categoryIds : [],
+          productIds: safeProductIds,
+          categoryIds: resolvedCategoryIds,
         },
         delivery: {
           deliveryMethod: deliveryMethod || 'standard',
           deliveryZone,
           originalShippingAmount: Number(originalShippingAmount) || 0,
+          isHeavyDelivery: Boolean(isHeavyDelivery),
+          deliveryMode: typeof deliveryMode === 'string' ? deliveryMode : undefined,
+          mandatorySpecialCharges: Number(mandatorySpecialCharges) || 0,
           sellerDeliveries: rawSellers,
         },
         sellers: sellersContext,

@@ -168,7 +168,7 @@ export class UniversalShippingPromotionService {
 
     const normalizedMethods = dto.allowedDeliveryMethods
       ? FirstOrderShippingConfigService.normalizeDeliveryMethods(dto.allowedDeliveryMethods)
-      : ['standard', 'asap', 'scheduled'];
+      : ['standard', 'asap', 'scheduled', 'express'];
 
     const created = await prisma.shippingPromotion.create({
       data: {

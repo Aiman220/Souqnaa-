@@ -309,14 +309,27 @@ export class ShippingPromotionRuleEngine {
       }
     }
 
-    // Allowed Delivery Methods
+    // Allowed Delivery Methods (normalize legacy & inter-governorate aliases)
     if (
       Array.isArray(promotion.allowedDeliveryMethods) &&
       promotion.allowedDeliveryMethods.length > 0
     ) {
-      const currentMethod = (delivery.deliveryMethod || '').toLowerCase();
+      const normalizeMethod = (raw: string): string => {
+        const key = (raw || '').trim().toLowerCase();
+        const aliasMap: Record<string, string> = {
+          standard_delivery: 'standard',
+          inter_governorate_standard: 'standard',
+          scheduled_delivery: 'scheduled',
+          inter_governorate_scheduled: 'scheduled',
+          express_delivery: 'express',
+          inter_governorate_express: 'express',
+          asap_delivery: 'asap',
+        };
+        return aliasMap[key] || key;
+      };
+      const currentMethod = normalizeMethod(delivery.deliveryMethod || '');
       const passed = promotion.allowedDeliveryMethods.some(
-        (m) => m.toLowerCase() === currentMethod
+        (m) => normalizeMethod(m) === currentMethod
       );
       results.push({
         ruleName: 'DELIVERY_METHOD',
