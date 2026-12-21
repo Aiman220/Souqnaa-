@@ -251,7 +251,7 @@ function resolveLocaleStrings(locale: LocaleCode) {
     oppositeAlign: isAr ? 'left' : 'right',
     brandAr: 'سوقناا',
     brandEn: 'SOUQNAA',
-    tagline: isAr ? 'متجرك الموثوق لكل احتياجاتك اليومية' : 'Trusted Multi-Vendor Marketplace',
+    tagline: isAr ? 'متجرك الموثوق لكل احتياجاتك اليومية' : 'Your trusted marketplace for everyday essentials',
     // System fonts installed natively on Windows, macOS, iOS, Android, and Samsung devices
     // so Outlook Desktop never falls back to Times New Roman.
     fontStack: isAr
@@ -614,7 +614,8 @@ function wrapEmailLayout(options: {
   const s = resolveLocaleStrings(options.locale);
   const badgeBg = options.badgeBg || BRAND_COLORS.orangeSurface;
   const badgeFg = options.badgeFg || BRAND_COLORS.orangeDark;
-  const headerTopColor = options.headerAccentColor || BRAND_COLORS.orangeGradientStart;
+  const headerAccent = options.headerAccentColor || '#FF8A33';
+  const headerBg = options.headerAccentColor || '#FF5A00';
   const logoSrc = sanitizeLogoSrc(options.brandLogoUrl, options.allowInlineCidLogo === true);
   const safePreheader = options.preheader ? escapeHtml(options.preheader) : escapeHtml(options.title);
   // Preheader whitespace padding prevents iOS Mail, Apple Mail, Gmail, and Samsung Email
@@ -690,7 +691,9 @@ function wrapEmailLayout(options: {
       .email-shell { width: 100% !important; max-width: 100% !important; }
       .email-card { border-radius: 10px !important; }
       .email-pad { padding: 20px 14px !important; }
-      .header-pad { padding: 22px 16px !important; }
+      .header-pad { padding: 26px 16px 22px 16px !important; }
+      .email-logo { width: 138px !important; height: auto !important; }
+      .header-tagline { font-size: 12px !important; line-height: 18px !important; }
       .code-text { font-size: 22px !important; line-height: 30px !important; letter-spacing: 3px !important; }
       .timeline-label { font-size: 10px !important; line-height: 13px !important; }
     }
@@ -728,24 +731,36 @@ function wrapEmailLayout(options: {
         <table role="presentation" dir="${s.dir}" width="600" cellpadding="0" cellspacing="0" border="0" align="center" style="width:600px;">
         <tr><td style="width:600px;">
         <![endif]-->
-        <table role="presentation" class="email-shell email-card dm-card" dir="${s.dir}" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${BRAND_COLORS.cardBg}" style="width: 100%; max-width: 600px; background-color: ${BRAND_COLORS.cardBg}; border: 1px solid ${BRAND_COLORS.borderSubtle}; border-radius: 14px; border-collapse: separate; overflow: hidden;">
-          <!-- Header: SOUQNAA Orange Banner (bgcolor fallback for Outlook, linear-gradient for Webkit/Gmail/Apple/Samsung) -->
+        <table role="presentation" class="email-shell email-card dm-card" dir="${s.dir}" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${BRAND_COLORS.cardBg}" style="width: 100%; max-width: 600px; background-color: ${BRAND_COLORS.cardBg}; border: 1px solid ${BRAND_COLORS.borderSubtle}; border-radius: 16px; border-collapse: separate; overflow: hidden; box-shadow: 0 8px 28px rgba(15, 23, 42, 0.08);">
+          <!-- Modern Brand Header: Official SOUQNAA Transparent Logo on Signature Orange Gradient -->
           <tr>
-            <td class="header-pad" align="center" bgcolor="${headerTopColor}" style="background-color: ${headerTopColor}; background-image: linear-gradient(135deg, ${BRAND_COLORS.orangeGradientStart} 0%, ${BRAND_COLORS.orangePrimary} 55%, ${BRAND_COLORS.orangeGradientEnd} 100%); padding: 24px 22px;">
-              <table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin: 0 auto 10px auto; border-collapse: collapse;">
+            <td class="header-pad" align="center" bgcolor="${headerBg}" style="background-color: ${headerBg}; background-image: linear-gradient(135deg, #FF4500 0%, #FF6200 52%, #FF821C 100%); padding: 30px 24px 24px 24px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" align="center" style="width: 100%; border-collapse: collapse;">
                 <tr>
-                  <td align="center" bgcolor="#FFFFFF" style="background-color: #FFFFFF; border-radius: 16px; border: 2px solid #FFE4D1; padding: 3px;">
-                    <img src="${logoSrc}" alt="${escapeHtml(s.brandAr)} - ${escapeHtml(s.brandEn)}" width="58" height="58" border="0" style="display: block; width: 58px; height: 58px; max-width: 58px; border-radius: 13px; border: 0; outline: none; text-decoration: none; -ms-interpolation-mode: bicubic; font-family: ${s.fontStack}; font-size: 11px; line-height: 14px; font-weight: 700; color: ${BRAND_COLORS.orangeDark}; text-align: center;" />
+                  <td align="center" style="padding: 0 0 12px 0;">
+                    <img class="email-logo" src="${logoSrc}" alt="${escapeHtml(s.brandAr)} | ${escapeHtml(s.brandEn)}" width="156" height="144" border="0" style="display: block; margin: 0 auto; width: 156px; max-width: 100%; height: auto; border: 0; outline: none; text-decoration: none; -ms-interpolation-mode: bicubic; font-family: ${s.fontStack}; font-size: 18px; line-height: 24px; font-weight: 800; color: #FFFFFF; text-align: center;" />
+                  </td>
+                </tr>
+                <tr>
+                  <td align="center" style="padding: 0 0 10px 0;">
+                    <table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin: 0 auto; border-collapse: collapse;">
+                      <tr>
+                        <td width="44" height="2" bgcolor="#FFD0B0" style="width: 44px; height: 2px; font-size: 1px; line-height: 1px; background-color: #FFD0B0; border-radius: 2px;">&nbsp;</td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+                <tr>
+                  <td class="header-tagline" align="center" style="font-family: ${s.fontStack}; color: #FFF8F3; font-size: 13px; line-height: 20px; mso-line-height-rule: exactly; font-weight: 600; letter-spacing: ${s.isAr ? '0px' : '0.2px'}; padding: 0 8px;">
+                    ${escapeHtml(s.tagline)}
                   </td>
                 </tr>
               </table>
-              <div style="font-family: ${s.fontStack}; color: #FFFFFF; font-size: 25px; line-height: 32px; mso-line-height-rule: exactly; font-weight: 800; margin: 0;">
-                ${s.brandAr} &bull; ${s.brandEn}
-              </div>
-              <div style="font-family: ${s.fontStack}; color: #FFF3EA; font-size: 12px; line-height: 18px; mso-line-height-rule: exactly; font-weight: 600; padding-top: 6px;">
-                ${s.tagline}
-              </div>
             </td>
+          </tr>
+          <!-- Subtle Accent Strip -->
+          <tr>
+            <td height="4" bgcolor="${headerAccent}" style="height: 4px; font-size: 1px; line-height: 1px; background-color: ${headerAccent};">&nbsp;</td>
           </tr>
           <!-- Main Body -->
           <tr>

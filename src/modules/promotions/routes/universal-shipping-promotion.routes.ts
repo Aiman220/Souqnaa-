@@ -217,7 +217,7 @@ router.post('/', authenticate, authorize('ADMIN', 'SUPER_ADMIN'), async (req: Re
     const promo = await UniversalShippingPromotionService.createPromotion(dto, actorId);
     res.status(201).json({ success: true, data: promo });
   } catch (error: any) {
-    res.status(400).json({ success: false, error: error.message });
+    res.status(400).json({ success: false, error: error.message, message: error.message });
   }
 });
 
@@ -234,7 +234,7 @@ router.put('/:id', authenticate, authorize('ADMIN', 'SUPER_ADMIN'), async (req: 
     const promo = await UniversalShippingPromotionService.updatePromotion(id, dto, actorId);
     res.status(200).json({ success: true, data: promo });
   } catch (error: any) {
-    res.status(400).json({ success: false, error: error.message });
+    res.status(400).json({ success: false, error: error.message, message: error.message });
   }
 });
 
@@ -249,7 +249,7 @@ router.post('/:id/pause', authenticate, authorize('ADMIN', 'SUPER_ADMIN'), async
     const promo = await UniversalShippingPromotionService.setStatus(id, 'PAUSED', actorId, reason);
     res.status(200).json({ success: true, data: promo });
   } catch (error: any) {
-    res.status(400).json({ success: false, error: error.message });
+    res.status(400).json({ success: false, error: error.message, message: error.message });
   }
 });
 
@@ -264,7 +264,7 @@ router.post('/:id/resume', authenticate, authorize('ADMIN', 'SUPER_ADMIN'), asyn
     const promo = await UniversalShippingPromotionService.setStatus(id, 'ACTIVE', actorId, reason);
     res.status(200).json({ success: true, data: promo });
   } catch (error: any) {
-    res.status(400).json({ success: false, error: error.message });
+    res.status(400).json({ success: false, error: error.message, message: error.message });
   }
 });
 
@@ -279,7 +279,7 @@ router.post('/:id/cancel', authenticate, authorize('ADMIN', 'SUPER_ADMIN'), asyn
     const promo = await UniversalShippingPromotionService.setStatus(id, 'CANCELLED', actorId, reason);
     res.status(200).json({ success: true, data: promo });
   } catch (error: any) {
-    res.status(400).json({ success: false, error: error.message });
+    res.status(400).json({ success: false, error: error.message, message: error.message });
   }
 });
 

@@ -1612,6 +1612,93 @@ class CampaignService {
     return { items, total, page, limit, totalPages: Math.ceil(total / limit) };
   }
 
+  async getPendingCampaignProductsForAdmin(options?: {
+    campaignId?: string;
+    page?: number;
+    limit?: number;
+  }) {
+    const page = options?.page ? Number(options.page) : 1;
+    const limit = Math.min(options?.limit ? Number(options.limit) : 100, 200);
+    const skip = (page - 1) * limit;
+
+    const where: Prisma.CampaignProductWhereInput = {
+      status: { in: ['SUBMITTED', 'UNDER_REVIEW'] },
+      ...(options?.campaignId ? { campaignId: options.campaignId } : {}),
+    };
+
+    const [items, total] = await Promise.all([
+      prisma.campaignProduct.findMany({
+        where,
+        skip,
+        take: limit,
+        include: {
+          campaign: {
+            select: { id: true, name: true, nameAr: true, campaignType: true, status: true },
+          },
+          seller: {
+            select: {
+              id: true,
+              businessType: true,
+              crNumber: true,
+              user: { select: { firstName: true, lastName: true, email: true } },
+            },
+          },
+          store: { select: { id: true, name: true, logo: true, isVerified: true } },
+          product: {
+            select: {
+              id: true,
+              nameAr: true,
+              nameEn: true,
+              slug: true,
+              price: true,
+              images: true,
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.campaignProduct.count({ where }),
+    ]);
+
+    return { items, total, page, limit, totalPages: Math.ceil(total / limit) };
+  }
+
+  async approveAllPendingCampaignProducts(
+    adminId: string,
+    options?: { campaignId?: string; note?: string }
+  ) {
+    const where: Prisma.CampaignProductWhereInput = {
+      status: { in: ['SUBMITTED', 'UNDER_REVIEW'] },
+      ...(options?.campaignId ? { campaignId: options.campaignId } : {}),
+    };
+
+    const pending = await prisma.campaignProduct.findMany({
+      where,
+      select: { id: true },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const ids: string[] = [];
+    const failures: Array<{ id: string; error: string }> = [];
+
+    for (const cp of pending) {
+      try {
+        await this.approveCampaignProduct(cp.id, adminId, options?.note);
+        ids.push(cp.id);
+      } catch (err: any) {
+        failures.push({ id: cp.id, error: err?.message || 'Approval failed' });
+      }
+    }
+
+    return {
+      total: pending.length,
+      approvedCount: ids.length,
+      failedCount: failures.length,
+      ids,
+      failures,
+    };
+  }
+
   async approveCampaignProduct(campaignProductId: string, adminId: string, note?: string) {
     let cp = await prisma.campaignProduct.findUnique({ where: { id: campaignProductId } });
     if (!cp) {

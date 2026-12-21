@@ -897,7 +897,7 @@ function parseBoundedInt(raw: string | undefined, fallback: number, min: number,
   return bounded;
 }
 
-export const DEFAULT_EMAIL_LOGO_OBJECT_KEY = 'branding/souqna_app_icon.png';
+export const DEFAULT_EMAIL_LOGO_OBJECT_KEY = 'branding/souqnaa_email_logo.png';
 export const DEFAULT_PUBLIC_EMAIL_LOGO_URL = `https://souqnaa.onrender.com/api/v1/storage/file/${DEFAULT_EMAIL_LOGO_OBJECT_KEY}`;
 
 /**

@@ -76,6 +76,39 @@ router.get('/campaigns/analytics', async (req: Request, res: Response, next: Nex
   }
 });
 
+// GET /api/v1/admin/campaigns/products/pending
+router.get('/campaigns/products/pending', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { campaignId, page, limit } = req.query;
+    const result = await campaignService.getPendingCampaignProductsForAdmin({
+      campaignId: typeof campaignId === 'string' && campaignId.trim() ? campaignId.trim() : undefined,
+      page: page ? parseInt(page as string, 10) : 1,
+      limit: limit ? parseInt(limit as string, 10) : 100,
+    });
+    ResponseUtil.success(res, result);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /api/v1/admin/campaigns/products/approve-all
+router.post('/campaigns/products/approve-all', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = (req as any).user;
+    const { campaignId, note } = req.body || {};
+    const result = await campaignService.approveAllPendingCampaignProducts(
+      user?.userId || 'ADMIN',
+      {
+        campaignId: typeof campaignId === 'string' && campaignId.trim() ? campaignId.trim() : undefined,
+        note: typeof note === 'string' && note.trim() ? note.trim() : undefined,
+      }
+    );
+    ResponseUtil.success(res, result, `تم اعتماد ${result.approvedCount} منتج بنجاح`);
+  } catch (error) {
+    next(error);
+  }
+});
+
 // GET /api/v1/admin/campaigns/:id
 router.get('/campaigns/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -432,6 +465,37 @@ router.post('/banners', async (req: Request, res: Response, next: NextFunction) 
       createdBy: user?.userId,
     });
     ResponseUtil.created(res, banner, 'تم إنشاء البانر الإعلاني بنجاح');
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /api/v1/admin/banners/approve-all
+router.post('/banners/approve-all', async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const pending = await prisma.promotionalBanner.findMany({
+      where: { status: 'SUBMITTED' },
+      select: { id: true },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const ids: string[] = [];
+    const failures: Array<{ id: string; error: string }> = [];
+
+    for (const banner of pending) {
+      try {
+        await bannerService.approveBanner(banner.id);
+        ids.push(banner.id);
+      } catch (err: any) {
+        failures.push({ id: banner.id, error: err?.message || 'Approval failed' });
+      }
+    }
+
+    ResponseUtil.success(
+      res,
+      { total: pending.length, approvedCount: ids.length, failedCount: failures.length, ids, failures },
+      `تم اعتماد ${ids.length} بانر بنجاح`
+    );
   } catch (error) {
     next(error);
   }

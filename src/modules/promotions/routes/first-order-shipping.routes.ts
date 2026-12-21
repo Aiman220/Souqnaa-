@@ -134,8 +134,35 @@ router.get(
 );
 
 // ==============================================================================
-// 5. ADMIN USAGE RESTORATION (POST /api/v1/promotions/first-order-free-shipping/restore)
-// Exceptional customer restoration with audit logging
+// 5. ADMIN USAGE HISTORY & LOOKUP (GET /api/v1/promotions/first-order-free-shipping/usages)
+// Lists real PromotionUsage records for Admin Restoration Override lookup
+// ==============================================================================
+router.get(
+  '/first-order-free-shipping/usages',
+  authenticate,
+  authorize('ADMIN'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const limit = req.query.limit ? Number(req.query.limit) : undefined;
+
+      const usages = await FirstOrderPromotionReservationService.listPromotionUsages({
+        search,
+        status,
+        limit,
+      });
+
+      return ResponseUtil.success(res, usages);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// ==============================================================================
+// 6. ADMIN USAGE RESTORATION (POST /api/v1/promotions/first-order-free-shipping/restore)
+// Exceptional customer restoration with audit logging (supports usageId or customerId)
 // ==============================================================================
 router.post(
   '/first-order-free-shipping/restore',
@@ -143,18 +170,23 @@ router.post(
   authorize('ADMIN'),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { usageId, reason } = req.body;
-      if (!usageId) {
-        throw new AppError('معرف سجل الاستخدام إلزامي', 400);
+      const { usageId, customerId, reason } = req.body || {};
+      const cleanUsageId = typeof usageId === 'string' ? usageId.trim() : '';
+      const cleanCustomerId = typeof customerId === 'string' ? customerId.trim() : '';
+      const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+
+      if (!cleanUsageId && !cleanCustomerId) {
+        throw new AppError('يجب إدخال معرّف سجل الاستخدام أو معرّف العميل / رقم الهاتف', 400);
       }
-      if (!reason || reason.trim().length < 5) {
-        throw new AppError('سبب إعادة منح العرض إلزامي ومطلوب للتوثيق المالي', 400);
+      if (!cleanReason || cleanReason.length < 5) {
+        throw new AppError('سبب إعادة منح العرض إلزامي ويجب أن لا يقل عن 5 أحرف للتوثيق المالي', 400);
       }
 
       const restored = await FirstOrderPromotionReservationService.restorePromotionUsage({
         actorId: req.user!.userId,
-        usageId,
-        reason,
+        usageId: cleanUsageId || undefined,
+        customerId: cleanCustomerId || undefined,
+        reason: cleanReason,
       });
 
       return ResponseUtil.success(res, restored, 'تمت إعادة أهلية العرض للعميل بنجاح وتوثيق العملية في سجل التدقيق');

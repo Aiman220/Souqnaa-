@@ -16,6 +16,32 @@ export class FirstOrderShippingConfigService {
   private static readonly CACHE_TTL_MS = 60 * 1000; // 60 seconds TTL
 
   /**
+   * Normalizes legacy uppercase delivery method aliases to canonical lowercase codes
+   * used by checkout and prisma.deliveryMethod.
+   */
+  public static normalizeDeliveryMethods(methods: unknown): string[] {
+    if (!Array.isArray(methods)) return [];
+    const aliasMap: Record<string, string> = {
+      standard_delivery: 'standard',
+      standard: 'standard',
+      scheduled_delivery: 'scheduled',
+      scheduled: 'scheduled',
+      express_delivery: 'express',
+      express: 'express',
+      asap_delivery: 'asap',
+      asap: 'asap',
+    };
+    const normalized = new Set<string>();
+    for (const raw of methods) {
+      if (typeof raw !== 'string') continue;
+      const key = raw.trim().toLowerCase();
+      if (!key) continue;
+      normalized.add(aliasMap[key] || key);
+    }
+    return Array.from(normalized);
+  }
+
+  /**
    * Retrieves the authoritative configuration with caching.
    * Auto-initializes default database record if absent.
    */
@@ -66,7 +92,7 @@ export class FirstOrderShippingConfigService {
       platformSubsidyLimit: record.platformSubsidyLimit !== null ? TaxMath.toNumber(record.platformSubsidyLimit) : null,
       sellerContributionLimit: record.sellerContributionLimit !== null ? TaxMath.toNumber(record.sellerContributionLimit) : null,
       sharedPlatformPercentage: record.sharedPlatformPercentage !== null ? TaxMath.toNumber(record.sharedPlatformPercentage) : 70.0,
-      allowedDeliveryMethods: record.allowedDeliveryMethods,
+      allowedDeliveryMethods: this.normalizeDeliveryMethods(record.allowedDeliveryMethods),
       allowedZones: record.allowedZones,
       allowedSellers: record.allowedSellers,
       startAt: record.startAt ? record.startAt.toISOString() : null,
@@ -135,7 +161,9 @@ export class FirstOrderShippingConfigService {
       dataToUpdate.sharedPlatformPercentage = Math.min(100, TaxMath.nonNegative(params.updates.sharedPlatformPercentage));
     }
     if (params.updates.allowedDeliveryMethods !== undefined) {
-      dataToUpdate.allowedDeliveryMethods = params.updates.allowedDeliveryMethods;
+      dataToUpdate.allowedDeliveryMethods = this.normalizeDeliveryMethods(
+        params.updates.allowedDeliveryMethods
+      );
     }
     if (params.updates.allowedZones !== undefined) dataToUpdate.allowedZones = params.updates.allowedZones;
     if (params.updates.allowedSellers !== undefined) dataToUpdate.allowedSellers = params.updates.allowedSellers;
@@ -146,10 +174,22 @@ export class FirstOrderShippingConfigService {
       dataToUpdate.endAt = params.updates.endAt ? new Date(params.updates.endAt) : null;
     }
     if (params.updates.usageLimit !== undefined) {
-      dataToUpdate.usageLimit = params.updates.usageLimit !== null ? Math.max(1, Number(params.updates.usageLimit)) : null;
+      if (params.updates.usageLimit === null || (params.updates.usageLimit as any) === '') {
+        dataToUpdate.usageLimit = null;
+      } else {
+        const parsedUsageLimit = Number(params.updates.usageLimit);
+        if (!Number.isFinite(parsedUsageLimit) || parsedUsageLimit < 1) {
+          throw new AppError('الحد الأقصى لإجمالي مرات الاستخدام يجب أن يكون رقماً صحيحاً أكبر من أو يساوي 1', 400);
+        }
+        dataToUpdate.usageLimit = Math.floor(parsedUsageLimit);
+      }
     }
     if (params.updates.customerLimit !== undefined) {
-      dataToUpdate.customerLimit = Math.max(1, Number(params.updates.customerLimit));
+      const parsedCustomerLimit = Number(params.updates.customerLimit);
+      if (!Number.isFinite(parsedCustomerLimit) || parsedCustomerLimit < 1) {
+        throw new AppError('مرات الاستفادة لكل عميل يجب أن تكون رقماً صحيحاً أكبر من أو يساوي 1', 400);
+      }
+      dataToUpdate.customerLimit = Math.floor(parsedCustomerLimit);
     }
     if (params.updates.platformBudget !== undefined) {
       dataToUpdate.platformBudget = params.updates.platformBudget !== null ? TaxMath.nonNegativeExact(params.updates.platformBudget) : null;

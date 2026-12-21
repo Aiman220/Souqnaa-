@@ -15,6 +15,7 @@ import {
 } from '../universal-shipping-promotion.types';
 import { ShippingPromotionCalculationEngine } from './shipping-promotion-calculation.engine';
 import { ShippingPromotionStackingEngine } from './shipping-promotion-stacking.engine';
+import { FirstOrderShippingConfigService } from './first-order-shipping-config.service';
 import { TaxMath } from '../../tax/tax.math';
 
 export class UniversalShippingPromotionService {
@@ -117,19 +118,63 @@ export class UniversalShippingPromotionService {
     dto: CreateShippingPromotionDto,
     actorId: string
   ) {
+    const normalizedCode = (dto.code || '').trim().toUpperCase();
+    if (!normalizedCode) {
+      throw new Error('رمز العرض إلزامي');
+    }
+    if (!dto.nameAr || !dto.nameAr.trim()) {
+      throw new Error('اسم العرض بالعربية إلزامي');
+    }
+
+    const percentageDiscount =
+      dto.percentageDiscount !== undefined && dto.percentageDiscount !== null
+        ? Number(dto.percentageDiscount)
+        : 100;
+    if (!Number.isFinite(percentageDiscount) || percentageDiscount < 0 || percentageDiscount > 100) {
+      throw new Error('نسبة الخصم يجب أن تكون بين 0 و 100');
+    }
+
+    const minimumOrderAmount =
+      dto.minimumOrderAmount !== undefined && dto.minimumOrderAmount !== null
+        ? Number(dto.minimumOrderAmount)
+        : 0;
+    if (!Number.isFinite(minimumOrderAmount) || minimumOrderAmount < 0) {
+      throw new Error('الحد الأدنى للطلب يجب أن يكون رقماً غير سالب');
+    }
+
+    const maximumDiscountAmount =
+      dto.maximumDiscountAmount !== undefined && dto.maximumDiscountAmount !== null
+        ? Number(dto.maximumDiscountAmount)
+        : null;
+    if (maximumDiscountAmount !== null && (!Number.isFinite(maximumDiscountAmount) || maximumDiscountAmount < 0)) {
+      throw new Error('أقصى سقف للخصم يجب أن يكون رقماً غير سالب');
+    }
+
+    const campaignBudget =
+      dto.campaignBudget !== undefined && dto.campaignBudget !== null
+        ? Number(dto.campaignBudget)
+        : null;
+    if (campaignBudget !== null && (!Number.isFinite(campaignBudget) || campaignBudget < 0)) {
+      throw new Error('ميزانية العرض يجب أن تكون رقماً غير سالب');
+    }
+
     const existing = await prisma.shippingPromotion.findUnique({
-      where: { code: dto.code },
+      where: { code: normalizedCode },
     });
 
     if (existing) {
-      throw new Error(`Promotion code '${dto.code}' already exists`);
+      throw new Error(`رمز العرض '${normalizedCode}' مستخدم مسبقاً`);
     }
+
+    const normalizedMethods = dto.allowedDeliveryMethods
+      ? FirstOrderShippingConfigService.normalizeDeliveryMethods(dto.allowedDeliveryMethods)
+      : ['standard', 'asap', 'scheduled'];
 
     const created = await prisma.shippingPromotion.create({
       data: {
-        code: dto.code.trim().toUpperCase(),
-        name: dto.name,
-        nameAr: dto.nameAr,
+        code: normalizedCode,
+        name: (dto.name || dto.nameAr).trim(),
+        nameAr: dto.nameAr.trim(),
         description: dto.description,
         descriptionAr: dto.descriptionAr,
         type: dto.type,
@@ -138,16 +183,16 @@ export class UniversalShippingPromotionService {
         priority: dto.priority ?? 0,
         startAt: dto.startAt ? new Date(dto.startAt) : null,
         endAt: dto.endAt ? new Date(dto.endAt) : null,
-        minimumOrderAmount: dto.minimumOrderAmount ?? 0,
-        maximumDiscountAmount: dto.maximumDiscountAmount,
-        percentageDiscount: dto.percentageDiscount ?? 100,
+        minimumOrderAmount,
+        maximumDiscountAmount,
+        percentageDiscount,
         fixedDiscount: dto.fixedDiscount,
         customerEligibilityRules: dto.customerEligibilityRules || {},
         sellerEligibilityRules: dto.sellerEligibilityRules || {},
         orderEligibilityRules: dto.orderEligibilityRules || {},
         deliveryEligibilityRules: dto.deliveryEligibilityRules || {},
         locationEligibilityRules: dto.locationEligibilityRules || {},
-        allowedDeliveryMethods: dto.allowedDeliveryMethods || ['standard', 'asap', 'scheduled'],
+        allowedDeliveryMethods: normalizedMethods,
         allowedZones: dto.allowedZones || [],
         allowedSellers: dto.allowedSellers || [],
         allowedProducts: dto.allowedProducts || [],
@@ -160,8 +205,8 @@ export class UniversalShippingPromotionService {
         sellerUsageLimit: dto.sellerUsageLimit,
         globalUsageLimit: dto.globalUsageLimit,
         campaignId: dto.campaignId,
-        campaignBudget: dto.campaignBudget,
-        remainingBudget: dto.campaignBudget,
+        campaignBudget,
+        remainingBudget: campaignBudget,
         consumedBudget: 0,
         requiresVerifiedPhone: dto.requiresVerifiedPhone ?? false,
         requiresVerifiedEmail: dto.requiresVerifiedEmail ?? false,

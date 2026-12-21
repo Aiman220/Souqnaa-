@@ -25,11 +25,15 @@ async function main() {
         streak: 3,
         storeName: 'متجر السلام',
       });
-      assert(r.html.includes('souqna_app_icon.png'), `${k} ${loc} missing brand logo image`);
-      assert(r.html.includes('https://') && r.html.includes('/api/v1/storage/file/branding/souqna_app_icon.png'), `${k} ${loc} must use public HTTPS EMAIL_LOGO_URL`);
+      assert(r.html.includes('souqnaa_email_logo.png'), `${k} ${loc} missing brand logo image`);
+      assert(r.html.includes('https://') && r.html.includes('/api/v1/storage/file/branding/souqnaa_email_logo.png'), `${k} ${loc} must use public HTTPS EMAIL_LOGO_URL`);
+      assert(!r.html.includes('سوقناا &bull; SOUQNAA'), `${k} ${loc} must not render old text header name alongside full logo`);
+      if (loc === 'ar') {
+        assert(r.html.includes('متجرك الموثوق لكل احتياجاتك اليومية'), `${k} ar missing required Arabic tagline`);
+      }
       assert(!r.html.includes('cid:'), `${k} ${loc} must not reference cid: by default`);
       assert(r.html.includes(loc === 'ar' ? 'dir="rtl"' : 'dir="ltr"'), `${k} ${loc} wrong text direction`);
-      assert(r.html.includes('<img src="'), `${k} ${loc} missing <img> tag`);
+      assert(r.html.includes('<img ') && r.html.includes(`src="https://`), `${k} ${loc} missing <img> tag`);
       assert(r.html.includes('alt="'), `${k} ${loc} missing alt text`);
       assert(r.html.includes(testName), `${k} ${loc} missing customer name (${testName})`);
       checked++;
@@ -90,15 +94,15 @@ async function main() {
 
   // 5b. Private R2 / presigned / HTTP / localhost logo URLs are rejected and replaced with safe public HTTPS URL
   const unsafeUrls = [
-    'https://49cfa6aa0b990dada1989f72df796a7f.eu.r2.cloudflarestorage.com/sogana/branding/souqna_app_icon.png',
+    'https://49cfa6aa0b990dada1989f72df796a7f.eu.r2.cloudflarestorage.com/sogana/branding/souqnaa_email_logo.png',
     'https://example.com/logo.png?X-Amz-Signature=deadbeef',
     'http://insecure.example.com/logo.png',
-    'https://localhost:3000/branding/souqna_app_icon.png',
+    'https://localhost:3000/branding/souqnaa_email_logo.png',
   ];
   for (const unsafeUrl of unsafeUrls) {
     const safeHtml = renderEmailTemplate('COINS_REWARD', 'ar', { brandLogoUrl: unsafeUrl }).html;
     assert(!safeHtml.includes(unsafeUrl), `Unsafe logo URL must be rejected: ${unsafeUrl}`);
-    assert(safeHtml.includes('souqna_app_icon.png'), 'Must fall back to official PNG logo');
+    assert(safeHtml.includes('souqnaa_email_logo.png'), 'Must fall back to official PNG logo');
     assert(!safeHtml.includes('cid:'), 'Fallback must never emit cid:');
   }
 
@@ -107,7 +111,7 @@ async function main() {
   try {
     process.env.EMAIL_INLINE_LOGO_CID = 'false';
     const disabledRes = (engine as any).resolveLogoForPayload(
-      { inlineLogoCid: false, brandLogoUrl: 'https://souqnaa.onrender.com/api/v1/storage/file/branding/souqna_app_icon.png' },
+      { inlineLogoCid: false, brandLogoUrl: 'https://souqnaa.onrender.com/api/v1/storage/file/branding/souqnaa_email_logo.png' },
       'cid:souqnaa-app-icon'
     );
     assert.strictEqual(disabledRes.allowInlineCidLogo, false);
@@ -118,7 +122,7 @@ async function main() {
     (engine as any).cachedBrandLogoBuffer = null;
     const missingBufRes = (engine as any).resolveLogoForPayload({
       inlineLogoCid: true,
-      brandLogoUrl: 'https://souqnaa.onrender.com/api/v1/storage/file/branding/souqna_app_icon.png',
+      brandLogoUrl: 'https://souqnaa.onrender.com/api/v1/storage/file/branding/souqnaa_email_logo.png',
     });
     assert.strictEqual(missingBufRes.allowInlineCidLogo, false);
     assert.strictEqual(missingBufRes.attachments, undefined);

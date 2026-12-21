@@ -73,7 +73,7 @@ async function runVerification() {
     assert(renderedAr.subject.length > 0, `Template ${key} (ar) must have subject`);
     assert(renderedAr.html.includes('سوقناا'), `Template ${key} (ar) must have brand header`);
     assert(renderedAr.html.includes('أحمد اليماني'), `Template ${key} (ar) must display customer name`);
-    assert(renderedAr.html.includes('souqna_app_icon.png'), `Template ${key} (ar) must include Souqnaa profile picture`);
+    assert(renderedAr.html.includes('souqnaa_email_logo.png'), `Template ${key} (ar) must include official Souqnaa logo`);
     assert(renderedAr.html.includes('dir="rtl"'), `Template ${key} (ar) must have RTL direction`);
     assert(renderedAr.text.length > 0, `Template ${key} (ar) must have text fallback`);
 
@@ -109,7 +109,7 @@ async function runVerification() {
 
     assert(renderedEn.subject.length > 0, `Template ${key} (en) must have subject`);
     assert(renderedEn.html.includes('John Doe'), `Template ${key} (en) must display customer name`);
-    assert(renderedEn.html.includes('souqna_app_icon.png'), `Template ${key} (en) must include Souqnaa profile picture`);
+    assert(renderedEn.html.includes('souqnaa_email_logo.png'), `Template ${key} (en) must include official Souqnaa logo`);
     assert(renderedEn.html.includes('dir="ltr"'), `Template ${key} (en) must have LTR direction`);
     assert(renderedEn.text.length > 0, `Template ${key} (en) must have text fallback`);
 

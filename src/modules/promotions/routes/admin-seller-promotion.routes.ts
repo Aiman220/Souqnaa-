@@ -161,6 +161,49 @@ router.get('/seller-promotions/stats', async (req: Request, res: Response, next:
   }
 });
 
+// POST /api/v1/admin/marketing/seller-promotions/approve-all
+router.post(
+  '/seller-promotions/approve-all',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const adminId = (req as any).user?.userId;
+      const { adminNote } = req.body || {};
+
+      const pending = await prisma.sellerPromotion.findMany({
+        where: { status: { in: ['ADMIN_REVIEW', 'PAID'] } },
+        select: { id: true },
+        orderBy: { submittedAt: 'asc' },
+      });
+
+      const ids: string[] = [];
+      const failures: Array<{ id: string; error: string }> = [];
+
+      for (const promo of pending) {
+        try {
+          const updated = await sellerPromotionService.approvePromotion({
+            promotionId: promo.id,
+            adminId,
+            adminNote: typeof adminNote === 'string' && adminNote.trim() ? adminNote.trim() : undefined,
+          });
+          SocketService.get()?.emitGlobal('admin:seller_promotion_updated', updated);
+          SocketService.get()?.emitGlobal('seller:promotion_updated', updated);
+          ids.push(promo.id);
+        } catch (err: any) {
+          failures.push({ id: promo.id, error: err?.message || 'Approval failed' });
+        }
+      }
+
+      ResponseUtil.success(
+        res,
+        { total: pending.length, approvedCount: ids.length, failedCount: failures.length, ids, failures },
+        `تمت الموافقة على ${ids.length} طلب ترويج بنجاح`
+      );
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
 // GET /api/v1/admin/marketing/seller-promotions/:id
 // Full detail with product preview for approval
 router.get('/seller-promotions/:id', async (req: Request, res: Response, next: NextFunction) => {

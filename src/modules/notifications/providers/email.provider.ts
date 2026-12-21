@@ -51,11 +51,11 @@ export class EmailEngineProvider implements NotificationProvider {
   private getBrandLogoAttachment(): EmailAttachmentPayload[] | undefined {
     if (this.cachedBrandLogoBuffer === undefined) {
       const candidates = [
+        path.resolve(process.cwd(), 'assets', 'brand', 'souqnaa_email_logo.png'),
+        path.resolve(__dirname, '../../../../assets/brand/souqnaa_email_logo.png'),
+        path.resolve(process.cwd(), 'backend', 'assets', 'brand', 'souqnaa_email_logo.png'),
         path.resolve(process.cwd(), 'assets', 'brand', 'souqna_app_icon.png'),
         path.resolve(__dirname, '../../../../assets/brand/souqna_app_icon.png'),
-        path.resolve(process.cwd(), 'backend', 'assets', 'brand', 'souqna_app_icon.png'),
-        path.resolve(process.cwd(), '../apps/customer/assets/images/souqna_app_icon.png'),
-        path.resolve(process.cwd(), 'apps/customer/assets/images/souqna_app_icon.png'),
       ];
       const found = candidates.find((p) => fs.existsSync(p));
       this.cachedBrandLogoBuffer = found ? fs.readFileSync(found) : null;
@@ -63,10 +63,10 @@ export class EmailEngineProvider implements NotificationProvider {
     if (!this.cachedBrandLogoBuffer) return undefined;
     return [
       {
-        filename: 'souqna_app_icon.png',
+        filename: 'souqnaa_email_logo.png',
         content: this.cachedBrandLogoBuffer,
         contentType: 'image/png',
-        cid: 'souqnaa-app-icon',
+        cid: 'souqnaa-email-logo',
         contentDisposition: 'inline',
       },
     ];
