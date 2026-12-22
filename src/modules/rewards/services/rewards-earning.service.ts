@@ -748,6 +748,7 @@ export class RewardsEarningService {
       return {
         claimed: true,
         coins: rewardCoins,
+        coinsAwarded: rewardCoins,
         missionTitle: record.mission.titleAr,
       };
     });
