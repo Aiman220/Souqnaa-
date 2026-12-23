@@ -245,6 +245,14 @@ export const config = {
     enforcementMode: (process.env.APP_VERSION_ENFORCEMENT_MODE || 'enforcing') as
       'enforcing' | 'observe_only' | 'disabled',
     allowLegacyWithoutVersion: process.env.ALLOW_LEGACY_WITHOUT_VERSION !== 'false',
+    storeIds: {
+      iosCustomer: process.env.IOS_CUSTOMER_APP_STORE_ID || '1680000001',
+      iosSeller: process.env.IOS_SELLER_APP_STORE_ID || '1680000002',
+      iosAdmin: process.env.IOS_ADMIN_APP_STORE_ID || '1680000003',
+      windowsCustomer: process.env.WINDOWS_CUSTOMER_PRODUCT_ID || '9NBLGGH4SOUQ1',
+      windowsSeller: process.env.WINDOWS_SELLER_PRODUCT_ID || '9NBLGGH4SOUQ2',
+      windowsAdmin: process.env.WINDOWS_ADMIN_PRODUCT_ID || '9NBLGGH4SOUQ3',
+    },
   },
 
   appIntegrity: {

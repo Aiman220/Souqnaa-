@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { appLifecycleController } from './app-lifecycle.controller';
 import { authenticate } from '../../middleware/auth.middleware';
 import { requireAdmin } from '../../middleware/rbac.middleware';
+import { appTelemetryLimiter } from '../../middleware/rate-limiter.middleware';
 
 // ==========================================
 // PUBLIC CLIENT ROUTES (/api/v1/app)
@@ -30,11 +31,13 @@ appLifecyclePublicRoutes.get(
 
 appLifecyclePublicRoutes.post(
   '/update-events',
+  appTelemetryLimiter,
   appLifecycleController.recordUpdateEvent.bind(appLifecycleController)
 );
 
 appLifecyclePublicRoutes.post(
   '/rating-events',
+  appTelemetryLimiter,
   appLifecycleController.recordRatingEvent.bind(appLifecycleController)
 );
 
@@ -103,6 +106,17 @@ appLifecycleAdminRoutes.patch(
 appLifecycleAdminRoutes.post(
   '/maintenance',
   appLifecycleController.adminUpdateMaintenance.bind(appLifecycleController)
+);
+
+// Rating Policy Config
+appLifecycleAdminRoutes.get(
+  '/rating-config',
+  appLifecycleController.adminGetRatingConfig.bind(appLifecycleController)
+);
+
+appLifecycleAdminRoutes.patch(
+  '/rating-config',
+  appLifecycleController.adminUpdateRatingConfig.bind(appLifecycleController)
 );
 
 // Audit Logs

@@ -477,3 +477,23 @@ export const financialLimiter = rateLimit({
     });
   },
 });
+
+/** Public App Lifecycle Telemetry Events: 30 requests per minute per IP. */
+export const appTelemetryLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: config.env === 'development' ? 10000 : 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: COMMON_VALIDATE,
+  store: createSharedRateLimitStore({ prefix: 'app-telemetry', windowMs: 60 * 1000, pgFallback: true }),
+  keyGenerator: userOrIpKey,
+  skip: shouldSkipRateLimit,
+  handler: (req, res) => {
+    sendRateLimitResponse(req, res, {
+      code: 'APP_TELEMETRY_RATE_LIMITED',
+      ar: 'تم تجاوز الحد المسموح به لإرسال أحداث التطبيق. يرجى المحاولة بعد {seconds} ثانية.',
+      en: 'App telemetry rate limit exceeded. Please retry in {seconds} seconds.',
+      fallbackWindowMs: 60 * 1000,
+    });
+  },
+});

@@ -15,6 +15,16 @@ export interface AppConfigQuery {
   environment?: string;
 }
 
+export interface RatingPolicyConfig {
+  minimumSessions: number;
+  minimumDaysSinceInstall: number;
+  minimumDaysBetweenPrompts: number;
+  minimumSuccessfulActions: number;
+  androidInAppReviewEnabled: boolean;
+  iosInAppReviewEnabled: boolean;
+  windowsReviewEnabled: boolean;
+}
+
 export interface AppConfigResponseData {
   app: {
     appType: string;
@@ -52,6 +62,7 @@ export interface AppConfigResponseData {
     messageEn?: string | null;
     allowBrowsing?: boolean;
   };
+  ratingConfig?: RatingPolicyConfig;
 }
 
 export interface CreateReleaseDto {
@@ -105,6 +116,9 @@ export interface UpdateStoreLinkDto {
 }
 
 export interface UpdateMaintenanceRuleDto {
+  appType?: AppTypeEnum | string | null;
+  platform?: AppPlatformEnum | string | null;
+  deviceType?: AppDeviceTypeEnum | string | null;
   enabled?: boolean;
   isEmergency?: boolean;
   maintenanceStart?: string | null;
@@ -112,4 +126,14 @@ export interface UpdateMaintenanceRuleDto {
   maintenanceMessageAr?: string;
   maintenanceMessageEn?: string;
   allowBrowsing?: boolean;
+}
+
+export interface UpdateRatingConfigDto {
+  minimumSessions?: number;
+  minimumDaysSinceInstall?: number;
+  minimumDaysBetweenPrompts?: number;
+  minimumSuccessfulActions?: number;
+  androidInAppReviewEnabled?: boolean;
+  iosInAppReviewEnabled?: boolean;
+  windowsReviewEnabled?: boolean;
 }

@@ -6,8 +6,10 @@ import {
   ReleaseChannelEnum,
   Prisma,
 } from '@prisma/client';
+import { config } from '../../config';
 import { prisma } from '../../database/prisma';
 import { AppError } from '../../middleware/error.middleware';
+import { compareAppVersions, parseAppVersion } from '../../utils/version-comparator.util';
 import { remoteConfigService } from '../remote-config/remote-config.service';
 import {
   AppConfigQuery,
@@ -17,7 +19,43 @@ import {
   UpdateVersionPolicyDto,
   UpdateStoreLinkDto,
   UpdateMaintenanceRuleDto,
+  RatingPolicyConfig,
+  UpdateRatingConfigDto,
 } from './app-lifecycle.types';
+
+const ALLOWED_UPDATE_EVENT_TYPES = new Set([
+  'CHECKED',
+  'CURRENT',
+  'OPTIONAL_UPDATE_AVAILABLE',
+  'MANDATORY_UPDATE',
+  'PROMPT_SHOWN',
+  'UPDATE_ACCEPTED',
+  'UPDATE_DISMISSED',
+  'UPDATE_STARTED',
+  'UPDATE_COMPLETED',
+  'UPDATE_FAILED',
+  'STORE_OPENED',
+]);
+
+const ALLOWED_RATING_EVENT_TYPES = new Set([
+  'ELIGIBILITY_CHECKED',
+  'PROMPT_SHOWN',
+  'PROMPT_ACCEPTED',
+  'PROMPT_DISMISSED',
+  'REQUEST_STARTED',
+  'REQUEST_COMPLETED',
+  'REQUEST_SKIPPED',
+]);
+
+const DEFAULT_RATING_CONFIG: RatingPolicyConfig = {
+  minimumSessions: 5,
+  minimumDaysSinceInstall: 7,
+  minimumDaysBetweenPrompts: 30,
+  minimumSuccessfulActions: 2,
+  androidInAppReviewEnabled: true,
+  iosInAppReviewEnabled: true,
+  windowsReviewEnabled: true,
+};
 
 export class AppLifecycleService {
   // ==========================================
@@ -116,20 +154,36 @@ export class AppLifecycleService {
           releaseNotesEn: 'General performance improvements and system stability enhancements.',
         };
 
-    // 4. Evaluate Maintenance Mode (§20)
+    // 4. Evaluate Maintenance Mode (§20) — respect scope, deviceType, and active time window
+    const now = new Date();
     const maintenanceRule = await prisma.appMaintenanceRule.findFirst({
       where: {
         enabled: true,
-        OR: [
-          // Global maintenance
-          { appType: null, platform: null },
-          // App-specific
-          { appType, platform: null },
-          // Platform-specific
-          { appType, platform },
+        AND: [
+          {
+            OR: [
+              // Global maintenance
+              { appType: null, platform: null },
+              // App-specific
+              { appType, platform: null },
+              // Platform-specific across all apps
+              { appType: null, platform },
+              // App + Platform specific
+              { appType, platform },
+            ],
+          },
+          {
+            OR: [{ deviceType }, { deviceType: null }],
+          },
+          {
+            OR: [{ maintenanceStart: null }, { maintenanceStart: { lte: now } }],
+          },
+          {
+            OR: [{ maintenanceEnd: null }, { maintenanceEnd: { gte: now } }],
+          },
         ],
       },
-      orderBy: { isEmergency: 'desc' },
+      orderBy: [{ isEmergency: 'desc' }, { updatedAt: 'desc' }],
     });
 
     const maintenanceData = maintenanceRule
@@ -151,6 +205,9 @@ export class AppLifecycleService {
           allowBrowsing: false,
         };
 
+    // 5. Fetch configurable rating policy thresholds
+    const ratingConfig = await this.getRatingConfig();
+
     return {
       app: {
         appType: appType.toLowerCase(),
@@ -161,6 +218,7 @@ export class AppLifecycleService {
       store: storeData,
       release: releaseData,
       maintenance: maintenanceData,
+      ratingConfig,
     };
   }
 
@@ -199,6 +257,13 @@ export class AppLifecycleService {
   }
 
   async createRelease(dto: CreateReleaseDto, adminId: string, requestId?: string) {
+    if (!parseAppVersion(dto.version)) {
+      throw new AppError('صيغة رقم الإصدار غير صحيحة (مثال: 1.80.37).', 400);
+    }
+    if (!Number.isInteger(Number(dto.buildNumber)) || Number(dto.buildNumber) <= 0) {
+      throw new AppError('رقم البناء (buildNumber) يجب أن يكون عدداً صحيحاً موجباً.', 400);
+    }
+
     const appType = this.normalizeAppType(dto.appType);
     const platform = this.normalizePlatform(dto.platform);
     const deviceType = dto.deviceType ? this.normalizeDeviceType(dto.deviceType) : null;
@@ -268,6 +333,15 @@ export class AppLifecycleService {
     const existing = await prisma.appRelease.findUnique({ where: { id } });
     if (!existing) {
       throw new AppError('الإصدار المطلوب غير موجود.', 404);
+    }
+    if (dto.version !== undefined && !parseAppVersion(dto.version)) {
+      throw new AppError('صيغة رقم الإصدار غير صحيحة (مثال: 1.80.37).', 400);
+    }
+    if (
+      dto.buildNumber !== undefined &&
+      (!Number.isInteger(Number(dto.buildNumber)) || Number(dto.buildNumber) <= 0)
+    ) {
+      throw new AppError('رقم البناء (buildNumber) يجب أن يكون عدداً صحيحاً موجباً.', 400);
     }
 
     const updated = await prisma.appRelease.update({
@@ -365,6 +439,9 @@ export class AppLifecycleService {
       }
     } catch (_) {}
 
+    // Invalidate version gate policy cache immediately
+    this.clearPolicyCache();
+
     // Real-time broadcast to all connected apps (Customer, Seller) via WebSocket
     try {
       remoteConfigService.broadcastConfigUpdate({
@@ -407,13 +484,45 @@ export class AppLifecycleService {
       throw new AppError('سياسة التحديث غير موجودة.', 404);
     }
 
+    const nextLatestVersion = dto.latestVersion ?? existing.latestVersion;
+    const nextLatestBuild =
+      dto.latestBuild !== undefined ? Number(dto.latestBuild) : existing.latestBuild;
+    const nextMinVersion =
+      dto.minimumSupportedVersion ?? existing.minimumSupportedVersion;
+    const nextMinBuild =
+      dto.minimumSupportedBuild !== undefined
+        ? Number(dto.minimumSupportedBuild)
+        : existing.minimumSupportedBuild;
+
+    if (!parseAppVersion(nextLatestVersion) || !parseAppVersion(nextMinVersion)) {
+      throw new AppError('صيغة رقم الإصدار غير صحيحة (مثال: 1.80.37).', 400);
+    }
+    if (
+      !Number.isInteger(nextLatestBuild) ||
+      nextLatestBuild <= 0 ||
+      !Number.isInteger(nextMinBuild) ||
+      nextMinBuild <= 0
+    ) {
+      throw new AppError('أرقام البناء يجب أن تكون أعداداً صحيحة موجبة.', 400);
+    }
+    if (compareAppVersions(nextMinVersion, nextLatestVersion, nextMinBuild, nextLatestBuild) > 0) {
+      throw new AppError(
+        'الحد الأدنى للإصدار المدعوم لا يمكن أن يكون أحدث من آخر إصدار متاح.',
+        400
+      );
+    }
+
     const updated = await prisma.appVersionPolicy.update({
       where: { id },
       data: {
-        ...(dto.latestVersion && { latestVersion: dto.latestVersion }),
-        ...(dto.latestBuild && { latestBuild: dto.latestBuild }),
-        ...(dto.minimumSupportedVersion && { minimumSupportedVersion: dto.minimumSupportedVersion }),
-        ...(dto.minimumSupportedBuild && { minimumSupportedBuild: dto.minimumSupportedBuild }),
+        ...(dto.latestVersion !== undefined && { latestVersion: dto.latestVersion }),
+        ...(dto.latestBuild !== undefined && { latestBuild: Number(dto.latestBuild) }),
+        ...(dto.minimumSupportedVersion !== undefined && {
+          minimumSupportedVersion: dto.minimumSupportedVersion,
+        }),
+        ...(dto.minimumSupportedBuild !== undefined && {
+          minimumSupportedBuild: Number(dto.minimumSupportedBuild),
+        }),
         ...(dto.forceUpdateEnabled !== undefined && { forceUpdateEnabled: dto.forceUpdateEnabled }),
         ...(dto.optionalUpdateEnabled !== undefined && { optionalUpdateEnabled: dto.optionalUpdateEnabled }),
         ...(dto.releaseNotesEnabled !== undefined && { releaseNotesEnabled: dto.releaseNotesEnabled }),
@@ -422,7 +531,8 @@ export class AppLifecycleService {
     });
 
     const isMinVersionChange =
-      dto.minimumSupportedVersion && dto.minimumSupportedVersion !== existing.minimumSupportedVersion;
+      dto.minimumSupportedVersion !== undefined &&
+      dto.minimumSupportedVersion !== existing.minimumSupportedVersion;
 
     await this.recordAuditLog(
       adminId,
@@ -435,28 +545,28 @@ export class AppLifecycleService {
 
     this.clearPolicyCache();
 
-    if (dto.latestVersion) {
+    if (dto.latestVersion !== undefined || dto.latestBuild !== undefined) {
       try {
         const brandingSetting = await prisma.systemSetting.findUnique({
           where: { key: 'app_branding_config' },
         });
         if (brandingSetting && brandingSetting.value) {
           const parsed = JSON.parse(brandingSetting.value);
-          parsed.appVersion = `v ${dto.latestVersion}${dto.latestBuild ? ` (Build ${dto.latestBuild})` : ''}`;
+          parsed.appVersion = `v ${updated.latestVersion} (Build ${updated.latestBuild})`;
           await prisma.systemSetting.update({
             where: { key: 'app_branding_config' },
             data: { value: JSON.stringify(parsed) },
           });
         }
       } catch (_) {}
-
-      try {
-        remoteConfigService.broadcastConfigUpdate({
-          key: 'app_version',
-          action: 'POLICY_UPDATED',
-        });
-      } catch (_) {}
     }
+
+    try {
+      remoteConfigService.broadcastConfigUpdate({
+        key: 'app_version',
+        action: 'POLICY_UPDATED',
+      });
+    } catch (_) {}
 
     return updated;
   }
@@ -511,6 +621,15 @@ export class AppLifecycleService {
       requestId
     );
 
+    this.clearPolicyCache();
+
+    try {
+      remoteConfigService.broadcastConfigUpdate({
+        key: 'app_version',
+        action: 'STORE_LINK_UPDATED',
+      });
+    } catch (_) {}
+
     return updated;
   }
 
@@ -532,14 +651,50 @@ export class AppLifecycleService {
     let rule;
     let oldVal = null;
 
-    if (id) {
-      const existing = await prisma.appMaintenanceRule.findUnique({ where: { id } });
-      if (!existing) throw new AppError('قاعدة الصيانة غير موجودة.', 404);
+    const appTypeVal =
+      dto.appType === undefined
+        ? undefined
+        : dto.appType === null || String(dto.appType).trim() === ''
+          ? null
+          : this.normalizeAppType(String(dto.appType));
+    const platformVal =
+      dto.platform === undefined
+        ? undefined
+        : dto.platform === null || String(dto.platform).trim() === ''
+          ? null
+          : this.normalizePlatform(String(dto.platform));
+    const deviceTypeVal =
+      dto.deviceType === undefined
+        ? undefined
+        : dto.deviceType === null || String(dto.deviceType).trim() === ''
+          ? null
+          : this.normalizeDeviceType(String(dto.deviceType));
+
+    const targetId = id || null;
+    const existing = targetId
+      ? await prisma.appMaintenanceRule.findUnique({ where: { id: targetId } })
+      : await prisma.appMaintenanceRule.findFirst({
+          where: {
+            appType: appTypeVal ?? null,
+            platform: platformVal ?? null,
+            deviceType: deviceTypeVal ?? null,
+          },
+          orderBy: { updatedAt: 'desc' },
+        });
+
+    if (targetId && !existing) {
+      throw new AppError('قاعدة الصيانة غير موجودة.', 404);
+    }
+
+    if (existing) {
       oldVal = JSON.stringify(existing);
 
       rule = await prisma.appMaintenanceRule.update({
-        where: { id },
+        where: { id: existing.id },
         data: {
+          ...(appTypeVal !== undefined && { appType: appTypeVal }),
+          ...(platformVal !== undefined && { platform: platformVal }),
+          ...(deviceTypeVal !== undefined && { deviceType: deviceTypeVal }),
           ...(dto.enabled !== undefined && { enabled: dto.enabled }),
           ...(dto.isEmergency !== undefined && { isEmergency: dto.isEmergency }),
           ...(dto.maintenanceStart !== undefined && {
@@ -554,9 +709,11 @@ export class AppLifecycleService {
         },
       });
     } else {
-      // Global rule toggle
       rule = await prisma.appMaintenanceRule.create({
         data: {
+          appType: appTypeVal ?? null,
+          platform: platformVal ?? null,
+          deviceType: deviceTypeVal ?? null,
           enabled: dto.enabled ?? true,
           isEmergency: dto.isEmergency ?? false,
           maintenanceStart: dto.maintenanceStart ? new Date(dto.maintenanceStart) : null,
@@ -568,6 +725,8 @@ export class AppLifecycleService {
       });
     }
 
+    this.clearMaintenanceCache();
+
     await this.recordAuditLog(
       adminId,
       'maintenance activation',
@@ -577,7 +736,120 @@ export class AppLifecycleService {
       requestId
     );
 
+    try {
+      remoteConfigService.broadcastConfigUpdate({
+        key: 'app_maintenance',
+        action: 'MAINTENANCE_UPDATED',
+      });
+    } catch (_) {}
+
     return rule;
+  }
+
+  // ==========================================
+  // RATING POLICY CONFIG (§25 - §27, §36)
+  // ==========================================
+  async getRatingConfig(): Promise<RatingPolicyConfig> {
+    try {
+      const setting = await prisma.systemSetting.findUnique({
+        where: { key: 'app_rating_config' },
+      });
+      if (setting?.value) {
+        const parsed = JSON.parse(setting.value) as Partial<RatingPolicyConfig>;
+        return {
+          minimumSessions:
+            typeof parsed.minimumSessions === 'number' && parsed.minimumSessions >= 0
+              ? Math.floor(parsed.minimumSessions)
+              : DEFAULT_RATING_CONFIG.minimumSessions,
+          minimumDaysSinceInstall:
+            typeof parsed.minimumDaysSinceInstall === 'number' && parsed.minimumDaysSinceInstall >= 0
+              ? Math.floor(parsed.minimumDaysSinceInstall)
+              : DEFAULT_RATING_CONFIG.minimumDaysSinceInstall,
+          minimumDaysBetweenPrompts:
+            typeof parsed.minimumDaysBetweenPrompts === 'number' && parsed.minimumDaysBetweenPrompts >= 0
+              ? Math.floor(parsed.minimumDaysBetweenPrompts)
+              : DEFAULT_RATING_CONFIG.minimumDaysBetweenPrompts,
+          minimumSuccessfulActions:
+            typeof parsed.minimumSuccessfulActions === 'number' && parsed.minimumSuccessfulActions >= 0
+              ? Math.floor(parsed.minimumSuccessfulActions)
+              : DEFAULT_RATING_CONFIG.minimumSuccessfulActions,
+          androidInAppReviewEnabled:
+            parsed.androidInAppReviewEnabled ?? DEFAULT_RATING_CONFIG.androidInAppReviewEnabled,
+          iosInAppReviewEnabled:
+            parsed.iosInAppReviewEnabled ?? DEFAULT_RATING_CONFIG.iosInAppReviewEnabled,
+          windowsReviewEnabled:
+            parsed.windowsReviewEnabled ?? DEFAULT_RATING_CONFIG.windowsReviewEnabled,
+        };
+      }
+    } catch (_) {}
+    return { ...DEFAULT_RATING_CONFIG };
+  }
+
+  async updateRatingConfig(
+    dto: UpdateRatingConfigDto,
+    adminId: string,
+    requestId?: string
+  ): Promise<RatingPolicyConfig> {
+    const existing = await this.getRatingConfig();
+    const updated: RatingPolicyConfig = {
+      minimumSessions:
+        dto.minimumSessions !== undefined
+          ? Math.max(0, Math.floor(Number(dto.minimumSessions)))
+          : existing.minimumSessions,
+      minimumDaysSinceInstall:
+        dto.minimumDaysSinceInstall !== undefined
+          ? Math.max(0, Math.floor(Number(dto.minimumDaysSinceInstall)))
+          : existing.minimumDaysSinceInstall,
+      minimumDaysBetweenPrompts:
+        dto.minimumDaysBetweenPrompts !== undefined
+          ? Math.max(0, Math.floor(Number(dto.minimumDaysBetweenPrompts)))
+          : existing.minimumDaysBetweenPrompts,
+      minimumSuccessfulActions:
+        dto.minimumSuccessfulActions !== undefined
+          ? Math.max(0, Math.floor(Number(dto.minimumSuccessfulActions)))
+          : existing.minimumSuccessfulActions,
+      androidInAppReviewEnabled:
+        dto.androidInAppReviewEnabled !== undefined
+          ? Boolean(dto.androidInAppReviewEnabled)
+          : existing.androidInAppReviewEnabled,
+      iosInAppReviewEnabled:
+        dto.iosInAppReviewEnabled !== undefined
+          ? Boolean(dto.iosInAppReviewEnabled)
+          : existing.iosInAppReviewEnabled,
+      windowsReviewEnabled:
+        dto.windowsReviewEnabled !== undefined
+          ? Boolean(dto.windowsReviewEnabled)
+          : existing.windowsReviewEnabled,
+    };
+
+    await prisma.systemSetting.upsert({
+      where: { key: 'app_rating_config' },
+      create: {
+        key: 'app_rating_config',
+        value: JSON.stringify(updated),
+      },
+      update: {
+        value: JSON.stringify(updated),
+      },
+    });
+
+    await this.recordAuditLog(
+      adminId,
+      'rating config update',
+      'app_rating_config',
+      JSON.stringify(existing),
+      JSON.stringify(updated),
+      requestId
+    );
+
+    try {
+      remoteConfigService.broadcastConfigUpdate({
+        key: 'app_rating',
+        action: 'RATING_CONFIG_UPDATED',
+      });
+    } catch (_) {}
+
+    return updated;
   }
 
   // ==========================================
@@ -595,17 +867,41 @@ export class AppLifecycleService {
     sessionId?: string;
     environment?: string;
   }) {
+    const normalizedEventType = String(event?.eventType || '').trim().toUpperCase();
+    if (!ALLOWED_UPDATE_EVENT_TYPES.has(normalizedEventType)) {
+      throw new AppError('نوع حدث التحديث غير صالح.', 400);
+    }
+    if (!parseAppVersion(event?.currentVersion)) {
+      throw new AppError('صيغة الإصدار الحالي غير صالحة.', 400);
+    }
+    if (event?.targetVersion && !parseAppVersion(event.targetVersion)) {
+      throw new AppError('صيغة الإصدار المستهدف غير صالحة.', 400);
+    }
+    const currentBuild = Number(event?.currentBuild);
+    if (!Number.isInteger(currentBuild) || currentBuild <= 0) {
+      throw new AppError('رقم البناء الحالي غير صالح.', 400);
+    }
+    const targetBuild =
+      event?.targetBuild !== undefined && event?.targetBuild !== null
+        ? Number(event.targetBuild)
+        : null;
+    if (targetBuild !== null && (!Number.isInteger(targetBuild) || targetBuild <= 0)) {
+      throw new AppError('رقم البناء المستهدف غير صالح.', 400);
+    }
+    const sessionId =
+      typeof event?.sessionId === 'string' ? event.sessionId.trim().slice(0, 128) : undefined;
+
     return prisma.appUpdateEvent.create({
       data: {
         appType: this.normalizeAppType(event.appType),
         platform: this.normalizePlatform(event.platform),
         deviceType: event.deviceType ? this.normalizeDeviceType(event.deviceType) : null,
-        currentVersion: event.currentVersion,
-        currentBuild: Number(event.currentBuild) || 1,
-        targetVersion: event.targetVersion,
-        targetBuild: event.targetBuild ? Number(event.targetBuild) : null,
-        eventType: event.eventType.toUpperCase(),
-        sessionId: event.sessionId,
+        currentVersion: event.currentVersion.trim(),
+        currentBuild,
+        targetVersion: event.targetVersion?.trim(),
+        targetBuild,
+        eventType: normalizedEventType,
+        sessionId: sessionId || undefined,
         environment: this.normalizeEnvironment(event.environment),
       },
     });
@@ -620,14 +916,24 @@ export class AppLifecycleService {
     sessionId?: string;
     environment?: string;
   }) {
+    const normalizedEventType = String(event?.eventType || '').trim().toUpperCase();
+    if (!ALLOWED_RATING_EVENT_TYPES.has(normalizedEventType)) {
+      throw new AppError('نوع حدث التقييم غير صالح.', 400);
+    }
+    if (!parseAppVersion(event?.currentVersion)) {
+      throw new AppError('صيغة الإصدار الحالي غير صالحة.', 400);
+    }
+    const sessionId =
+      typeof event?.sessionId === 'string' ? event.sessionId.trim().slice(0, 128) : undefined;
+
     return prisma.appRatingEvent.create({
       data: {
         appType: this.normalizeAppType(event.appType),
         platform: this.normalizePlatform(event.platform),
         deviceType: event.deviceType ? this.normalizeDeviceType(event.deviceType) : null,
-        currentVersion: event.currentVersion,
-        eventType: event.eventType.toUpperCase(),
-        sessionId: event.sessionId,
+        currentVersion: event.currentVersion.trim(),
+        eventType: normalizedEventType,
+        sessionId: sessionId || undefined,
         environment: this.normalizeEnvironment(event.environment),
       },
     });
@@ -688,7 +994,7 @@ export class AppLifecycleService {
       take: 15,
     });
 
-    const checksCount = updateCounts['CHECKED'] || 1;
+    const checksCount = updateCounts['CHECKED'] || 0;
     const promptShown = updateCounts['PROMPT_SHOWN'] || 0;
     const updateAccepted = updateCounts['UPDATE_ACCEPTED'] || 0;
     const updateCompleted = updateCounts['UPDATE_COMPLETED'] || 0;
@@ -777,112 +1083,32 @@ export class AppLifecycleService {
   // SEED DEFAULT POLICIES AND STORE LINKS
   // ==========================================
   async seedDefaultPoliciesAndStoreLinks() {
-    const defaultPolicies: Prisma.AppVersionPolicyCreateManyInput[] = [
-      {
-        appType: AppTypeEnum.CUSTOMER,
-        platform: AppPlatformEnum.ANDROID,
-        latestVersion: '1.5.0',
-        latestBuild: 150,
-        minimumSupportedVersion: '1.2.0',
-        minimumSupportedBuild: 120,
-        forceUpdateEnabled: true,
-        optionalUpdateEnabled: true,
-        releaseNotesEnabled: true,
-        active: true,
-        environment: ReleaseChannelEnum.PRODUCTION,
-      },
-      {
-        appType: AppTypeEnum.CUSTOMER,
-        platform: AppPlatformEnum.IOS,
-        latestVersion: '1.5.0',
-        latestBuild: 150,
-        minimumSupportedVersion: '1.2.0',
-        minimumSupportedBuild: 120,
-        forceUpdateEnabled: true,
-        optionalUpdateEnabled: true,
-        releaseNotesEnabled: true,
-        active: true,
-        environment: ReleaseChannelEnum.PRODUCTION,
-      },
-      {
-        appType: AppTypeEnum.CUSTOMER,
-        platform: AppPlatformEnum.WINDOWS,
-        latestVersion: '1.5.0',
-        latestBuild: 150,
-        minimumSupportedVersion: '1.2.0',
-        minimumSupportedBuild: 120,
-        forceUpdateEnabled: true,
-        optionalUpdateEnabled: true,
-        releaseNotesEnabled: true,
-        active: true,
-        environment: ReleaseChannelEnum.PRODUCTION,
-      },
-      {
-        appType: AppTypeEnum.CUSTOMER,
-        platform: AppPlatformEnum.WEB,
-        latestVersion: '1.5.0',
-        latestBuild: 150,
-        minimumSupportedVersion: '1.0.0',
-        minimumSupportedBuild: 100,
-        forceUpdateEnabled: true,
-        optionalUpdateEnabled: true,
-        releaseNotesEnabled: true,
-        active: true,
-        environment: ReleaseChannelEnum.PRODUCTION,
-      },
-      {
-        appType: AppTypeEnum.SELLER,
-        platform: AppPlatformEnum.ANDROID,
-        latestVersion: '1.5.0',
-        latestBuild: 150,
-        minimumSupportedVersion: '1.2.0',
-        minimumSupportedBuild: 120,
-        forceUpdateEnabled: true,
-        optionalUpdateEnabled: true,
-        releaseNotesEnabled: true,
-        active: true,
-        environment: ReleaseChannelEnum.PRODUCTION,
-      },
-      {
-        appType: AppTypeEnum.SELLER,
-        platform: AppPlatformEnum.IOS,
-        latestVersion: '1.5.0',
-        latestBuild: 150,
-        minimumSupportedVersion: '1.2.0',
-        minimumSupportedBuild: 120,
-        forceUpdateEnabled: true,
-        optionalUpdateEnabled: true,
-        releaseNotesEnabled: true,
-        active: true,
-        environment: ReleaseChannelEnum.PRODUCTION,
-      },
-      {
-        appType: AppTypeEnum.SELLER,
-        platform: AppPlatformEnum.WINDOWS,
-        latestVersion: '1.5.0',
-        latestBuild: 150,
-        minimumSupportedVersion: '1.2.0',
-        minimumSupportedBuild: 120,
-        forceUpdateEnabled: true,
-        optionalUpdateEnabled: true,
-        releaseNotesEnabled: true,
-        active: true,
-        environment: ReleaseChannelEnum.PRODUCTION,
-      },
-      {
-        appType: AppTypeEnum.SELLER,
-        platform: AppPlatformEnum.WEB,
-        latestVersion: '1.5.0',
-        latestBuild: 150,
-        minimumSupportedVersion: '1.0.0',
-        minimumSupportedBuild: 100,
-        forceUpdateEnabled: true,
-        optionalUpdateEnabled: true,
-        releaseNotesEnabled: true,
-        active: true,
-        environment: ReleaseChannelEnum.PRODUCTION,
-      },
+    const appTypes = [AppTypeEnum.CUSTOMER, AppTypeEnum.SELLER, AppTypeEnum.ADMIN];
+    const platforms = [
+      AppPlatformEnum.ANDROID,
+      AppPlatformEnum.IOS,
+      AppPlatformEnum.WINDOWS,
+      AppPlatformEnum.WEB,
     ];
+
+    const defaultPolicies: Prisma.AppVersionPolicyCreateManyInput[] = [];
+    for (const appType of appTypes) {
+      for (const platform of platforms) {
+        defaultPolicies.push({
+          appType,
+          platform,
+          latestVersion: '1.80.37',
+          latestBuild: 202610,
+          minimumSupportedVersion: '1.0.0',
+          minimumSupportedBuild: 100,
+          forceUpdateEnabled: true,
+          optionalUpdateEnabled: true,
+          releaseNotesEnabled: true,
+          active: true,
+          environment: ReleaseChannelEnum.PRODUCTION,
+        });
+      }
+    }
 
     const defaultStoreLinks: Prisma.AppStoreLinkCreateManyInput[] = [
       {
@@ -897,7 +1123,7 @@ export class AppLifecycleService {
         appType: AppTypeEnum.CUSTOMER,
         platform: AppPlatformEnum.IOS,
         storeName: 'Apple App Store',
-        storeUrl: 'https://apps.apple.com/app/souqna-customer/id1680000001',
+        storeUrl: `https://apps.apple.com/app/souqna-customer/id${config.appVersion.storeIds.iosCustomer}`,
         bundleIdentifier: 'com.souqnaa.app',
         active: true,
       },
@@ -905,8 +1131,8 @@ export class AppLifecycleService {
         appType: AppTypeEnum.CUSTOMER,
         platform: AppPlatformEnum.WINDOWS,
         storeName: 'Microsoft Store',
-        storeUrl: 'ms-windows-store://pdp/?productid=9NBLGGH4SOUQ1',
-        windowsAppIdentifier: '9NBLGGH4SOUQ1',
+        storeUrl: `ms-windows-store://pdp/?productid=${config.appVersion.storeIds.windowsCustomer}`,
+        windowsAppIdentifier: config.appVersion.storeIds.windowsCustomer,
         active: true,
       },
       {
@@ -928,7 +1154,7 @@ export class AppLifecycleService {
         appType: AppTypeEnum.SELLER,
         platform: AppPlatformEnum.IOS,
         storeName: 'Apple App Store',
-        storeUrl: 'https://apps.apple.com/app/souqna-seller/id1680000002',
+        storeUrl: `https://apps.apple.com/app/souqna-seller/id${config.appVersion.storeIds.iosSeller}`,
         bundleIdentifier: 'com.souqnaa.seller',
         active: true,
       },
@@ -936,8 +1162,8 @@ export class AppLifecycleService {
         appType: AppTypeEnum.SELLER,
         platform: AppPlatformEnum.WINDOWS,
         storeName: 'Microsoft Store',
-        storeUrl: 'ms-windows-store://pdp/?productid=9NBLGGH4SOUQ2',
-        windowsAppIdentifier: '9NBLGGH4SOUQ2',
+        storeUrl: `ms-windows-store://pdp/?productid=${config.appVersion.storeIds.windowsSeller}`,
+        windowsAppIdentifier: config.appVersion.storeIds.windowsSeller,
         active: true,
       },
       {
@@ -959,7 +1185,7 @@ export class AppLifecycleService {
         appType: AppTypeEnum.ADMIN,
         platform: AppPlatformEnum.IOS,
         storeName: 'Apple App Store',
-        storeUrl: 'https://apps.apple.com/app/souqna-admin/id1680000003',
+        storeUrl: `https://apps.apple.com/app/souqna-admin/id${config.appVersion.storeIds.iosAdmin}`,
         bundleIdentifier: 'com.souqnaa.admin',
         active: true,
       },
@@ -967,8 +1193,8 @@ export class AppLifecycleService {
         appType: AppTypeEnum.ADMIN,
         platform: AppPlatformEnum.WINDOWS,
         storeName: 'Microsoft Store',
-        storeUrl: 'ms-windows-store://pdp/?productid=9NBLGGH4SOUQ3',
-        windowsAppIdentifier: '9NBLGGH4SOUQ3',
+        storeUrl: `ms-windows-store://pdp/?productid=${config.appVersion.storeIds.windowsAdmin}`,
+        windowsAppIdentifier: config.appVersion.storeIds.windowsAdmin,
         active: true,
       },
       {
@@ -981,14 +1207,31 @@ export class AppLifecycleService {
     ];
 
     try {
-      await prisma.appVersionPolicy.createMany({
-        data: defaultPolicies,
-        skipDuplicates: true,
+      const existingPolicies = await prisma.appVersionPolicy.findMany({
+        select: { appType: true, platform: true, environment: true },
       });
-      await prisma.appStoreLink.createMany({
-        data: defaultStoreLinks,
-        skipDuplicates: true,
+      const existingPolicyKeys = new Set(
+        existingPolicies.map((p) => `${p.appType}:${p.platform}:${p.environment}`)
+      );
+      const policiesToCreate = defaultPolicies.filter(
+        (p) => !existingPolicyKeys.has(`${p.appType}:${p.platform}:${p.environment}`)
+      );
+      if (policiesToCreate.length > 0) {
+        await prisma.appVersionPolicy.createMany({ data: policiesToCreate });
+      }
+
+      const existingLinks = await prisma.appStoreLink.findMany({
+        select: { appType: true, platform: true },
       });
+      const existingLinkKeys = new Set(
+        existingLinks.map((l) => `${l.appType}:${l.platform}`)
+      );
+      const linksToCreate = defaultStoreLinks.filter(
+        (l) => !existingLinkKeys.has(`${l.appType}:${l.platform}`)
+      );
+      if (linksToCreate.length > 0) {
+        await prisma.appStoreLink.createMany({ data: linksToCreate });
+      }
     } catch (e) {
       console.warn('Default policies/store links seed warning:', e);
     }
@@ -1046,8 +1289,10 @@ export class AppLifecycleService {
           ? 'com.souqnaa.seller'
           : (appType === AppTypeEnum.ADMIN ? 'com.souqnaa.admin' : 'com.souqnaa.app');
         const iosAppId = isSeller
-          ? '1680000002'
-          : (appType === AppTypeEnum.ADMIN ? '1680000003' : '1680000001');
+          ? config.appVersion.storeIds.iosSeller
+          : (appType === AppTypeEnum.ADMIN
+              ? config.appVersion.storeIds.iosAdmin
+              : config.appVersion.storeIds.iosCustomer);
         return {
           name: 'Apple App Store',
           url: `https://apps.apple.com/app/souqna-${appType.toLowerCase()}/id${iosAppId}`,
@@ -1058,8 +1303,10 @@ export class AppLifecycleService {
       }
       case AppPlatformEnum.WINDOWS: {
         const winId = isSeller
-          ? '9NBLGGH4SOUQ2'
-          : (appType === AppTypeEnum.ADMIN ? '9NBLGGH4SOUQ3' : '9NBLGGH4SOUQ1');
+          ? config.appVersion.storeIds.windowsSeller
+          : (appType === AppTypeEnum.ADMIN
+              ? config.appVersion.storeIds.windowsAdmin
+              : config.appVersion.storeIds.windowsCustomer);
         return {
           name: 'Microsoft Store',
           url: `ms-windows-store://pdp/?productid=${winId}`,
@@ -1088,6 +1335,52 @@ export class AppLifecycleService {
   // VERSION ENFORCEMENT POLICY RESOLUTION (§AR-2.4)
   // ==========================================
   private policyCache = new Map<string, { data: any; expiry: number }>();
+  private maintenanceCache = new Map<string, { rule: any | null; expiry: number }>();
+
+  async getActiveMaintenanceRule(
+    appType?: AppTypeEnum | null,
+    platform?: AppPlatformEnum | null
+  ) {
+    const cacheKey = `${appType ?? 'ANY'}:${platform ?? 'ANY'}`;
+    const cached = this.maintenanceCache.get(cacheKey);
+    const nowMs = Date.now();
+    if (cached && cached.expiry > nowMs) {
+      return cached.rule;
+    }
+
+    const now = new Date(nowMs);
+    const scopeOr: Prisma.AppMaintenanceRuleWhereInput[] = [
+      { appType: null, platform: null },
+    ];
+    if (appType) {
+      scopeOr.push({ appType, platform: null });
+    }
+    if (platform) {
+      scopeOr.push({ appType: null, platform });
+    }
+    if (appType && platform) {
+      scopeOr.push({ appType, platform });
+    }
+
+    const rule = await prisma.appMaintenanceRule.findFirst({
+      where: {
+        enabled: true,
+        AND: [
+          { OR: scopeOr },
+          { OR: [{ maintenanceStart: null }, { maintenanceStart: { lte: now } }] },
+          { OR: [{ maintenanceEnd: null }, { maintenanceEnd: { gte: now } }] },
+        ],
+      },
+      orderBy: [{ isEmergency: 'desc' }, { updatedAt: 'desc' }],
+    });
+
+    this.maintenanceCache.set(cacheKey, { rule: rule ?? null, expiry: nowMs + 10000 });
+    return rule ?? null;
+  }
+
+  clearMaintenanceCache(): void {
+    this.maintenanceCache.clear();
+  }
 
   async getActiveVersionPolicy(
     appType: AppTypeEnum,

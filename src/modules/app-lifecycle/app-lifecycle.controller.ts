@@ -9,7 +9,10 @@ export class AppLifecycleController {
   async getAppConfig(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const appType = (req.query.appType as string) || (req.headers['x-app-type'] as string);
-      const platform = (req.query.platform as string) || (req.headers['x-platform'] as string);
+      const platform =
+        (req.query.platform as string) ||
+        (req.headers['x-app-platform'] as string) ||
+        (req.headers['x-platform'] as string);
       const deviceType = (req.query.deviceType as string) || (req.headers['x-device-type'] as string);
       const version = (req.query.version as string) || (req.headers['x-app-version'] as string);
       const build = (req.query.build as string) || (req.headers['x-app-build'] as string);
@@ -239,6 +242,29 @@ export class AppLifecycleController {
         req.requestId
       );
       ResponseUtil.success(res, rule, 'Maintenance rule updated successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async adminGetRatingConfig(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const ratingConfig = await appLifecycleService.getRatingConfig();
+      ResponseUtil.success(res, ratingConfig, 'Rating config retrieved successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async adminUpdateRatingConfig(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const adminId = req.user?.userId || 'admin';
+      const ratingConfig = await appLifecycleService.updateRatingConfig(
+        req.body,
+        adminId,
+        req.requestId
+      );
+      ResponseUtil.success(res, ratingConfig, 'Rating config updated successfully');
     } catch (error) {
       next(error);
     }
