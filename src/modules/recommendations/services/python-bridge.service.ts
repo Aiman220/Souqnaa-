@@ -15,17 +15,41 @@ const ALLOWED_TRAINING_SCRIPTS = new Set([
   'train_and_promote.py',
 ]);
 
+export interface PythonMlHealthSnapshot {
+  status: 'healthy' | 'degraded' | 'disabled' | 'unavailable';
+  enabled: boolean;
+  modelLoaded: boolean;
+  modelVersion: string;
+  dataSource: string;
+  latencyMs: number;
+  circuitOpen: boolean;
+  inFlightRequests: number;
+  maxConcurrency: number;
+}
+
 export class PythonBridgeService {
   private static readonly CIRCUIT_OPEN_MS = 30_000;
+  private static readonly MAX_RETRIES = 1;
   private circuitOpenUntil = 0;
+  private inFlight = 0;
 
-  private getServiceEndpoint(): { baseUrl: URL; timeoutMs: number; internalToken: string } {
+  private getMaxConcurrency(): number {
+    const parsed = parseInt(process.env.REC_ML_MAX_CONCURRENCY || '4', 10);
+    return Number.isFinite(parsed) && parsed >= 1 ? Math.min(32, parsed) : 4;
+  }
+
+  private getServiceEndpoint(overrideTimeoutMs?: number): {
+    baseUrl: URL;
+    timeoutMs: number;
+    internalToken: string;
+  } {
     const rawUrl = (process.env.REC_ML_URL || '').trim();
-    const timeoutMs = Math.max(150, parseInt(process.env.REC_ML_TIMEOUT_MS || '800', 10) || 800);
+    const envTimeout = parseInt(process.env.REC_ML_TIMEOUT_MS || '800', 10) || 800;
+    const rawTimeout = overrideTimeoutMs ?? envTimeout;
+    const timeoutMs = Math.max(150, Math.min(5000, rawTimeout));
     const internalToken = (process.env.REC_ML_INTERNAL_TOKEN || '').trim();
 
     if (rawUrl) {
-      // Support Render fromService `property: hostport` (e.g. "souqna-ml-recommendations:8008")
       const normalized =
         rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
           ? rawUrl
@@ -39,8 +63,9 @@ export class PythonBridgeService {
       };
     }
 
+    // Default to internal localhost FastAPI process inside the unified container
     const host = process.env.REC_ML_HOST || '127.0.0.1';
-    const port = parseInt(process.env.REC_ML_PORT || '8008', 10) || 8008;
+    const port = parseInt(process.env.REC_ML_PORT || '8001', 10) || 8001;
     return {
       baseUrl: new URL(`http://${host}:${port}`),
       timeoutMs,
@@ -52,7 +77,7 @@ export class PythonBridgeService {
     return process.env.REC_ML_ENABLED === 'true';
   }
 
-  private isCircuitOpen(): boolean {
+  isCircuitOpen(): boolean {
     return Date.now() < this.circuitOpenUntil;
   }
 
@@ -65,59 +90,125 @@ export class PythonBridgeService {
   }
 
   /**
-   * Check if Python FastAPI recommendation service is alive and serving a promoted real model.
+   * Lightweight non-blocking health probe for /ready (never leaks secrets or model paths).
    */
-  async isPythonServiceHealthy(): Promise<boolean> {
-    if (!this.isEnabled()) return false;
-    const { baseUrl } = this.getServiceEndpoint();
+  async probeHealth(): Promise<PythonMlHealthSnapshot> {
+    const maxConcurrency = this.getMaxConcurrency();
+    if (!this.isEnabled()) {
+      return {
+        status: 'disabled',
+        enabled: false,
+        modelLoaded: false,
+        modelVersion: 'none',
+        dataSource: 'none',
+        latencyMs: 0,
+        circuitOpen: false,
+        inFlightRequests: this.inFlight,
+        maxConcurrency,
+      };
+    }
+
+    const { baseUrl } = this.getServiceEndpoint(400);
     const target = new URL('/health', baseUrl);
     const client = target.protocol === 'https:' ? https : http;
+    const start = Date.now();
 
     return new Promise((resolve) => {
-      const req = client.get(target, { timeout: 600 }, (res) => {
+      const req = client.get(target, { timeout: 400 }, (res) => {
         let body = '';
         res.on('data', (chunk) => (body += chunk));
         res.on('end', () => {
+          const latencyMs = Date.now() - start;
           if (res.statusCode === 200) {
             this.resetCircuit();
             try {
               const parsed = JSON.parse(body);
-              resolve(parsed.modelLoaded === true);
+              const modelLoaded = parsed.modelLoaded === true;
+              resolve({
+                status: modelLoaded ? 'healthy' : 'degraded',
+                enabled: true,
+                modelLoaded,
+                modelVersion: typeof parsed.modelVersion === 'string' ? parsed.modelVersion : 'none',
+                dataSource: typeof parsed.dataSource === 'string' ? parsed.dataSource : 'unknown',
+                latencyMs,
+                circuitOpen: false,
+                inFlightRequests: this.inFlight,
+                maxConcurrency,
+              });
+              return;
             } catch {
-              resolve(false);
+              resolve({
+                status: 'degraded',
+                enabled: true,
+                modelLoaded: false,
+                modelVersion: 'unknown',
+                dataSource: 'unknown',
+                latencyMs,
+                circuitOpen: false,
+                inFlightRequests: this.inFlight,
+                maxConcurrency,
+              });
+              return;
             }
-          } else {
-            this.openCircuit();
-            resolve(false);
           }
+          resolve({
+            status: 'unavailable',
+            enabled: true,
+            modelLoaded: false,
+            modelVersion: 'none',
+            dataSource: 'unknown',
+            latencyMs,
+            circuitOpen: this.isCircuitOpen(),
+            inFlightRequests: this.inFlight,
+            maxConcurrency,
+          });
         });
       });
+
       req.on('error', () => {
-        this.openCircuit();
-        resolve(false);
+        resolve({
+          status: 'unavailable',
+          enabled: true,
+          modelLoaded: false,
+          modelVersion: 'none',
+          dataSource: 'unknown',
+          latencyMs: Date.now() - start,
+          circuitOpen: this.isCircuitOpen(),
+          inFlightRequests: this.inFlight,
+          maxConcurrency,
+        });
       });
       req.on('timeout', () => {
         req.destroy();
-        this.openCircuit();
-        resolve(false);
+        resolve({
+          status: 'unavailable',
+          enabled: true,
+          modelLoaded: false,
+          modelVersion: 'none',
+          dataSource: 'unknown',
+          latencyMs: Date.now() - start,
+          circuitOpen: this.isCircuitOpen(),
+          inFlightRequests: this.inFlight,
+          maxConcurrency,
+        });
       });
     });
   }
 
   /**
-   * Request LightFM/Hybrid inference from Python service.
-   * Disabled unless REC_ML_ENABLED=true. Circuit-breaks for 30s on failure so
-   * Node.js rule-based recommendations suffer zero latency penalty when offline.
+   * Check if Python FastAPI recommendation service is alive and serving a promoted real model.
    */
-  async getPythonRecommendations(
-    userId: string,
-    limit = 20
-  ): Promise<Array<{ productId: string; score: number }>> {
-    if (!this.isEnabled() || !userId || this.isCircuitOpen()) {
-      return [];
-    }
+  async isPythonServiceHealthy(): Promise<boolean> {
+    const snap = await this.probeHealth();
+    return snap.enabled && snap.status === 'healthy' && snap.modelLoaded;
+  }
 
-    const { baseUrl, timeoutMs, internalToken } = this.getServiceEndpoint();
+  private postRecommendationsOnce(
+    userId: string,
+    limit: number,
+    timeoutMs: number
+  ): Promise<{ ok: boolean; retryable: boolean; recs: Array<{ productId: string; score: number }> }> {
+    const { baseUrl, internalToken } = this.getServiceEndpoint(timeoutMs);
     const target = new URL('/recommendations/user', baseUrl);
     const client = target.protocol === 'https:' ? https : http;
     const postData = JSON.stringify({ userId, limit });
@@ -130,6 +221,14 @@ export class PythonBridgeService {
     }
 
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (val: { ok: boolean; retryable: boolean; recs: Array<{ productId: string; score: number }> }) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      };
+
       const req = client.request(
         {
           hostname: target.hostname,
@@ -141,42 +240,51 @@ export class PythonBridgeService {
         },
         (res) => {
           let body = '';
-          res.on('data', (chunk) => (body += chunk));
+          res.on('data', (chunk) => {
+            if (body.length < 256_000) body += chunk;
+          });
           res.on('end', () => {
-            if (res.statusCode === 200) {
-              this.resetCircuit();
+            const status = res.statusCode || 0;
+            if (status === 200) {
               try {
                 const parsed = JSON.parse(body);
-                const recs = Array.isArray(parsed.recommendations) ? parsed.recommendations : [];
-                resolve(
-                  recs.filter(
-                    (r: any) =>
-                      r &&
-                      typeof r.productId === 'string' &&
-                      r.productId.length > 0 &&
-                      typeof r.score === 'number' &&
-                      Number.isFinite(r.score)
-                  )
-                );
+                const rawRecs = Array.isArray(parsed?.recommendations) ? parsed.recommendations : [];
+                const seen = new Set<string>();
+                const validRecs: Array<{ productId: string; score: number }> = [];
+                for (const r of rawRecs) {
+                  if (
+                    r &&
+                    typeof r.productId === 'string' &&
+                    r.productId.trim().length > 0 &&
+                    r.productId.length <= 128 &&
+                    typeof r.score === 'number' &&
+                    Number.isFinite(r.score) &&
+                    !seen.has(r.productId)
+                  ) {
+                    seen.add(r.productId);
+                    validRecs.push({ productId: r.productId, score: r.score });
+                    if (validRecs.length >= limit) break;
+                  }
+                }
+                done({ ok: true, retryable: false, recs: validRecs });
               } catch {
-                resolve([]);
+                done({ ok: false, retryable: false, recs: [] });
               }
+            } else if (status >= 500) {
+              done({ ok: false, retryable: true, recs: [] });
             } else {
-              this.openCircuit();
-              resolve([]);
+              // 400/401/403/404 are non-retryable configuration/client errors
+              done({ ok: false, retryable: false, recs: [] });
             }
           });
         }
       );
 
-      req.on('error', () => {
-        this.openCircuit();
-        resolve([]);
-      });
+      req.on('error', () => done({ ok: false, retryable: true, recs: [] }));
       req.on('timeout', () => {
         req.destroy();
-        this.openCircuit();
-        resolve([]);
+        // Do not retry after a timeout to avoid piling up slow inference calls
+        done({ ok: false, retryable: false, recs: [] });
       });
 
       req.write(postData);
@@ -185,7 +293,46 @@ export class PythonBridgeService {
   }
 
   /**
-   * Triggers gated remote training on the Render ML service when REC_ML_ENABLED=true.
+   * Request Hybrid ML inference from internal Python service (127.0.0.1:8001).
+   * Enforces: feature gate, max concurrency cap, strict timeout, 1 limited retry on
+   * transient 5xx/connection error, 30s circuit breaker, and strict output validation.
+   */
+  async getPythonRecommendations(
+    userId: string,
+    limit = 20,
+    options?: { timeoutMs?: number }
+  ): Promise<Array<{ productId: string; score: number }>> {
+    if (!this.isEnabled() || !userId || this.isCircuitOpen()) {
+      return [];
+    }
+
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    if (this.inFlight >= this.getMaxConcurrency()) {
+      return [];
+    }
+
+    const { timeoutMs } = this.getServiceEndpoint(options?.timeoutMs);
+    this.inFlight++;
+    try {
+      for (let attempt = 0; attempt <= PythonBridgeService.MAX_RETRIES; attempt++) {
+        const res = await this.postRecommendationsOnce(userId, safeLimit, timeoutMs);
+        if (res.ok) {
+          this.resetCircuit();
+          return res.recs;
+        }
+        if (!res.retryable || attempt === PythonBridgeService.MAX_RETRIES) {
+          this.openCircuit();
+          return [];
+        }
+      }
+      return [];
+    } finally {
+      this.inFlight = Math.max(0, this.inFlight - 1);
+    }
+  }
+
+  /**
+   * Triggers gated remote training on the internal or configured ML service.
    */
   async triggerRemoteTraining(pipelineName = 'train_and_promote.py'): Promise<boolean> {
     if (!this.isEnabled() || !ALLOWED_TRAINING_SCRIPTS.has(path.basename(pipelineName))) {
@@ -237,6 +384,10 @@ export class PythonBridgeService {
       return process.env.PYTHON_PATH;
     }
 
+    if (fs.existsSync('/opt/ml-venv/bin/python')) {
+      return '/opt/ml-venv/bin/python';
+    }
+
     if (process.platform === 'win32') {
       const localWinPath = 'C:\\Users\\Aiman\\python311\\python.exe';
       if (fs.existsSync(localWinPath)) {
@@ -249,8 +400,8 @@ export class PythonBridgeService {
   }
 
   /**
-   * Spawns allowlisted offline model training script asynchronously, or delegates
-   * to the remote Render ML service when REC_ML_URL is configured.
+   * Triggers allowlisted offline model training asynchronously via internal HTTP
+   * (preferred inside the unified container) or direct subprocess fallback.
    */
   async runOfflineTrainingScript(scriptName: string): Promise<boolean> {
     const safeName = path.basename(scriptName);
@@ -259,7 +410,7 @@ export class PythonBridgeService {
       return false;
     }
 
-    if (this.isEnabled() && process.env.REC_ML_URL) {
+    if (this.isEnabled() && (process.env.REC_ML_URL || process.env.REC_ML_HOST)) {
       const remoteOk = await this.triggerRemoteTraining(safeName);
       if (remoteOk) return true;
     }

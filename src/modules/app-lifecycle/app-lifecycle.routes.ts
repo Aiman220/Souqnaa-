@@ -14,6 +14,12 @@ appLifecyclePublicRoutes.get(
   appLifecycleController.getAppConfig.bind(appLifecycleController)
 );
 
+appLifecyclePublicRoutes.post(
+  '/updates/check',
+  appTelemetryLimiter,
+  appLifecycleController.checkForUpdates.bind(appLifecycleController)
+);
+
 appLifecyclePublicRoutes.get(
   '/releases',
   appLifecycleController.getReleases.bind(appLifecycleController)
@@ -117,6 +123,27 @@ appLifecycleAdminRoutes.get(
 appLifecycleAdminRoutes.patch(
   '/rating-config',
   appLifecycleController.adminUpdateRatingConfig.bind(appLifecycleController)
+);
+
+// Managed Update Configs (Draft -> Validate -> Publish)
+appLifecycleAdminRoutes.get(
+  '/update-configs',
+  appLifecycleController.adminListUpdateConfigs.bind(appLifecycleController)
+);
+
+appLifecycleAdminRoutes.put(
+  '/update-configs/:appType/:platform/draft',
+  appLifecycleController.adminSaveUpdateConfigDraft.bind(appLifecycleController)
+);
+
+appLifecycleAdminRoutes.post(
+  '/update-configs/:appType/:platform/validate',
+  appLifecycleController.adminValidateUpdateConfig.bind(appLifecycleController)
+);
+
+appLifecycleAdminRoutes.post(
+  '/update-configs/:appType/:platform/publish',
+  appLifecycleController.adminPublishUpdateConfig.bind(appLifecycleController)
 );
 
 // Audit Logs

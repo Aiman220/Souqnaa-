@@ -1123,6 +1123,16 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlagSeedDefinition[] = [
     rolloutPercentage: 100,
     platforms: ['android', 'ios', 'web', 'windows'],
     dependencies: [],
+    metadata: {
+      recommendations_enabled: true,
+      personalized_recommendations_enabled: true,
+      related_products_enabled: true,
+      trending_products_enabled: true,
+      recommendation_cache_ttl: 300,
+      recommendation_timeout_ms: 800,
+      recommendation_fallback_enabled: true,
+      recommendation_model_version: 'auto',
+    },
   },
   {
     key: 'coins_rewards',

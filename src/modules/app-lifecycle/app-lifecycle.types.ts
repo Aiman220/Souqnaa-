@@ -38,6 +38,8 @@ export interface AppConfigResponseData {
     minimumSupportedBuild: number;
     forceUpdateEnabled: boolean;
     optionalUpdateEnabled: boolean;
+    enabled?: boolean;
+    configVersion?: number;
   };
   store: {
     name: string;
@@ -45,10 +47,16 @@ export interface AppConfigResponseData {
     packageIdentifier?: string | null;
     bundleIdentifier?: string | null;
     windowsAppIdentifier?: string | null;
+    updateUrlAndroid?: string | null;
+    updateUrlIOS?: string | null;
   };
   release?: {
     version: string;
     buildNumber?: number;
+    updateTitleAr?: string | null;
+    updateTitleEn?: string | null;
+    updateMessageAr?: string | null;
+    updateMessageEn?: string | null;
     releaseNotesAr?: string | null;
     releaseNotesEn?: string | null;
     releaseDate?: string;
@@ -63,6 +71,87 @@ export interface AppConfigResponseData {
     allowBrowsing?: boolean;
   };
   ratingConfig?: RatingPolicyConfig;
+}
+
+export interface UpdateCheckRequestDto {
+  appType: string;
+  platform: string;
+  installedVersion: string;
+  installedBuildNumber: number;
+  locale?: string;
+}
+
+export interface UpdateCheckResponseData {
+  appType: string;
+  platform: string;
+  installedVersion: string;
+  installedBuildNumber: number;
+  updateAvailable: boolean;
+  forceUpdate: boolean;
+  enabled: boolean;
+  updateType: 'NONE' | 'OPTIONAL' | 'MANDATORY';
+  minimumSupportedVersion: string;
+  minimumSupportedBuildNumber: number;
+  latestVersion: string;
+  latestBuildNumber: number;
+  updateTitle: string;
+  updateTitleAr: string;
+  updateTitleEn: string;
+  updateMessage: string;
+  updateMessageAr: string;
+  updateMessageEn: string;
+  releaseNotes: string;
+  releaseNotesAr: string;
+  releaseNotesEn: string;
+  updateUrl: string;
+  updateUrlAndroid: string;
+  updateUrlIOS: string;
+  configVersion: number;
+}
+
+export interface UpdateConfigFields {
+  latestVersion: string;
+  latestBuildNumber: number;
+  minimumSupportedVersion: string;
+  minimumSupportedBuildNumber: number;
+  forceUpdate: boolean;
+  updateTitleAr: string;
+  updateTitleEn: string;
+  updateMessageAr: string;
+  updateMessageEn: string;
+  releaseNotesAr: string;
+  releaseNotesEn: string;
+  updateUrlAndroid: string;
+  updateUrlIOS: string;
+  enabled: boolean;
+}
+
+export interface PublishedUpdateConfig extends UpdateConfigFields {
+  configVersion: number;
+  publishedBy: string;
+  publishedAt: string;
+}
+
+export interface DraftUpdateConfig extends UpdateConfigFields {
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface ManagedUpdateConfigRecord {
+  key: string; // e.g. CUSTOMER:ANDROID
+  appType: 'CUSTOMER' | 'SELLER';
+  platform: 'ANDROID' | 'IOS';
+  status: 'DRAFT' | 'PUBLISHED';
+  hasUnpublishedChanges: boolean;
+  draft: DraftUpdateConfig;
+  published: PublishedUpdateConfig | null;
+}
+
+export interface UpdateConfigValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  classification: 'NONE' | 'OPTIONAL' | 'MANDATORY';
 }
 
 export interface CreateReleaseDto {

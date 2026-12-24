@@ -582,6 +582,8 @@ export const createApp = (): Application => {
     }
 
     const redisHealth = await redis.ping();
+    const { pythonBridgeService } = await import('./modules/recommendations/services/python-bridge.service');
+    const pythonMlHealth = await pythonBridgeService.probeHealth();
     const isReady = dbStatus === 'healthy';
     const statusCode = isReady ? 200 : 503;
 
@@ -605,6 +607,10 @@ export const createApp = (): Application => {
           connected: redisHealth.connected,
           fallbackActive: Boolean(redisHealth.fallbackActive),
           latencyMs: redisHealth.latencyMs,
+          critical: false,
+        },
+        pythonMl: {
+          ...pythonMlHealth,
           critical: false,
         },
       },

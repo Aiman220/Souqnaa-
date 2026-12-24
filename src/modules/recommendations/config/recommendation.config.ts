@@ -128,11 +128,92 @@ export const defaultRecommendationConfig: RecommendationConfig = {
   },
 };
 
+export interface RemoteRecommendationSettings {
+  recommendations_enabled: boolean;
+  personalized_recommendations_enabled: boolean;
+  related_products_enabled: boolean;
+  trending_products_enabled: boolean;
+  recommendation_cache_ttl: number;
+  recommendation_timeout_ms: number;
+  recommendation_fallback_enabled: boolean;
+  recommendation_model_version: string;
+}
+
+export const DEFAULT_REMOTE_RECOMMENDATION_SETTINGS: RemoteRecommendationSettings = {
+  recommendations_enabled: true,
+  personalized_recommendations_enabled: true,
+  related_products_enabled: true,
+  trending_products_enabled: true,
+  recommendation_cache_ttl: 300,
+  recommendation_timeout_ms: 800,
+  recommendation_fallback_enabled: true,
+  recommendation_model_version: 'auto',
+};
+
 class RecommendationConfigManager {
   private config: RecommendationConfig = { ...defaultRecommendationConfig };
+  private cachedRemoteSettings: { value: RemoteRecommendationSettings; fetchedAt: number } | null = null;
+  private static readonly REMOTE_CACHE_TTL_MS = 15_000;
 
   getConfig(): RecommendationConfig {
     return this.config;
+  }
+
+  /**
+   * Reads authoritative recommendation settings from the existing Remote Config
+   * `recommendations` FeatureFlag metadata (reuses draft/publish, audit logs, and configVersion).
+   * Memoized briefly (15s) and fails safe to defaults if DB/Remote Config is unreachable.
+   */
+  async getRemoteSettings(options?: { userId?: string; forceRefresh?: boolean }): Promise<RemoteRecommendationSettings> {
+    if (
+      !options?.forceRefresh &&
+      this.cachedRemoteSettings &&
+      Date.now() - this.cachedRemoteSettings.fetchedAt < RecommendationConfigManager.REMOTE_CACHE_TTL_MS
+    ) {
+      return this.cachedRemoteSettings.value;
+    }
+
+    try {
+      const { remoteConfigService } = await import('../../remote-config/remote-config.service');
+      const resolved = await remoteConfigService.getResolvedConfig({ userId: options?.userId });
+      const flagEnabled = resolved.features?.['recommendations'] !== false;
+      const meta = (resolved.details?.['recommendations']?.metadata || {}) as Record<string, any>;
+
+      const rawTtl = Number(meta.recommendation_cache_ttl);
+      const rawTimeout = Number(meta.recommendation_timeout_ms);
+
+      const settings: RemoteRecommendationSettings = {
+        recommendations_enabled:
+          flagEnabled && meta.recommendations_enabled !== false,
+        personalized_recommendations_enabled:
+          meta.personalized_recommendations_enabled !== false &&
+          this.getFlag('personalization.enabled'),
+        related_products_enabled:
+          meta.related_products_enabled !== false &&
+          this.getFlag('similarProducts.enabled'),
+        trending_products_enabled:
+          meta.trending_products_enabled !== false &&
+          this.getFlag('trending.enabled'),
+        recommendation_cache_ttl:
+          Number.isFinite(rawTtl) && rawTtl >= 10 && rawTtl <= 86400 ? Math.floor(rawTtl) : 300,
+        recommendation_timeout_ms:
+          Number.isFinite(rawTimeout) && rawTimeout >= 150 && rawTimeout <= 5000 ? Math.floor(rawTimeout) : 800,
+        recommendation_fallback_enabled: meta.recommendation_fallback_enabled !== false,
+        recommendation_model_version:
+          typeof meta.recommendation_model_version === 'string' && meta.recommendation_model_version.trim()
+            ? meta.recommendation_model_version.trim()
+            : 'auto',
+      };
+
+      this.cachedRemoteSettings = { value: settings, fetchedAt: Date.now() };
+      return settings;
+    } catch {
+      return this.cachedRemoteSettings?.value ?? { ...DEFAULT_REMOTE_RECOMMENDATION_SETTINGS };
+    }
+  }
+
+  clearRemoteSettingsCache(): void {
+    this.cachedRemoteSettings = null;
   }
 
   updateConfig(partial: Partial<RecommendationConfig>): RecommendationConfig {

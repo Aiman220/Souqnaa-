@@ -17,6 +17,8 @@ import { RecommendationRankerV2 } from '../services/ranking-engine.service';
 import { DiversityRerankerService } from '../services/diversity-reranker.service';
 import { featureStoreService } from '../services/feature-store.service';
 import { CandidateProduct, ScoredCandidate, RecommendationContext } from '../types/recommendation.types';
+import { redis } from '../../../database/redis';
+import { prisma } from '../../../database/prisma';
 
 let totalTests = 0;
 let passedTests = 0;
@@ -270,7 +272,13 @@ async function runTests() {
   console.log('====================================================\n');
 }
 
-runTests().catch(err => {
-  console.error('Test error:', err);
-  process.exit(1);
-});
+runTests()
+  .catch((err) => {
+    console.error('Test error:', err);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    // Cleanly tear down shared Redis/Prisma sockets so the test process exits without changing production retry semantics
+    await redis.disconnect().catch(() => {});
+    await prisma.$disconnect().catch(() => {});
+  });

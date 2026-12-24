@@ -15,7 +15,7 @@ class UserRecommendationResponse(BaseModel):
     recommendations: List[ProductScore]
 
 class TrainingTriggerRequest(BaseModel):
-    pipelineName: Optional[str] = "train_lightfm.py"
+    pipelineName: Optional[str] = "train_and_promote.py"
 
 class TrainingTriggerResponse(BaseModel):
     success: bool

@@ -11,6 +11,7 @@ import { diversityRerankerService } from './diversity-reranker.service';
 import { contentSimilarityService } from './content-similarity.service';
 import { associationRulesService } from './association-rules.service';
 import { featureStoreService } from './feature-store.service';
+import { recommendationConfigManager } from '../config/recommendation.config';
 import { formatProductsWithCampaigns } from '../../../utils/product-formatter.util';
 import {
   buildActiveProductWhere,
@@ -38,6 +39,15 @@ export class RecommendationService {
     if (context.serviceableStoreIds !== undefined && context.serviceableStoreIds.length === 0) {
       return [];
     }
+
+    const remoteSettings = await recommendationConfigManager.getRemoteSettings({
+      userId: context.userId,
+      forceRefresh: context.forceRefresh,
+    });
+    if (!remoteSettings.recommendations_enabled) {
+      return [];
+    }
+    const cacheTtlSeconds = remoteSettings.recommendation_cache_ttl;
 
     const storeIdSet = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
     const isGenericGuest =
@@ -112,46 +122,72 @@ export class RecommendationService {
     viewedProductIds = Array.from(new Set(viewedProductIds));
     const refProductId = viewedProductIds[0];
 
-    // 2. Parallel fetch across all primary Home discovery signals
+    // 2. Parallel fetch across primary Home discovery signals WITHOUT duplicate queries:
+    //    - Reuse newArrivalsRaw as both Section 1 products and NEW_ARRIVALS candidates.
+    //    - Share trending/popular promises between getHomeSections() and generateCandidates().
     const cartProductIds = context.cartProductIds?.slice(0, 3) || [];
+    const newArrivalsPromise = prisma.product.findMany({
+      where: activeWhere,
+      include: {
+        ...RECOMMENDATION_PRODUCT_INCLUDE,
+        productFeature: true,
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+    const newArrivalCandidatesPromise = newArrivalsPromise.then((items) =>
+      items.map((p, idx) => ({
+        productId: p.id,
+        source: 'NEW_ARRIVALS' as const,
+        rawScore: Math.max(0.3, 0.78 - idx * 0.01),
+      }))
+    );
+    const trendingPromise = remoteSettings.trending_products_enabled
+      ? candidateGeneratorService.getTrendingCandidates(60, {
+          forceRefresh: context.forceRefresh,
+          serviceableStoreIds: context.serviceableStoreIds,
+          cityId: context.cityId,
+        })
+      : Promise.resolve([]);
+    const popularPromise = candidateGeneratorService.getPopularCandidates(80, {
+      forceRefresh: context.forceRefresh,
+      serviceableStoreIds: context.serviceableStoreIds,
+      cityId: context.cityId,
+    });
+
     const [
-      newArrivalsRaw,
+      newArrivalsAll,
       forYouCandidates,
-      trendingCands,
-      popularCands,
+      allTrendingCands,
+      allPopularCands,
       sourceViewedProduct,
       viewedSimilarRaw,
       cartFbtBatches,
     ] = await Promise.all([
-      prisma.product.findMany({
-        where: activeWhere,
-        include: RECOMMENDATION_PRODUCT_INCLUDE,
-        orderBy: { createdAt: 'desc' },
-        take: 14,
+      newArrivalsPromise,
+      candidateGeneratorService.generateCandidates(enrichedContext, 120, {
+        trendingCandidates: trendingPromise,
+        popularCandidates: popularPromise,
+        newArrivalCandidates: newArrivalCandidatesPromise,
       }),
-      candidateGeneratorService.generateCandidates(enrichedContext, 120),
-      candidateGeneratorService.getTrendingCandidates(50, {
-        forceRefresh: context.forceRefresh,
-        serviceableStoreIds: context.serviceableStoreIds,
-        cityId: context.cityId,
-      }),
-      candidateGeneratorService.getPopularCandidates(50, {
-        forceRefresh: context.forceRefresh,
-        serviceableStoreIds: context.serviceableStoreIds,
-        cityId: context.cityId,
-      }),
+      trendingPromise,
+      popularPromise,
       refProductId
-        ? prisma.product.findUnique({
-            where: { id: refProductId },
-            select: {
-              id: true,
-              nameEn: true,
-              nameAr: true,
-              categoryId: true,
-              storeId: true,
-              category: { select: { parentId: true } },
-            },
-          })
+        ? newArrivalsPromise.then(
+            (arr) =>
+              arr.find((p) => p.id === refProductId) ||
+              prisma.product.findUnique({
+                where: { id: refProductId },
+                select: {
+                  id: true,
+                  nameEn: true,
+                  nameAr: true,
+                  categoryId: true,
+                  storeId: true,
+                  category: { select: { parentId: true } },
+                },
+              })
+          )
         : Promise.resolve(null),
       refProductId
         ? contentSimilarityService.getSimilarProducts(refProductId, 12).catch(() => [])
@@ -165,7 +201,18 @@ export class RecommendationService {
         : Promise.resolve([]),
     ]);
 
-    // 3. Single batched Prisma hydration across all candidate pools (replaces 3 separate heavy queries)
+    const newArrivalsRaw = newArrivalsAll.slice(0, 14);
+    const trendingCands = allTrendingCands.slice(0, 50);
+    const popularCands = allPopularCands.slice(0, 50);
+
+    // 3. Seed prefetchedMap from already-hydrated newArrivalsAll, and batch-hydrate ONLY missing candidate IDs
+    const prefetchedMap = new Map<string, any>();
+    for (const p of newArrivalsAll) {
+      if (isProductAvailable(p, storeIdSet)) {
+        prefetchedMap.set(p.id, p);
+      }
+    }
+
     const allCandidateIds = Array.from(
       new Set([
         ...forYouCandidates.map((c) => c.productId),
@@ -173,13 +220,14 @@ export class RecommendationService {
         ...popularCands.map((c) => c.productId),
       ])
     );
+    const missingCandidateIds = allCandidateIds.filter((id) => !prefetchedMap.has(id));
 
-    const hydratedProducts =
-      allCandidateIds.length > 0
+    const extraHydratedProducts =
+      missingCandidateIds.length > 0
         ? await prisma.product.findMany({
             where: {
               ...activeWhere,
-              id: { in: allCandidateIds },
+              id: { in: missingCandidateIds },
             },
             include: {
               ...RECOMMENDATION_PRODUCT_INCLUDE,
@@ -188,12 +236,12 @@ export class RecommendationService {
           })
         : [];
 
-    const prefetchedMap = new Map<string, any>();
-    for (const p of hydratedProducts) {
+    for (const p of extraHydratedProducts) {
       if (isProductAvailable(p, storeIdSet)) {
         prefetchedMap.set(p.id, p);
       }
     }
+    const hydratedProducts = Array.from(prefetchedMap.values());
 
     // 4. Rank all candidate sets concurrently in CPU memory (zero extra DB calls)
     const [rankedForYou, rankedTrending, rankedPopular] = await Promise.all([
@@ -366,13 +414,19 @@ export class RecommendationService {
     }
 
     // ── Section 5: TRENDING NOW (Unseen first; graceful top-up on small catalogs) ──
-    let diversifiedTrending = diversityRerankerService.rerankAndDiversify(
-      rankedTrending,
-      enrichedContext,
-      10,
-      seenHomeIds
-    );
-    if (diversifiedTrending.length < 4 && rankedTrending.length > diversifiedTrending.length) {
+    let diversifiedTrending = remoteSettings.trending_products_enabled
+      ? diversityRerankerService.rerankAndDiversify(
+          rankedTrending,
+          enrichedContext,
+          10,
+          seenHomeIds
+        )
+      : [];
+    if (
+      remoteSettings.trending_products_enabled &&
+      diversifiedTrending.length < 4 &&
+      rankedTrending.length > diversifiedTrending.length
+    ) {
       const fullTrending = diversityRerankerService.rerankAndDiversify(
         rankedTrending,
         enrichedContext,
@@ -520,7 +574,9 @@ export class RecommendationService {
             })
         : Promise.resolve(null),
       similarAnchorId
-        ? contentSimilarityService.getSimilarProducts(similarAnchorId, 12).catch(() => [])
+        ? similarAnchorId === refProductId
+          ? Promise.resolve(viewedSimilarRaw)
+          : contentSimilarityService.getSimilarProducts(similarAnchorId, 12).catch(() => [])
         : Promise.resolve([]),
       fbtAnchorId
         ? prefetchedMap.get(fbtAnchorId)
@@ -544,7 +600,7 @@ export class RecommendationService {
         : Promise.resolve([]),
     ]);
 
-    if (similarAnchorId && similarAnchorProd) {
+    if (remoteSettings.related_products_enabled && similarAnchorId && similarAnchorProd) {
       let matchingSimilar = uniqueById(
         similarForHomeRaw.filter(
           (p: any) =>
@@ -716,9 +772,9 @@ export class RecommendationService {
 
     const filteredSections = sections.filter((sec) => sec.products && sec.products.length > 0);
 
-    // Cache assembled sections for 5 minutes (invalidated immediately on product/user mutations)
-    if (!hasPrivateSignals) {
-      await redisService.setJson(cacheKey, filteredSections, 300);
+    // Cache assembled sections using Remote Config TTL (invalidated immediately on product/user mutations)
+    if (!hasPrivateSignals && cacheTtlSeconds > 0) {
+      await redisService.setJson(cacheKey, filteredSections, cacheTtlSeconds);
     }
     return filteredSections;
   }
@@ -756,6 +812,13 @@ export class RecommendationService {
     const task = (async () => {
       try {
         if (serviceableStoreIds !== undefined && serviceableStoreIds.length === 0) {
+          return { similar: [], frequentlyBoughtTogether: [], alsoViewed: [] };
+        }
+
+        const remoteSettings = await recommendationConfigManager.getRemoteSettings({
+          forceRefresh,
+        });
+        if (!remoteSettings.recommendations_enabled || !remoteSettings.related_products_enabled) {
           return { similar: [], frequentlyBoughtTogether: [], alsoViewed: [] };
         }
 

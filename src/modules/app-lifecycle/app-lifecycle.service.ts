@@ -21,7 +21,207 @@ import {
   UpdateMaintenanceRuleDto,
   RatingPolicyConfig,
   UpdateRatingConfigDto,
+  UpdateCheckRequestDto,
+  UpdateCheckResponseData,
+  UpdateConfigFields,
+  ManagedUpdateConfigRecord,
+  UpdateConfigValidationResult,
+  PublishedUpdateConfig,
 } from './app-lifecycle.types';
+
+export const UPDATE_CONFIGS_SETTING_KEY = 'app_update_configs_v1';
+
+const MANAGED_TARGETS: Array<{ appType: 'CUSTOMER' | 'SELLER'; platform: 'ANDROID' | 'IOS' }> = [
+  { appType: 'CUSTOMER', platform: 'ANDROID' },
+  { appType: 'CUSTOMER', platform: 'IOS' },
+  { appType: 'SELLER', platform: 'ANDROID' },
+  { appType: 'SELLER', platform: 'IOS' },
+];
+
+const DEFAULT_UPDATE_TITLE_AR = 'يتوفر تحديث جديد لتطبيق سوقناا';
+const DEFAULT_UPDATE_TITLE_EN = 'A new SOUQNAA update is available';
+const DEFAULT_UPDATE_MESSAGE_AR =
+  'يتوفر إصدار أحدث يتضمن تحسينات مهمة في الأداء والأمان والاستقرار. يُرجى التحديث للحصول على أفضل تجربة.';
+const DEFAULT_UPDATE_MESSAGE_EN =
+  'A newer version is available with important performance, security, and stability improvements.';
+
+/**
+ * Pure, deterministic, backend-authoritative update eligibility evaluator.
+ * Strictly compares installed version/build against published update policy.
+ */
+export function evaluateUpdateEligibility(params: {
+  appType: string;
+  platform: string;
+  installedVersion: string;
+  installedBuildNumber: number;
+  locale?: string;
+  policy: PublishedUpdateConfig | null;
+}): UpdateCheckResponseData {
+  const isEn = (params.locale || 'ar').toLowerCase().startsWith('en');
+  const platformUpper = params.platform.toUpperCase();
+  const policy = params.policy;
+
+  if (!policy || !policy.enabled) {
+    return {
+      appType: params.appType.toLowerCase(),
+      platform: params.platform.toLowerCase(),
+      installedVersion: params.installedVersion,
+      installedBuildNumber: params.installedBuildNumber,
+      updateAvailable: false,
+      forceUpdate: false,
+      enabled: policy?.enabled ?? false,
+      updateType: 'NONE',
+      minimumSupportedVersion: policy?.minimumSupportedVersion ?? params.installedVersion,
+      minimumSupportedBuildNumber: policy?.minimumSupportedBuildNumber ?? params.installedBuildNumber,
+      latestVersion: policy?.latestVersion ?? params.installedVersion,
+      latestBuildNumber: policy?.latestBuildNumber ?? params.installedBuildNumber,
+      updateTitle: '',
+      updateTitleAr: '',
+      updateTitleEn: '',
+      updateMessage: '',
+      updateMessageAr: '',
+      updateMessageEn: '',
+      releaseNotes: '',
+      releaseNotesAr: '',
+      releaseNotesEn: '',
+      updateUrl: '',
+      updateUrlAndroid: policy?.updateUrlAndroid ?? '',
+      updateUrlIOS: policy?.updateUrlIOS ?? '',
+      configVersion: policy?.configVersion ?? 0,
+    };
+  }
+
+  const cmpLatest = compareAppVersions(
+    params.installedVersion,
+    policy.latestVersion,
+    params.installedBuildNumber,
+    policy.latestBuildNumber
+  );
+  const cmpMin = compareAppVersions(
+    params.installedVersion,
+    policy.minimumSupportedVersion,
+    params.installedBuildNumber,
+    policy.minimumSupportedBuildNumber
+  );
+
+  const isBelowLatest = cmpLatest < 0;
+  const isBelowMinimum = cmpMin < 0;
+  const forceUpdate = Boolean(policy.forceUpdate) && isBelowMinimum;
+  const updateAvailable = isBelowLatest || forceUpdate;
+  const updateType: 'NONE' | 'OPTIONAL' | 'MANDATORY' = forceUpdate
+    ? 'MANDATORY'
+    : updateAvailable
+      ? 'OPTIONAL'
+      : 'NONE';
+
+  const updateUrl =
+    platformUpper === 'IOS'
+      ? (policy.updateUrlIOS || '')
+      : (policy.updateUrlAndroid || '');
+
+  const titleAr = policy.updateTitleAr || DEFAULT_UPDATE_TITLE_AR;
+  const titleEn = policy.updateTitleEn || DEFAULT_UPDATE_TITLE_EN;
+  const msgAr = policy.updateMessageAr || DEFAULT_UPDATE_MESSAGE_AR;
+  const msgEn = policy.updateMessageEn || DEFAULT_UPDATE_MESSAGE_EN;
+  const notesAr = policy.releaseNotesAr || '';
+  const notesEn = policy.releaseNotesEn || '';
+
+  return {
+    appType: params.appType.toLowerCase(),
+    platform: params.platform.toLowerCase(),
+    installedVersion: params.installedVersion,
+    installedBuildNumber: params.installedBuildNumber,
+    updateAvailable,
+    forceUpdate,
+    enabled: policy.enabled,
+    updateType,
+    minimumSupportedVersion: policy.minimumSupportedVersion,
+    minimumSupportedBuildNumber: policy.minimumSupportedBuildNumber,
+    latestVersion: policy.latestVersion,
+    latestBuildNumber: policy.latestBuildNumber,
+    updateTitle: isEn ? titleEn : titleAr,
+    updateTitleAr: titleAr,
+    updateTitleEn: titleEn,
+    updateMessage: isEn ? msgEn : msgAr,
+    updateMessageAr: msgAr,
+    updateMessageEn: msgEn,
+    releaseNotes: isEn ? (notesEn || notesAr) : (notesAr || notesEn),
+    releaseNotesAr: notesAr,
+    releaseNotesEn: notesEn,
+    updateUrl,
+    updateUrlAndroid: policy.updateUrlAndroid || '',
+    updateUrlIOS: policy.updateUrlIOS || '',
+    configVersion: policy.configVersion,
+  };
+}
+
+/**
+ * Validates an update configuration draft before saving or publishing.
+ */
+export function validateUpdateConfigFields(
+  fields: Partial<UpdateConfigFields>
+): UpdateConfigValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  const latestVersion = String(fields.latestVersion ?? '').trim();
+  const minVersion = String(fields.minimumSupportedVersion ?? '').trim();
+  const latestBuild = Number(fields.latestBuildNumber);
+  const minBuild = Number(fields.minimumSupportedBuildNumber);
+
+  const parsedLatest = parseAppVersion(latestVersion);
+  const parsedMin = parseAppVersion(minVersion);
+
+  if (!parsedLatest) {
+    errors.push('أحدث إصدار (latestVersion) غير صالح — استخدم صيغة SemVer مثل 1.80.37.');
+  }
+  if (!parsedMin) {
+    errors.push('الحد الأدنى المدعوم (minimumSupportedVersion) غير صالح — استخدم صيغة SemVer مثل 1.0.0.');
+  }
+  if (!Number.isInteger(latestBuild) || latestBuild <= 0) {
+    errors.push('رقم بناء أحدث إصدار (latestBuildNumber) يجب أن يكون عدداً صحيحاً موجباً.');
+  }
+  if (!Number.isInteger(minBuild) || minBuild <= 0) {
+    errors.push('رقم بناء الحد الأدنى (minimumSupportedBuildNumber) يجب أن يكون عدداً صحيحاً موجباً.');
+  }
+
+  if (parsedLatest && parsedMin && Number.isInteger(latestBuild) && latestBuild > 0 && Number.isInteger(minBuild) && minBuild > 0) {
+    if (compareAppVersions(minVersion, latestVersion, minBuild, latestBuild) > 0) {
+      errors.push('الحد الأدنى للإصدار المدعوم لا يمكن أن يكون أحدث من أحدث إصدار متاح.');
+    }
+  }
+
+  const androidUrl = String(fields.updateUrlAndroid ?? '').trim();
+  const iosUrl = String(fields.updateUrlIOS ?? '').trim();
+
+  if (androidUrl && !/^(https?:\/\/|market:\/\/)/i.test(androidUrl)) {
+    errors.push('رابط Google Play غير صالح (يجب أن يبدأ بـ https:// أو market://).');
+  }
+  if (iosUrl && !/^(https?:\/\/|itms-apps:\/\/)/i.test(iosUrl)) {
+    errors.push('رابط Apple App Store غير صالح (يجب أن يبدأ بـ https:// أو itms-apps://).');
+  }
+  if (!androidUrl) {
+    warnings.push('رابط متجر Google Play فارغ — سيظهر للمستخدمين رسالة تواصل مع الدعم عند غيابه.');
+  }
+  if (!iosUrl) {
+    warnings.push('رابط متجر Apple App Store فارغ — سيظهر للمستخدمين رسالة تواصل مع الدعم عند غيابه.');
+  }
+  if (iosUrl.includes('1680000001') || iosUrl.includes('1680000002') || iosUrl.includes('1680000003')) {
+    warnings.push('رابط App Store يستخدم معرّفاً مؤقتاً (placeholder) — يرجى تحديثه بالمعرّف الحقيقي قبل الإطلاق.');
+  }
+
+  let classification: 'NONE' | 'OPTIONAL' | 'MANDATORY' = 'NONE';
+  if (fields.enabled !== false && parsedLatest && parsedMin) {
+    classification = fields.forceUpdate ? 'MANDATORY' : 'OPTIONAL';
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    classification,
+  };
+}
 
 const ALLOWED_UPDATE_EVENT_TYPES = new Set([
   'CHECKED',
@@ -76,38 +276,38 @@ export class AppLifecycleService {
         active: true,
         OR: [{ deviceType }, { deviceType: null }],
       },
-      orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
+      orderBy: { createdAt: 'desc' },
     });
 
     let defaultLatestVersion = '1.80.37';
     let defaultLatestBuild = 202610;
-
-    // Check app_branding_config for fallback version set from admin
-    try {
-      const brandingSetting = await prisma.systemSetting.findUnique({
-        where: { key: 'app_branding_config' },
-      });
-      if (brandingSetting && brandingSetting.value) {
-        const parsed = JSON.parse(brandingSetting.value);
-        if (parsed.appVersion) {
-          const match = parsed.appVersion.match(/(\d+\.\d+(?:\.\d+)?)/);
-          if (match) defaultLatestVersion = match[1];
-          const bMatch = parsed.appVersion.match(/Build\s*(\d+)/i) || parsed.appVersion.match(/\+(\d+)/);
-          if (bMatch) defaultLatestBuild = parseInt(bMatch[1], 10);
-        }
-      }
-    } catch (_) {}
-
     const defaultMinVersion = '1.0.0';
     const defaultMinBuild = 100;
 
+    // Check published managed update config (never read from app_branding_config!)
+    const managedMap = await this.loadUpdateConfigsMap();
+    const managedKey = `${appType}:${platform}`;
+    const publishedConfig = managedMap[managedKey]?.published ?? null;
+
     const versionPolicyData = {
-      latestVersion: policy?.latestVersion ?? defaultLatestVersion,
-      latestBuild: policy?.latestBuild ?? defaultLatestBuild,
-      minimumSupportedVersion: policy?.minimumSupportedVersion ?? defaultMinVersion,
-      minimumSupportedBuild: policy?.minimumSupportedBuild ?? defaultMinBuild,
-      forceUpdateEnabled: policy?.forceUpdateEnabled ?? true,
-      optionalUpdateEnabled: policy?.optionalUpdateEnabled ?? true,
+      latestVersion: publishedConfig?.latestVersion ?? policy?.latestVersion ?? defaultLatestVersion,
+      latestBuild: publishedConfig?.latestBuildNumber ?? policy?.latestBuild ?? defaultLatestBuild,
+      minimumSupportedVersion:
+        publishedConfig?.minimumSupportedVersion ??
+        policy?.minimumSupportedVersion ??
+        defaultMinVersion,
+      minimumSupportedBuild:
+        publishedConfig?.minimumSupportedBuildNumber ??
+        policy?.minimumSupportedBuild ??
+        defaultMinBuild,
+      forceUpdateEnabled: publishedConfig
+        ? publishedConfig.forceUpdate
+        : (policy?.forceUpdateEnabled ?? false),
+      optionalUpdateEnabled: publishedConfig
+        ? publishedConfig.enabled
+        : (policy?.optionalUpdateEnabled ?? true),
+      enabled: publishedConfig ? publishedConfig.enabled : (policy?.active ?? true),
+      configVersion: publishedConfig?.configVersion ?? 1,
     };
 
     // 2. Fetch Store Link from DB with official platform default fallbacks
@@ -120,12 +320,27 @@ export class AppLifecycleService {
     });
 
     const fallbackStore = this.getDefaultStoreLink(appType, platform);
+    const managedAndroidUrl =
+      publishedConfig?.updateUrlAndroid ||
+      (platform === AppPlatformEnum.ANDROID ? storeLink?.storeUrl : null) ||
+      this.getDefaultStoreLink(appType, AppPlatformEnum.ANDROID).url;
+    const managedIosUrl =
+      publishedConfig?.updateUrlIOS ||
+      (platform === AppPlatformEnum.IOS ? storeLink?.storeUrl : null) ||
+      this.getDefaultStoreLink(appType, AppPlatformEnum.IOS).url;
     const storeData = {
       name: storeLink?.storeName ?? fallbackStore.name,
-      url: storeLink?.storeUrl ?? fallbackStore.url,
+      url:
+        (platform === AppPlatformEnum.IOS && publishedConfig?.updateUrlIOS)
+          ? publishedConfig.updateUrlIOS
+          : (platform === AppPlatformEnum.ANDROID && publishedConfig?.updateUrlAndroid)
+            ? publishedConfig.updateUrlAndroid
+            : (storeLink?.storeUrl ?? fallbackStore.url),
       packageIdentifier: storeLink?.packageIdentifier ?? fallbackStore.packageIdentifier,
       bundleIdentifier: storeLink?.bundleIdentifier ?? fallbackStore.bundleIdentifier,
       windowsAppIdentifier: storeLink?.windowsAppIdentifier ?? fallbackStore.windowsAppIdentifier,
+      updateUrlAndroid: managedAndroidUrl,
+      updateUrlIOS: managedIosUrl,
     };
 
     // 3. Fetch Latest Published Release Notes
@@ -139,20 +354,46 @@ export class AppLifecycleService {
       orderBy: [{ buildNumber: 'desc' }, { releaseDate: 'desc' }],
     });
 
-    const releaseData = latestRelease
+    const releaseData = publishedConfig
       ? {
-          version: latestRelease.version,
-          buildNumber: latestRelease.buildNumber,
-          releaseNotesAr: latestRelease.releaseNotesAr,
-          releaseNotesEn: latestRelease.releaseNotesEn,
-          releaseDate: latestRelease.releaseDate.toISOString(),
+          version: publishedConfig.latestVersion,
+          buildNumber: publishedConfig.latestBuildNumber,
+          updateTitleAr: publishedConfig.updateTitleAr || DEFAULT_UPDATE_TITLE_AR,
+          updateTitleEn: publishedConfig.updateTitleEn || DEFAULT_UPDATE_TITLE_EN,
+          updateMessageAr: publishedConfig.updateMessageAr || DEFAULT_UPDATE_MESSAGE_AR,
+          updateMessageEn: publishedConfig.updateMessageEn || DEFAULT_UPDATE_MESSAGE_EN,
+          releaseNotesAr:
+            publishedConfig.releaseNotesAr ||
+            latestRelease?.releaseNotesAr ||
+            'تحسينات عامة في الأداء واستقرار التطبيق.',
+          releaseNotesEn:
+            publishedConfig.releaseNotesEn ||
+            latestRelease?.releaseNotesEn ||
+            'General performance improvements and system stability enhancements.',
+          releaseDate: publishedConfig.publishedAt,
         }
-      : {
-          version: versionPolicyData.latestVersion,
-          buildNumber: versionPolicyData.latestBuild,
-          releaseNotesAr: 'تحسينات عامة في الأداء واستقرار التطبيق.',
-          releaseNotesEn: 'General performance improvements and system stability enhancements.',
-        };
+      : latestRelease
+        ? {
+            version: latestRelease.version,
+            buildNumber: latestRelease.buildNumber,
+            updateTitleAr: DEFAULT_UPDATE_TITLE_AR,
+            updateTitleEn: DEFAULT_UPDATE_TITLE_EN,
+            updateMessageAr: DEFAULT_UPDATE_MESSAGE_AR,
+            updateMessageEn: DEFAULT_UPDATE_MESSAGE_EN,
+            releaseNotesAr: latestRelease.releaseNotesAr,
+            releaseNotesEn: latestRelease.releaseNotesEn,
+            releaseDate: latestRelease.releaseDate.toISOString(),
+          }
+        : {
+            version: versionPolicyData.latestVersion,
+            buildNumber: versionPolicyData.latestBuild,
+            updateTitleAr: DEFAULT_UPDATE_TITLE_AR,
+            updateTitleEn: DEFAULT_UPDATE_TITLE_EN,
+            updateMessageAr: DEFAULT_UPDATE_MESSAGE_AR,
+            updateMessageEn: DEFAULT_UPDATE_MESSAGE_EN,
+            releaseNotesAr: 'تحسينات عامة في الأداء واستقرار التطبيق.',
+            releaseNotesEn: 'General performance improvements and system stability enhancements.',
+          };
 
     // 4. Evaluate Maintenance Mode (§20) — respect scope, deviceType, and active time window
     const now = new Date();
@@ -403,11 +644,6 @@ export class AppLifecycleService {
         data: {
           latestVersion: release.version,
           latestBuild: release.buildNumber,
-          ...(release.minimumSupported === true && {
-            minimumSupportedVersion: release.version,
-            minimumSupportedBuild: release.buildNumber,
-            forceUpdateEnabled: true,
-          }),
           active: true,
         },
       });
@@ -429,25 +665,14 @@ export class AppLifecycleService {
       });
     }
 
-    // Keep app_branding_config and RemoteConfig synchronized with latest published version
-    try {
-      const brandingSetting = await prisma.systemSetting.findUnique({
-        where: { key: 'app_branding_config' },
-      });
-      if (brandingSetting && brandingSetting.value) {
-        const parsed = JSON.parse(brandingSetting.value);
-        parsed.appVersion = `v ${release.version} (Build ${release.buildNumber})`;
-        await prisma.systemSetting.update({
-          where: { key: 'app_branding_config' },
-          data: { value: JSON.stringify(parsed) },
-        });
-      }
-    } catch (_) {}
+    // IMPORTANT: Never overwrite app_branding_config.appVersion here.
+    // Published update config must stay strictly separated from installed app version.
 
-    // Invalidate version gate policy cache immediately
+    // Invalidate version gate policy cache & update config cache immediately
     this.clearPolicyCache();
+    this.clearUpdateConfigCache();
 
-    // Real-time broadcast to all connected apps (Customer, Seller) via WebSocket
+    // Real-time broadcast to all connected apps (Customer, Seller, Admin) via WebSocket
     try {
       remoteConfigService.broadcastConfigUpdate({
         key: 'app_version',
@@ -549,23 +774,9 @@ export class AppLifecycleService {
     );
 
     this.clearPolicyCache();
+    this.clearUpdateConfigCache();
 
-    if (dto.latestVersion !== undefined || dto.latestBuild !== undefined) {
-      try {
-        const brandingSetting = await prisma.systemSetting.findUnique({
-          where: { key: 'app_branding_config' },
-        });
-        if (brandingSetting && brandingSetting.value) {
-          const parsed = JSON.parse(brandingSetting.value);
-          parsed.appVersion = `v ${updated.latestVersion} (Build ${updated.latestBuild})`;
-          await prisma.systemSetting.update({
-            where: { key: 'app_branding_config' },
-            data: { value: JSON.stringify(parsed) },
-          });
-        }
-      } catch (_) {}
-    }
-
+    // IMPORTANT: Never overwrite app_branding_config.appVersion when updating a version policy.
     try {
       remoteConfigService.broadcastConfigUpdate({
         key: 'app_version',
@@ -627,6 +838,7 @@ export class AppLifecycleService {
     );
 
     this.clearPolicyCache();
+    this.clearUpdateConfigCache();
 
     try {
       remoteConfigService.broadcastConfigUpdate({
@@ -1341,6 +1553,440 @@ export class AppLifecycleService {
   // ==========================================
   private policyCache = new Map<string, { data: any; expiry: number }>();
   private maintenanceCache = new Map<string, { rule: any | null; expiry: number }>();
+  private updateConfigCache: { map: Record<string, ManagedUpdateConfigRecord>; expiry: number } | null = null;
+
+  clearUpdateConfigCache(): void {
+    this.updateConfigCache = null;
+  }
+
+  private assertStrictManagedTarget(
+    appTypeRaw: string,
+    platformRaw: string
+  ): { appType: 'CUSTOMER' | 'SELLER'; platform: 'ANDROID' | 'IOS'; key: string } {
+    const appUpper = String(appTypeRaw || '').trim().toUpperCase();
+    const platUpper = String(platformRaw || '').trim().toUpperCase();
+    if (appUpper !== 'CUSTOMER' && appUpper !== 'SELLER') {
+      throw new AppError('appType يجب أن يكون CUSTOMER أو SELLER.', 400);
+    }
+    if (platUpper !== 'ANDROID' && platUpper !== 'IOS') {
+      throw new AppError('platform يجب أن يكون ANDROID أو IOS.', 400);
+    }
+    return { appType: appUpper, platform: platUpper, key: `${appUpper}:${platUpper}` };
+  }
+
+  private async buildDefaultRecordFromDb(
+    appType: 'CUSTOMER' | 'SELLER',
+    platform: 'ANDROID' | 'IOS'
+  ): Promise<ManagedUpdateConfigRecord> {
+    const appEnum = appType === 'SELLER' ? AppTypeEnum.SELLER : AppTypeEnum.CUSTOMER;
+    const platEnum = platform === 'IOS' ? AppPlatformEnum.IOS : AppPlatformEnum.ANDROID;
+
+    const [policy, androidLink, iosLink, latestRel] = await Promise.all([
+      prisma.appVersionPolicy.findFirst({
+        where: { appType: appEnum, platform: platEnum, environment: ReleaseChannelEnum.PRODUCTION },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.appStoreLink.findFirst({
+        where: { appType: appEnum, platform: AppPlatformEnum.ANDROID, active: true },
+      }),
+      prisma.appStoreLink.findFirst({
+        where: { appType: appEnum, platform: AppPlatformEnum.IOS, active: true },
+      }),
+      prisma.appRelease.findFirst({
+        where: { appType: appEnum, platform: platEnum, status: ReleaseStatusEnum.PUBLISHED },
+        orderBy: [{ buildNumber: 'desc' }, { releaseDate: 'desc' }],
+      }),
+    ]);
+
+    const androidUrl =
+      androidLink?.storeUrl ?? this.getDefaultStoreLink(appEnum, AppPlatformEnum.ANDROID).url;
+    const iosUrl =
+      iosLink?.storeUrl ?? this.getDefaultStoreLink(appEnum, AppPlatformEnum.IOS).url;
+
+    const baseFields: UpdateConfigFields = {
+      latestVersion: policy?.latestVersion ?? '1.80.37',
+      latestBuildNumber: policy?.latestBuild ?? 202610,
+      minimumSupportedVersion: policy?.minimumSupportedVersion ?? '1.0.0',
+      minimumSupportedBuildNumber: policy?.minimumSupportedBuild ?? 100,
+      forceUpdate: policy?.forceUpdateEnabled ?? false,
+      updateTitleAr: DEFAULT_UPDATE_TITLE_AR,
+      updateTitleEn: DEFAULT_UPDATE_TITLE_EN,
+      updateMessageAr: DEFAULT_UPDATE_MESSAGE_AR,
+      updateMessageEn: DEFAULT_UPDATE_MESSAGE_EN,
+      releaseNotesAr: latestRel?.releaseNotesAr || 'تحسينات عامة في الأداء واستقرار التطبيق.',
+      releaseNotesEn:
+        latestRel?.releaseNotesEn || 'General performance improvements and stability enhancements.',
+      updateUrlAndroid: androidUrl,
+      updateUrlIOS: iosUrl,
+      enabled: policy?.active ?? true,
+    };
+
+    const nowIso = new Date().toISOString();
+    return {
+      key: `${appType}:${platform}`,
+      appType,
+      platform,
+      status: 'PUBLISHED',
+      hasUnpublishedChanges: false,
+      draft: {
+        ...baseFields,
+        updatedBy: 'system',
+        updatedAt: nowIso,
+      },
+      published: {
+        ...baseFields,
+        configVersion: 1,
+        publishedBy: 'system',
+        publishedAt: policy?.updatedAt?.toISOString() ?? nowIso,
+      },
+    };
+  }
+
+  private async loadUpdateConfigsMap(): Promise<Record<string, ManagedUpdateConfigRecord>> {
+    const nowMs = Date.now();
+    if (this.updateConfigCache && this.updateConfigCache.expiry > nowMs) {
+      return this.updateConfigCache.map;
+    }
+
+    let map: Record<string, ManagedUpdateConfigRecord> = {};
+    try {
+      const setting = await prisma.systemSetting.findUnique({
+        where: { key: UPDATE_CONFIGS_SETTING_KEY },
+      });
+      if (setting?.value) {
+        const parsed = JSON.parse(setting.value);
+        if (parsed && typeof parsed === 'object') {
+          map = parsed as Record<string, ManagedUpdateConfigRecord>;
+        }
+      }
+    } catch (_) {}
+
+    this.updateConfigCache = { map, expiry: nowMs + 30000 };
+    return map;
+  }
+
+  private async persistUpdateConfigsMap(map: Record<string, ManagedUpdateConfigRecord>): Promise<void> {
+    await prisma.systemSetting.upsert({
+      where: { key: UPDATE_CONFIGS_SETTING_KEY },
+      create: {
+        key: UPDATE_CONFIGS_SETTING_KEY,
+        value: JSON.stringify(map),
+      },
+      update: {
+        value: JSON.stringify(map),
+      },
+    });
+    this.updateConfigCache = { map, expiry: Date.now() + 30000 };
+  }
+
+  /**
+   * Lists all 4 managed update configurations (Customer/Seller × Android/iOS).
+   */
+  async listManagedUpdateConfigs(): Promise<ManagedUpdateConfigRecord[]> {
+    const map = await this.loadUpdateConfigsMap();
+    const results: ManagedUpdateConfigRecord[] = [];
+    for (const t of MANAGED_TARGETS) {
+      const key = `${t.appType}:${t.platform}`;
+      if (map[key]) {
+        results.push(map[key]);
+      } else {
+        results.push(await this.buildDefaultRecordFromDb(t.appType, t.platform));
+      }
+    }
+    return results;
+  }
+
+  /**
+   * Validates and saves a Draft update configuration without affecting production apps.
+   */
+  async saveUpdateConfigDraft(
+    appTypeRaw: string,
+    platformRaw: string,
+    fields: Partial<UpdateConfigFields>,
+    adminId: string,
+    requestId?: string
+  ): Promise<{ record: ManagedUpdateConfigRecord; validation: UpdateConfigValidationResult }> {
+    const { appType, platform, key } = this.assertStrictManagedTarget(appTypeRaw, platformRaw);
+    const map = { ...(await this.loadUpdateConfigsMap()) };
+    const existing = map[key] ?? (await this.buildDefaultRecordFromDb(appType, platform));
+
+    const merged: UpdateConfigFields = {
+      latestVersion: String(fields.latestVersion ?? existing.draft.latestVersion).trim(),
+      latestBuildNumber: Number(fields.latestBuildNumber ?? existing.draft.latestBuildNumber),
+      minimumSupportedVersion: String(
+        fields.minimumSupportedVersion ?? existing.draft.minimumSupportedVersion
+      ).trim(),
+      minimumSupportedBuildNumber: Number(
+        fields.minimumSupportedBuildNumber ?? existing.draft.minimumSupportedBuildNumber
+      ),
+      forceUpdate:
+        fields.forceUpdate !== undefined ? Boolean(fields.forceUpdate) : existing.draft.forceUpdate,
+      updateTitleAr: String(fields.updateTitleAr ?? existing.draft.updateTitleAr).trim(),
+      updateTitleEn: String(fields.updateTitleEn ?? existing.draft.updateTitleEn).trim(),
+      updateMessageAr: String(fields.updateMessageAr ?? existing.draft.updateMessageAr).trim(),
+      updateMessageEn: String(fields.updateMessageEn ?? existing.draft.updateMessageEn).trim(),
+      releaseNotesAr: String(fields.releaseNotesAr ?? existing.draft.releaseNotesAr).trim(),
+      releaseNotesEn: String(fields.releaseNotesEn ?? existing.draft.releaseNotesEn).trim(),
+      updateUrlAndroid: String(fields.updateUrlAndroid ?? existing.draft.updateUrlAndroid).trim(),
+      updateUrlIOS: String(fields.updateUrlIOS ?? existing.draft.updateUrlIOS).trim(),
+      enabled: fields.enabled !== undefined ? Boolean(fields.enabled) : existing.draft.enabled,
+    };
+
+    const validation = validateUpdateConfigFields(merged);
+    if (!validation.valid) {
+      throw new AppError(validation.errors.join(' '), 400);
+    }
+
+    const updatedRecord: ManagedUpdateConfigRecord = {
+      ...existing,
+      status: 'DRAFT',
+      hasUnpublishedChanges: true,
+      draft: {
+        ...merged,
+        updatedBy: adminId,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+
+    map[key] = updatedRecord;
+    await this.persistUpdateConfigsMap(map);
+
+    await this.recordAuditLog(
+      adminId,
+      'update config draft saved',
+      key,
+      JSON.stringify(existing.draft),
+      JSON.stringify(updatedRecord.draft),
+      requestId
+    );
+
+    return { record: updatedRecord, validation };
+  }
+
+  /**
+   * Validates an update config draft (or supplied candidate fields) without saving or publishing.
+   */
+  async validateUpdateConfig(
+    appTypeRaw: string,
+    platformRaw: string,
+    candidate?: Partial<UpdateConfigFields>
+  ): Promise<UpdateConfigValidationResult> {
+    const { appType, platform, key } = this.assertStrictManagedTarget(appTypeRaw, platformRaw);
+    const map = await this.loadUpdateConfigsMap();
+    const existing = map[key] ?? (await this.buildDefaultRecordFromDb(appType, platform));
+    const fieldsToCheck: Partial<UpdateConfigFields> = {
+      ...existing.draft,
+      ...(candidate || {}),
+    };
+    return validateUpdateConfigFields(fieldsToCheck);
+  }
+
+  /**
+   * Publishes the validated draft as the active production configuration.
+   * Increments configVersion, records admin identity & timestamp, syncs AppVersionPolicy/AppStoreLink,
+   * clears caches, writes audit log, and broadcasts live refresh to clients.
+   * NEVER alters installed application version information or app_branding_config.
+   */
+  async publishUpdateConfig(
+    appTypeRaw: string,
+    platformRaw: string,
+    adminId: string,
+    requestId?: string
+  ): Promise<{ record: ManagedUpdateConfigRecord; validation: UpdateConfigValidationResult }> {
+    const { appType, platform, key } = this.assertStrictManagedTarget(appTypeRaw, platformRaw);
+    const map = { ...(await this.loadUpdateConfigsMap()) };
+    const existing = map[key] ?? (await this.buildDefaultRecordFromDb(appType, platform));
+
+    const validation = validateUpdateConfigFields(existing.draft);
+    if (!validation.valid) {
+      throw new AppError(validation.errors.join(' '), 400);
+    }
+
+    const nextConfigVersion = (existing.published?.configVersion ?? 0) + 1;
+    const nowIso = new Date().toISOString();
+    const published: PublishedUpdateConfig = {
+      latestVersion: existing.draft.latestVersion,
+      latestBuildNumber: existing.draft.latestBuildNumber,
+      minimumSupportedVersion: existing.draft.minimumSupportedVersion,
+      minimumSupportedBuildNumber: existing.draft.minimumSupportedBuildNumber,
+      forceUpdate: existing.draft.forceUpdate,
+      updateTitleAr: existing.draft.updateTitleAr,
+      updateTitleEn: existing.draft.updateTitleEn,
+      updateMessageAr: existing.draft.updateMessageAr,
+      updateMessageEn: existing.draft.updateMessageEn,
+      releaseNotesAr: existing.draft.releaseNotesAr,
+      releaseNotesEn: existing.draft.releaseNotesEn,
+      updateUrlAndroid: existing.draft.updateUrlAndroid,
+      updateUrlIOS: existing.draft.updateUrlIOS,
+      enabled: existing.draft.enabled,
+      configVersion: nextConfigVersion,
+      publishedBy: adminId,
+      publishedAt: nowIso,
+    };
+
+    const updatedRecord: ManagedUpdateConfigRecord = {
+      ...existing,
+      status: 'PUBLISHED',
+      hasUnpublishedChanges: false,
+      published,
+    };
+
+    map[key] = updatedRecord;
+    await this.persistUpdateConfigsMap(map);
+
+    // Keep AppVersionPolicy & AppStoreLink in sync so HTTP 426 gate matches published config
+    const appEnum = appType === 'SELLER' ? AppTypeEnum.SELLER : AppTypeEnum.CUSTOMER;
+    const platEnum = platform === 'IOS' ? AppPlatformEnum.IOS : AppPlatformEnum.ANDROID;
+
+    const existingPolicy = await prisma.appVersionPolicy.findFirst({
+      where: { appType: appEnum, platform: platEnum, environment: ReleaseChannelEnum.PRODUCTION },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (existingPolicy) {
+      await prisma.appVersionPolicy.update({
+        where: { id: existingPolicy.id },
+        data: {
+          latestVersion: published.latestVersion,
+          latestBuild: published.latestBuildNumber,
+          minimumSupportedVersion: published.minimumSupportedVersion,
+          minimumSupportedBuild: published.minimumSupportedBuildNumber,
+          forceUpdateEnabled: published.forceUpdate,
+          optionalUpdateEnabled: published.enabled,
+          active: published.enabled,
+        },
+      });
+    } else {
+      await prisma.appVersionPolicy.create({
+        data: {
+          appType: appEnum,
+          platform: platEnum,
+          latestVersion: published.latestVersion,
+          latestBuild: published.latestBuildNumber,
+          minimumSupportedVersion: published.minimumSupportedVersion,
+          minimumSupportedBuild: published.minimumSupportedBuildNumber,
+          forceUpdateEnabled: published.forceUpdate,
+          optionalUpdateEnabled: published.enabled,
+          releaseNotesEnabled: true,
+          active: published.enabled,
+          environment: ReleaseChannelEnum.PRODUCTION,
+        },
+      });
+    }
+
+    // Sync store link URLs if provided
+    const targetUrl = platform === 'IOS' ? published.updateUrlIOS : published.updateUrlAndroid;
+    if (targetUrl) {
+      const existingLink = await prisma.appStoreLink.findFirst({
+        where: { appType: appEnum, platform: platEnum },
+      });
+      if (existingLink) {
+        await prisma.appStoreLink.update({
+          where: { id: existingLink.id },
+          data: { storeUrl: targetUrl, active: true },
+        });
+      }
+    }
+
+    this.clearPolicyCache();
+    this.clearUpdateConfigCache();
+
+    await this.recordAuditLog(
+      adminId,
+      'update config published',
+      key,
+      existing.published ? JSON.stringify(existing.published) : null,
+      JSON.stringify(published),
+      requestId
+    );
+
+    try {
+      remoteConfigService.broadcastConfigUpdate({
+        key: 'app_version',
+        action: 'UPDATE_CONFIG_PUBLISHED',
+      });
+    } catch (_) {}
+
+    return { record: updatedRecord, validation };
+  }
+
+  /**
+   * Public authoritative update check (POST /api/v1/app/updates/check).
+   * Strictly compares actual installed version/build against the published configuration.
+   */
+  async checkForUpdates(dto: UpdateCheckRequestDto): Promise<UpdateCheckResponseData> {
+    const rawApp = String(dto?.appType || '').trim().toUpperCase();
+    const rawPlatform = String(dto?.platform || '').trim().toUpperCase();
+    if (!['CUSTOMER', 'SELLER', 'ADMIN'].includes(rawApp)) {
+      throw new AppError('قيمة appType غير صالحة (CUSTOMER | SELLER | ADMIN).', 400);
+    }
+    if (!['ANDROID', 'IOS', 'WINDOWS', 'WEB'].includes(rawPlatform)) {
+      throw new AppError('قيمة platform غير صالحة (ANDROID | IOS | WINDOWS | WEB).', 400);
+    }
+    const installedVersion = String(dto?.installedVersion || '').trim();
+    if (!parseAppVersion(installedVersion)) {
+      throw new AppError('صيغة installedVersion غير صالحة.', 400);
+    }
+    const installedBuildNumber = Number(dto?.installedBuildNumber);
+    if (!Number.isInteger(installedBuildNumber) || installedBuildNumber <= 0) {
+      throw new AppError('installedBuildNumber يجب أن يكون عدداً صحيحاً موجباً.', 400);
+    }
+
+    const key = `${rawApp}:${rawPlatform}`;
+    const map = await this.loadUpdateConfigsMap();
+    let published: PublishedUpdateConfig | null = map[key]?.published ?? null;
+
+    if (!published) {
+      // Fallback safely to AppVersionPolicy / AppStoreLink in DB when managed config hasn't been published yet
+      const appEnum = this.normalizeAppType(rawApp);
+      const platEnum = this.normalizePlatform(rawPlatform);
+      const [policy, storeLink, latestRel] = await Promise.all([
+        prisma.appVersionPolicy.findFirst({
+          where: { appType: appEnum, platform: platEnum, environment: ReleaseChannelEnum.PRODUCTION },
+          orderBy: { createdAt: 'desc' },
+        }),
+        prisma.appStoreLink.findFirst({
+          where: { appType: appEnum, platform: platEnum, active: true },
+        }),
+        prisma.appRelease.findFirst({
+          where: { appType: appEnum, platform: platEnum, status: ReleaseStatusEnum.PUBLISHED },
+          orderBy: [{ buildNumber: 'desc' }, { releaseDate: 'desc' }],
+        }),
+      ]);
+
+      if (policy) {
+        const androidFallback = this.getDefaultStoreLink(appEnum, AppPlatformEnum.ANDROID).url;
+        const iosFallback = this.getDefaultStoreLink(appEnum, AppPlatformEnum.IOS).url;
+        published = {
+          latestVersion: policy.latestVersion,
+          latestBuildNumber: policy.latestBuild,
+          minimumSupportedVersion: policy.minimumSupportedVersion,
+          minimumSupportedBuildNumber: policy.minimumSupportedBuild,
+          forceUpdate: policy.forceUpdateEnabled,
+          updateTitleAr: DEFAULT_UPDATE_TITLE_AR,
+          updateTitleEn: DEFAULT_UPDATE_TITLE_EN,
+          updateMessageAr: DEFAULT_UPDATE_MESSAGE_AR,
+          updateMessageEn: DEFAULT_UPDATE_MESSAGE_EN,
+          releaseNotesAr: latestRel?.releaseNotesAr || '',
+          releaseNotesEn: latestRel?.releaseNotesEn || '',
+          updateUrlAndroid: platEnum === AppPlatformEnum.ANDROID ? (storeLink?.storeUrl ?? androidFallback) : androidFallback,
+          updateUrlIOS: platEnum === AppPlatformEnum.IOS ? (storeLink?.storeUrl ?? iosFallback) : iosFallback,
+          enabled: policy.active,
+          configVersion: 1,
+          publishedBy: 'system',
+          publishedAt: policy.updatedAt.toISOString(),
+        };
+      }
+    }
+
+    return evaluateUpdateEligibility({
+      appType: rawApp,
+      platform: rawPlatform,
+      installedVersion,
+      installedBuildNumber,
+      locale: dto?.locale,
+      policy: published,
+    });
+  }
 
   async getActiveMaintenanceRule(
     appType?: AppTypeEnum | null,
@@ -1407,6 +2053,9 @@ export class AppLifecycleService {
     }
 
     try {
+      const managedMap = await this.loadUpdateConfigsMap();
+      const published = managedMap[`${appType}:${platform}`]?.published ?? null;
+
       const policy = await prisma.appVersionPolicy.findFirst({
         where: {
           appType,
@@ -1414,7 +2063,7 @@ export class AppLifecycleService {
           environment,
           active: true,
         },
-        orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
+        orderBy: { createdAt: 'desc' },
       });
 
       const storeLink = await prisma.appStoreLink.findFirst({
@@ -1426,13 +2075,24 @@ export class AppLifecycleService {
       });
 
       const fallbackStore = this.getDefaultStoreLink(appType, platform);
+      const publishedUrl =
+        platform === AppPlatformEnum.IOS
+          ? published?.updateUrlIOS
+          : platform === AppPlatformEnum.ANDROID
+            ? published?.updateUrlAndroid
+            : '';
+
       const result = {
-        minimumSupportedVersion: policy?.minimumSupportedVersion ?? '1.0.0',
-        minimumSupportedBuild: policy?.minimumSupportedBuild ?? 100,
-        latestVersion: policy?.latestVersion ?? '1.80.37',
-        latestBuild: policy?.latestBuild ?? 202610,
-        forceUpdateEnabled: policy?.forceUpdateEnabled ?? true,
-        storeUrl: storeLink?.storeUrl ?? fallbackStore.url,
+        minimumSupportedVersion:
+          published?.minimumSupportedVersion ?? policy?.minimumSupportedVersion ?? '1.0.0',
+        minimumSupportedBuild:
+          published?.minimumSupportedBuildNumber ?? policy?.minimumSupportedBuild ?? 100,
+        latestVersion: published?.latestVersion ?? policy?.latestVersion ?? '1.80.37',
+        latestBuild: published?.latestBuildNumber ?? policy?.latestBuild ?? 202610,
+        forceUpdateEnabled: published
+          ? Boolean(published.enabled && published.forceUpdate)
+          : (policy?.forceUpdateEnabled ?? false),
+        storeUrl: publishedUrl || storeLink?.storeUrl || fallbackStore.url,
       };
 
       this.policyCache.set(cacheKey, { data: result, expiry: now + 30000 });

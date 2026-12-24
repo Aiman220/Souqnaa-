@@ -33,6 +33,25 @@ export class AppLifecycleController {
     }
   }
 
+  async checkForUpdates(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const result = await appLifecycleService.checkForUpdates({
+        appType: req.body?.appType ?? (req.headers['x-app-type'] as string),
+        platform:
+          req.body?.platform ??
+          (req.headers['x-app-platform'] as string) ??
+          (req.headers['x-platform'] as string),
+        installedVersion: req.body?.installedVersion ?? (req.headers['x-app-version'] as string),
+        installedBuildNumber:
+          req.body?.installedBuildNumber ?? (req.headers['x-app-build'] as string),
+        locale: req.body?.locale ?? (req.headers['accept-language'] as string),
+      });
+      ResponseUtil.success(res, result, 'Update check completed successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async getReleases(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const result = await appLifecycleService.listReleases({
@@ -265,6 +284,59 @@ export class AppLifecycleController {
         req.requestId
       );
       ResponseUtil.success(res, ratingConfig, 'Rating config updated successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async adminListUpdateConfigs(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const configs = await appLifecycleService.listManagedUpdateConfigs();
+      ResponseUtil.success(res, configs, 'Managed update configs retrieved successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async adminSaveUpdateConfigDraft(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const adminId = req.user?.userId || 'admin';
+      const result = await appLifecycleService.saveUpdateConfigDraft(
+        String(req.params.appType),
+        String(req.params.platform),
+        req.body || {},
+        adminId,
+        req.requestId
+      );
+      ResponseUtil.success(res, result, 'Update config draft saved successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async adminValidateUpdateConfig(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const result = await appLifecycleService.validateUpdateConfig(
+        String(req.params.appType),
+        String(req.params.platform),
+        req.body
+      );
+      ResponseUtil.success(res, result, 'Update config validated');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async adminPublishUpdateConfig(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const adminId = req.user?.userId || 'admin';
+      const result = await appLifecycleService.publishUpdateConfig(
+        String(req.params.appType),
+        String(req.params.platform),
+        adminId,
+        req.requestId
+      );
+      ResponseUtil.success(res, result, 'Update config published successfully');
     } catch (error) {
       next(error);
     }

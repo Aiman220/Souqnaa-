@@ -17,6 +17,15 @@ dist
 coverage
 .nyc_output
 
+# Python local artifacts, caches, tests & dev datasets (never bake into image)
+recommendations/.venv
+recommendations/.mypy_cache
+recommendations/tests
+recommendations/data/*
+recommendations/models/*
+**/__pycache__
+**/*.pyc
+
 # Tests & Scripts
 tests
 scripts

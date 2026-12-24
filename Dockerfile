@@ -1,70 +1,94 @@
 # ==============================================================================
-# SOUQNA ONLINE — PRODUCTION MULTI-STAGE DOCKERFILE
+# SOUQNAA — UNIFIED PRODUCTION MULTI-STAGE DOCKERFILE
+# Consolidates:
+#   1. Public Node.js Marketplace API (0.0.0.0:$PORT, default 4000)
+#   2. Internal Python FastAPI ML Recommendation Engine (127.0.0.1:8001 ONLY)
+# Supervised independently with graceful shutdown via supervisord.
 # ==============================================================================
 
-# --- Stage 1: Builder ---
-FROM node:20-alpine AS builder
+# --- Stage 1: Node.js Builder (TypeScript -> dist/, Prisma Client) ---
+FROM node:20-bookworm-slim AS node-builder
 
 WORKDIR /usr/src/app
 
-# Install build dependencies
-RUN apk add --no-cache python3 make g++
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 make g++ openssl \
+    && rm -rf /var/lib/apt/lists/*
 
-# Copy package descriptors
 COPY package*.json ./
 COPY tsconfig.json ./
 COPY prisma ./prisma/
 
-# Install all dependencies (including devDependencies needed for tsc & prisma)
-RUN npm ci
+RUN npm ci && npx prisma generate
 
-# Generate Prisma Client
-RUN npx prisma generate
-
-# Copy application source
 COPY src ./src
-
-# Build TypeScript to dist/
 RUN npm run build
 
-# --- Stage 2: Production Runner ---
-FROM node:20-alpine AS runner
+# --- Stage 2: Production Runner (Node.js + isolated Python ML venv + Supervisor) ---
+FROM node:20-bookworm-slim AS runner
 
 WORKDIR /usr/src/app
 
-# Install dumb-init for graceful signal handling (SIGTERM / SIGINT)
-RUN apk add --no-cache dumb-init curl
+# Install runtime dependencies only (Debian glibc gives prebuilt wheels for numpy/scipy/sklearn/pandas)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-venv supervisor curl openssl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
-# Configure production environment
-ENV NODE_ENV=production
-ENV PORT=4000
+# Create isolated Python virtualenv and install ML inference/training dependencies
+COPY recommendations/requirements.txt /tmp/ml-requirements.txt
+RUN python3 -m venv /opt/ml-venv \
+    && /opt/ml-venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/ml-venv/bin/pip install --no-cache-dir -r /tmp/ml-requirements.txt \
+    && rm -f /tmp/ml-requirements.txt
 
-# Copy package descriptors
+# Production runtime environment (no secrets baked into image)
+ENV NODE_ENV=production \
+    ENV=production \
+    PORT=4000 \
+    REC_ML_HOST=127.0.0.1 \
+    REC_ML_PORT=8001 \
+    REC_ML_URL=http://127.0.0.1:8001 \
+    REC_ML_TRAIN_ON_BOOT=false \
+    REC_ML_RETRAIN_INTERVAL_HOURS=0 \
+    PYTHON_PATH=/opt/ml-venv/bin/python \
+    OPENBLAS_NUM_THREADS=1 \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+# Install production Node.js dependencies only; copy pre-generated Prisma client from node-builder
+# (`prisma` CLI is a devDependency, so running `npx prisma generate` in runner would fetch from npm)
 COPY package*.json ./
 COPY prisma ./prisma/
+RUN npm ci --omit=dev && npm cache clean --force
+COPY --from=node-builder /usr/src/app/node_modules/.prisma ./node_modules/.prisma
 
-# Install production dependencies only and generate Prisma runtime
-RUN npm ci --omit=dev && npx prisma generate && npm cache clean --force
-
-# Copy built JavaScript from builder stage
-COPY --from=builder /usr/src/app/dist ./dist
-
-# Copy static brand assets (email/branding fallback alongside Cloudflare R2)
+# Copy compiled Node.js API and static brand assets
+COPY --from=node-builder /usr/src/app/dist ./dist
 COPY assets ./assets
 
-# Create uploads directory structure with proper permissions for unprivileged node user
-RUN mkdir -p ./uploads/branding && chown -R node:node /usr/src/app
+# Copy Python ML engine code (API + training scripts ONLY; never bake local data/models/secrets)
+COPY recommendations/api ./recommendations/api
+COPY recommendations/training ./recommendations/training
+COPY recommendations/requirements.txt ./recommendations/requirements.txt
 
-# Use non-root node user
+# Copy Supervisor configuration
+COPY supervisord.conf /etc/supervisor/conf.d/souqna.conf
+
+# Create runtime directories writable by non-root `node` user
+RUN mkdir -p ./uploads/branding ./recommendations/data ./recommendations/models /tmp/supervisor \
+    && chown -R node:node /usr/src/app /opt/ml-venv /tmp/supervisor /etc/supervisor/conf.d/souqna.conf
+
+# Non-root execution
 USER node
 
-# Expose backend port
+# Only expose the public Node.js port; Python 127.0.0.1:8001 stays strictly internal
 EXPOSE 4000
 
-# Container healthcheck using minimal /health liveness probe
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "require('http').get('http://localhost:4000/health', (res) => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
+# Combined readiness probe verifies Node.js HTTP server + PostgreSQL + internal Python ML health
+HEALTHCHECK --interval=30s --timeout=6s --start-period=25s --retries=3 \
+  CMD node -e "const p=process.env.PORT||4000;require('http').get('http://127.0.0.1:'+p+'/ready',r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>process.exit(r.statusCode===200?0:1))}).on('error',()=>process.exit(1))"
 
-# Entrypoint with dumb-init for clean process reaping and graceful shutdown
-ENTRYPOINT ["dumb-init", "--"]
-CMD ["node", "dist/server.js"]
+# Run Supervisor as PID 1 for independent process restart and graceful SIGTERM forwarding
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/souqna.conf"]

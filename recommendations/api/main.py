@@ -182,7 +182,7 @@ def _run_background_retrain():
 
 def _scheduler_loop():
     train_on_boot = os.getenv("REC_ML_TRAIN_ON_BOOT", "false").lower() == "true"
-    interval_hours = float(os.getenv("REC_ML_RETRAIN_INTERVAL_HOURS", "24") or "24")
+    interval_hours = float(os.getenv("REC_ML_RETRAIN_INTERVAL_HOURS", "0") or "0")
 
     if train_on_boot and not _stop_scheduler.is_set():
         # Small delay so Render /health probe finishes first
@@ -218,9 +218,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Refuse public CORS origins by default — Node.js calls 127.0.0.1:8001 internally
 allowed_origins = [
     o.strip()
-    for o in os.getenv("REC_ML_ALLOWED_ORIGINS", "http://localhost:4000,http://127.0.0.1:4000").split(",")
+    for o in os.getenv("REC_ML_ALLOWED_ORIGINS", "http://127.0.0.1:4000,http://localhost:4000").split(",")
     if o.strip()
 ]
 
@@ -322,6 +323,7 @@ async def trigger_training(req: TrainingTriggerRequest):
 
 if __name__ == "__main__":
     import uvicorn
-    host = os.getenv("REC_ML_HOST", "0.0.0.0" if _is_production() else "127.0.0.1")
-    port = int(os.getenv("PORT", os.getenv("REC_ML_PORT", "8008")))
+    # Bind strictly to localhost inside the unified container (never publicly exposed)
+    host = os.getenv("REC_ML_HOST", "127.0.0.1")
+    port = int(os.getenv("REC_ML_PORT", "8001"))
     uvicorn.run("main:app", host=host, port=port, reload=False)

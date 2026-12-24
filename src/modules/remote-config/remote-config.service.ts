@@ -101,95 +101,179 @@ export class RemoteConfigService {
   }
 
   private isInitialized = false;
+  private initPromise: Promise<void> | null = null;
 
   /**
    * Ensure default feature flags are seeded and populated in the database.
+   * Uses a single batched findMany() + concurrency-safe createMany(skipDuplicates)
+   * and shares an in-flight promise across concurrent callers.
+   * Never overwrites administrator-configured flag values.
    */
   public async ensureInitialized(): Promise<void> {
     if (this.isInitialized) return;
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+
+    this.initPromise = this.runInitialization().finally(() => {
+      if (!this.isInitialized) {
+        this.initPromise = null;
+      }
+    });
+    return this.initPromise;
+  }
+
+  private async runInitialization(): Promise<void> {
     try {
       // Ensure supported delivery areas are synced
       await supportedAreasService.ensureDatabaseSync();
 
-      for (const def of DEFAULT_FEATURE_FLAGS) {
-        const existing = await prisma.featureFlag.findUnique({
-          where: { key: def.key },
-        });
+      // 1. Fetch all existing feature flags in a single batched query
+      const existingFlags = await prisma.featureFlag.findMany({
+        select: {
+          key: true,
+          displayNameEn: true,
+          descriptionAr: true,
+          descriptionEn: true,
+          dependencies: true,
+        },
+      });
+      const existingMap = new Map(existingFlags.map((f) => [f.key, f]));
 
-        if (!existing) {
-          await prisma.featureFlag.create({
-            data: {
-              key: def.key,
-              enabled: def.enabled,
-              displayNameAr: def.displayNameAr,
-              displayNameEn: def.displayNameEn,
-              descriptionAr: def.descriptionAr,
-              descriptionEn: def.descriptionEn,
-              maintenanceMessageAr: def.maintenanceMessageAr,
-              maintenanceMessageEn: def.maintenanceMessageEn,
-              isSensitive: def.isSensitive,
-              rolloutPercentage: def.rolloutPercentage,
-              platforms: JSON.stringify(def.platforms),
-              dependencies: JSON.stringify(def.dependencies),
-              metadata: JSON.stringify(def.metadata || {}),
-              configVersion: 1,
-              updatedBy: 'SYSTEM_BOOTSTRAP',
-            },
+      // 2. Identify missing default flags and insert them safely without overwriting existing rows
+      const missingFlagPayloads = DEFAULT_FEATURE_FLAGS
+        .filter((def) => !existingMap.has(def.key))
+        .map((def) => ({
+          key: def.key,
+          enabled: def.enabled,
+          displayNameAr: def.displayNameAr,
+          displayNameEn: def.displayNameEn,
+          descriptionAr: def.descriptionAr,
+          descriptionEn: def.descriptionEn,
+          maintenanceMessageAr: def.maintenanceMessageAr,
+          maintenanceMessageEn: def.maintenanceMessageEn,
+          isSensitive: def.isSensitive,
+          rolloutPercentage: def.rolloutPercentage,
+          platforms: JSON.stringify(def.platforms),
+          dependencies: JSON.stringify(def.dependencies),
+          metadata: JSON.stringify(def.metadata || {}),
+          configVersion: 1,
+          updatedBy: 'SYSTEM_BOOTSTRAP',
+        }));
+
+      if (missingFlagPayloads.length > 0) {
+        if (typeof (prisma.featureFlag as any).createMany === 'function') {
+          await prisma.featureFlag.createMany({
+            data: missingFlagPayloads,
+            skipDuplicates: true,
           });
-        } else if (def.key === 'refunds') {
-          if (!existing.descriptionEn || existing.descriptionEn !== def.descriptionEn || existing.displayNameEn !== def.displayNameEn) {
-            await prisma.featureFlag.update({
-              where: { key: 'refunds' },
-              data: {
-                displayNameEn: def.displayNameEn,
-                descriptionAr: def.descriptionAr,
-                descriptionEn: def.descriptionEn,
-                maintenanceMessageAr: def.maintenanceMessageAr,
-                maintenanceMessageEn: def.maintenanceMessageEn,
-                isSensitive: true,
-              },
-            });
-          }
-        } else if (['scheduled_delivery', 'express_delivery', 'free_delivery_campaigns', 'city_based_product_discovery'].includes(def.key)) {
-          let existingDeps: string[] = [];
-          try {
-            existingDeps = typeof existing.dependencies === 'string' ? JSON.parse(existing.dependencies) : (existing.dependencies || []);
-          } catch (_) {}
-          if (existingDeps.includes('standard_delivery')) {
-            const updatedDeps = existingDeps.filter((d: string) => d !== 'standard_delivery');
-            await prisma.featureFlag.update({
-              where: { key: def.key },
-              data: { dependencies: JSON.stringify(updatedDeps) },
-            });
+        } else {
+          for (const data of missingFlagPayloads) {
+            try {
+              await prisma.featureFlag.create({ data });
+            } catch (err: any) {
+              if (err?.code !== 'P2002') throw err;
+            }
           }
         }
       }
 
-      // Ensure global version exists
-      await prisma.systemSetting.upsert({
-        where: { key: 'remote_config_version' },
-        create: {
+      // 3. Preserve targeted legacy metadata repairs ONLY when the existing row actually needs it
+      const updatePromises: Promise<any>[] = [];
+      for (const def of DEFAULT_FEATURE_FLAGS) {
+        const existing = existingMap.get(def.key);
+        if (!existing) continue;
+
+        if (def.key === 'refunds') {
+          if (
+            !existing.descriptionEn ||
+            existing.descriptionEn !== def.descriptionEn ||
+            existing.displayNameEn !== def.displayNameEn
+          ) {
+            updatePromises.push(
+              prisma.featureFlag.update({
+                where: { key: 'refunds' },
+                data: {
+                  displayNameEn: def.displayNameEn,
+                  descriptionAr: def.descriptionAr,
+                  descriptionEn: def.descriptionEn,
+                  maintenanceMessageAr: def.maintenanceMessageAr,
+                  maintenanceMessageEn: def.maintenanceMessageEn,
+                  isSensitive: true,
+                },
+              })
+            );
+          }
+        } else if (
+          [
+            'scheduled_delivery',
+            'express_delivery',
+            'free_delivery_campaigns',
+            'city_based_product_discovery',
+          ].includes(def.key)
+        ) {
+          let existingDeps: string[] = [];
+          try {
+            existingDeps =
+              typeof existing.dependencies === 'string'
+                ? JSON.parse(existing.dependencies)
+                : existing.dependencies || [];
+          } catch (_) {}
+          if (existingDeps.includes('standard_delivery')) {
+            const updatedDeps = existingDeps.filter((d: string) => d !== 'standard_delivery');
+            updatePromises.push(
+              prisma.featureFlag.update({
+                where: { key: def.key },
+                data: { dependencies: JSON.stringify(updatedDeps) },
+              })
+            );
+          }
+        }
+      }
+      if (updatePromises.length > 0) {
+        await Promise.all(updatePromises);
+      }
+
+      // 4. Ensure required remote config system settings exist in one batched lookup (no unnecessary transaction)
+      const requiredSettings = await prisma.systemSetting.findMany({
+        where: { key: { in: ['remote_config_version', 'platform_wallet_accounts'] } },
+        select: { key: true },
+      });
+      const existingSettingKeys = new Set(requiredSettings.map((s) => s.key));
+      const missingSettings: Array<{ key: string; value: string; type: string; group: string }> = [];
+      if (!existingSettingKeys.has('remote_config_version')) {
+        missingSettings.push({
           key: 'remote_config_version',
           value: '1',
           type: 'number',
           group: 'remote_config',
-        },
-        update: {},
-      });
-      // Ensure platform wallet accounts exist
-      const existingWalletAccounts = await prisma.systemSetting.findUnique({
-        where: { key: 'platform_wallet_accounts' },
-      });
-      if (!existingWalletAccounts) {
-        await prisma.systemSetting.create({
-          data: {
-            key: 'platform_wallet_accounts',
-            value: JSON.stringify(DEFAULT_PLATFORM_WALLETS),
-            type: 'json',
-            group: 'remote_config',
-          },
         });
       }
+      if (!existingSettingKeys.has('platform_wallet_accounts')) {
+        missingSettings.push({
+          key: 'platform_wallet_accounts',
+          value: JSON.stringify(DEFAULT_PLATFORM_WALLETS),
+          type: 'json',
+          group: 'remote_config',
+        });
+      }
+      if (missingSettings.length > 0) {
+        if (typeof (prisma.systemSetting as any).createMany === 'function') {
+          await prisma.systemSetting.createMany({
+            data: missingSettings,
+            skipDuplicates: true,
+          });
+        } else {
+          for (const data of missingSettings) {
+            try {
+              await prisma.systemSetting.create({ data });
+            } catch (err: any) {
+              if (err?.code !== 'P2002') throw err;
+            }
+          }
+        }
+      }
+
       this.isInitialized = true;
     } catch (error) {
       console.error('[RemoteConfigService] Failed to initialize default feature flags:', error);
@@ -205,6 +289,9 @@ export class RemoteConfigService {
       redis.delMany('app_branding_config', 'customer_app_icon').catch(() => {});
       redis.bumpCacheVersion('remote_config').catch(() => {});
     } catch (_) {}
+    import('../recommendations/config/recommendation.config')
+      .then((m) => m.recommendationConfigManager.clearRemoteSettingsCache())
+      .catch(() => {});
   }
 
   /**

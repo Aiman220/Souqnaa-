@@ -13,7 +13,15 @@ export class CandidateGeneratorService {
    * Stage 1: Multi-Source Candidate Retrieval
    * Gathers up to ~500 candidate products across multiple independent channels.
    */
-  async generateCandidates(context: RecommendationContext, targetPoolSize = 500): Promise<CandidateProduct[]> {
+  async generateCandidates(
+    context: RecommendationContext,
+    targetPoolSize = 500,
+    preloaded?: {
+      trendingCandidates?: CandidateProduct[] | Promise<CandidateProduct[]>;
+      popularCandidates?: CandidateProduct[] | Promise<CandidateProduct[]>;
+      newArrivalCandidates?: CandidateProduct[] | Promise<CandidateProduct[]>;
+    }
+  ): Promise<CandidateProduct[]> {
     if (context.serviceableStoreIds !== undefined && context.serviceableStoreIds.length === 0) {
       return [];
     }
@@ -38,7 +46,15 @@ export class CandidateGeneratorService {
       }
     };
 
-    // Parallel fetch from all candidate sources
+    const remoteSettings = await recommendationConfigManager.getRemoteSettings({
+      userId: context.userId,
+      forceRefresh: context.forceRefresh,
+    });
+    if (!remoteSettings.recommendations_enabled) {
+      return [];
+    }
+
+    // Parallel fetch from all candidate sources (reusing caller-supplied shared promises when provided)
     const [
       personalCandidates,
       lightFmCandidates,
@@ -50,23 +66,41 @@ export class CandidateGeneratorService {
       freshnessCandidates,
       cartFbtCandidates,
     ] = await Promise.all([
-      this.getPersonalHistoryCandidates(enrichedContext),
-      this.getLightFmCandidates(enrichedContext, 40),
-      this.getTrendingCandidates(60, {
-        forceRefresh: context.forceRefresh,
-        serviceableStoreIds: context.serviceableStoreIds,
-        cityId: context.cityId,
-      }),
-      this.getPopularCandidates(80, {
-        forceRefresh: context.forceRefresh,
-        serviceableStoreIds: context.serviceableStoreIds,
-        cityId: context.cityId,
-      }),
-      this.getCategoryAffinityCandidates(enrichedContext, 80),
-      this.getSellerAffinityCandidates(enrichedContext, 50),
+      remoteSettings.personalized_recommendations_enabled
+        ? this.getPersonalHistoryCandidates(enrichedContext)
+        : Promise.resolve([]),
+      remoteSettings.personalized_recommendations_enabled
+        ? this.getLightFmCandidates(enrichedContext, 40, remoteSettings.recommendation_timeout_ms)
+        : Promise.resolve([]),
+      remoteSettings.trending_products_enabled
+        ? (preloaded?.trendingCandidates
+            ? Promise.resolve(preloaded.trendingCandidates)
+            : this.getTrendingCandidates(60, {
+                forceRefresh: context.forceRefresh,
+                serviceableStoreIds: context.serviceableStoreIds,
+                cityId: context.cityId,
+              }))
+        : Promise.resolve([]),
+      preloaded?.popularCandidates
+        ? Promise.resolve(preloaded.popularCandidates)
+        : this.getPopularCandidates(80, {
+            forceRefresh: context.forceRefresh,
+            serviceableStoreIds: context.serviceableStoreIds,
+            cityId: context.cityId,
+          }),
+      remoteSettings.personalized_recommendations_enabled
+        ? this.getCategoryAffinityCandidates(enrichedContext, 80)
+        : Promise.resolve([]),
+      remoteSettings.personalized_recommendations_enabled
+        ? this.getSellerAffinityCandidates(enrichedContext, 50)
+        : Promise.resolve([]),
       this.getCampaignCandidates(40, context.serviceableStoreIds),
-      this.getNewArrivalCandidates(50, context.serviceableStoreIds),
-      this.getCartAndWishlistComplementaryCandidates(enrichedContext, 40),
+      preloaded?.newArrivalCandidates
+        ? Promise.resolve(preloaded.newArrivalCandidates)
+        : this.getNewArrivalCandidates(50, context.serviceableStoreIds),
+      remoteSettings.personalized_recommendations_enabled
+        ? this.getCartAndWishlistComplementaryCandidates(enrichedContext, 40)
+        : Promise.resolve([]),
     ]);
 
     personalCandidates.forEach(addCandidate);
@@ -89,7 +123,8 @@ export class CandidateGeneratorService {
    */
   private async getLightFmCandidates(
     context: RecommendationContext,
-    limit = 40
+    limit = 40,
+    timeoutMs?: number
   ): Promise<CandidateProduct[]> {
     if (
       !context.userId ||
@@ -101,7 +136,9 @@ export class CandidateGeneratorService {
     }
 
     try {
-      const mlRecs = await pythonBridgeService.getPythonRecommendations(context.userId, limit);
+      const mlRecs = await pythonBridgeService.getPythonRecommendations(context.userId, limit, {
+        timeoutMs,
+      });
       if (!mlRecs || mlRecs.length === 0) return [];
 
       // Normalize raw scores to [0.4, 0.95] preserving rank order
