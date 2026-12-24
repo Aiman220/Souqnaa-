@@ -4,6 +4,8 @@ import { CandidateProduct, RecommendationContext } from '../types/recommendation
 import { featureStoreService } from './feature-store.service';
 import { contentSimilarityService } from './content-similarity.service';
 import { associationRulesService } from './association-rules.service';
+import { pythonBridgeService } from './python-bridge.service';
+import { recommendationConfigManager } from '../config/recommendation.config';
 import { buildActiveProductWhere } from '../utils/product-availability.util';
 
 export class CandidateGeneratorService {
@@ -39,6 +41,7 @@ export class CandidateGeneratorService {
     // Parallel fetch from all candidate sources
     const [
       personalCandidates,
+      lightFmCandidates,
       trendingCandidates,
       popularCandidates,
       categoryCandidates,
@@ -48,6 +51,7 @@ export class CandidateGeneratorService {
       cartFbtCandidates,
     ] = await Promise.all([
       this.getPersonalHistoryCandidates(enrichedContext),
+      this.getLightFmCandidates(enrichedContext, 40),
       this.getTrendingCandidates(60, {
         forceRefresh: context.forceRefresh,
         serviceableStoreIds: context.serviceableStoreIds,
@@ -66,6 +70,7 @@ export class CandidateGeneratorService {
     ]);
 
     personalCandidates.forEach(addCandidate);
+    lightFmCandidates.forEach(addCandidate);
     trendingCandidates.forEach(addCandidate);
     popularCandidates.forEach(addCandidate);
     categoryCandidates.forEach(addCandidate);
@@ -75,6 +80,44 @@ export class CandidateGeneratorService {
     cartFbtCandidates.forEach(addCandidate);
 
     return Array.from(candidateMap.values()).slice(0, targetPoolSize);
+  }
+
+  /**
+   * Candidate Channel: Optional Python LightFM Hybrid ML Model
+   * Runs only for authenticated users when REC_ML_ENABLED=true and config flags are active.
+   * Node.js still enforces all real catalog eligibility, stock, and diversity rules downstream.
+   */
+  private async getLightFmCandidates(
+    context: RecommendationContext,
+    limit = 40
+  ): Promise<CandidateProduct[]> {
+    if (
+      !context.userId ||
+      !pythonBridgeService.isEnabled() ||
+      !recommendationConfigManager.getFlag('mlRecommendations.enabled') ||
+      !recommendationConfigManager.getFlag('lightfm.enabled')
+    ) {
+      return [];
+    }
+
+    try {
+      const mlRecs = await pythonBridgeService.getPythonRecommendations(context.userId, limit);
+      if (!mlRecs || mlRecs.length === 0) return [];
+
+      // Normalize raw scores to [0.4, 0.95] preserving rank order
+      const maxScore = Math.max(...mlRecs.map((r) => r.score));
+      const minScore = Math.min(...mlRecs.map((r) => r.score));
+      const span = maxScore - minScore;
+
+      return mlRecs.map((r) => ({
+        productId: r.productId,
+        source: 'LIGHTFM' as const,
+        rawScore: span > 1e-6 ? 0.4 + ((r.score - minScore) / span) * 0.55 : 0.75,
+        sourceMetadata: { modelScore: r.score },
+      }));
+    } catch {
+      return [];
+    }
   }
 
   /**

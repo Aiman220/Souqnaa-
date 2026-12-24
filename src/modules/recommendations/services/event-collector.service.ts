@@ -167,6 +167,94 @@ export class EventCollectorService {
   }
 
   /**
+   * Record recommendation impressions into the existing AnalyticsEvent table
+   * (eventType = "RECOMMENDATION_IMPRESSION") without conflating them with
+   * PRODUCT_VIEW or PRODUCT_CLICK events. Deduplicated per session/section/product.
+   */
+  async recordImpressions(params: {
+    userId?: string;
+    sessionId: string;
+    sectionType?: string;
+    sectionId?: string;
+    productIds: string[];
+    algorithm?: string;
+  }): Promise<{ accepted: number; rejected: number }> {
+    const sessionId = params.sessionId?.trim();
+    if (!sessionId || sessionId.length < 3 || !Array.isArray(params.productIds) || params.productIds.length === 0) {
+      return { accepted: 0, rejected: params.productIds?.length || 0 };
+    }
+
+    const uniqueIds = Array.from(
+      new Set(params.productIds.filter((id) => typeof id === 'string' && id.trim().length > 0))
+    ).slice(0, 50);
+
+    const sectionKey = (params.sectionType || params.sectionId || 'UNKNOWN').slice(0, 64);
+    const toInsert: Array<{
+      eventType: string;
+      customerId: string | null;
+      productId: string;
+      categoryId: string | null;
+      sellerId: string | null;
+      sessionId: string;
+      metadata: string;
+    }> = [];
+    let rejected = 0;
+
+    // Validate product IDs against real catalog once per batch
+    const realProducts = await prisma.product.findMany({
+      where: { id: { in: uniqueIds } },
+      select: { id: true, categoryId: true, store: { select: { sellerId: true } } },
+    });
+    const productMap = new Map(realProducts.map((p) => [p.id, p]));
+
+    for (const productId of uniqueIds) {
+      const real = productMap.get(productId);
+      if (!real) {
+        rejected++;
+        continue;
+      }
+
+      const debounceKey = `debounce:imp:${sessionId}:${sectionKey}:${productId}`;
+      const seen = await redisService.get(debounceKey);
+      if (seen) {
+        rejected++;
+        continue;
+      }
+      await redisService.set(debounceKey, '1', 30);
+
+      toInsert.push({
+        eventType: 'RECOMMENDATION_IMPRESSION',
+        customerId: params.userId || null,
+        productId,
+        categoryId: real.categoryId || null,
+        sellerId: real.store?.sellerId || null,
+        sessionId,
+        metadata: JSON.stringify({
+          sectionType: sectionKey,
+          sectionId: params.sectionId || null,
+          algorithm: params.algorithm || null,
+        }),
+      });
+    }
+
+    if (toInsert.length > 0) {
+      await prisma.analyticsEvent.createMany({ data: toInsert });
+    }
+
+    return { accepted: toInsert.length, rejected };
+  }
+
+  /**
+   * Fire-and-forget helper for authoritative server-side behavioral events
+   * (cart, wishlist, order/purchase, search). Never throws.
+   */
+  async recordServerEvent(evt: EventIngestionDto): Promise<void> {
+    try {
+      await this.ingestBatch([evt]);
+    } catch (_) {}
+  }
+
+  /**
    * Merges anonymous guest session behavior into authenticated profile upon login (§6, §25).
    */
   async mergeGuestSessionIntoUser(sessionId: string, userId: string): Promise<number> {

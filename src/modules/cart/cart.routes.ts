@@ -14,6 +14,8 @@ import { deliveryServiceabilityService } from '../../services/delivery/delivery-
 import { RemoteConfigService } from '../remote-config/remote-config.service';
 import { MoneyUtil } from '../../utils/money.util';
 import { TaxMath } from '../tax/tax.math';
+import { eventCollectorService } from '../recommendations/services/event-collector.service';
+import { RecommendationEventType } from '../recommendations/types/recommendation.types';
 
 const router = Router();
 router.use(authenticate);
@@ -495,6 +497,17 @@ router.post('/items', async (req: Request, res: Response, next: NextFunction) =>
     // Notify Cart Abandonment Engine of cart update asynchronously
     CartAbandonmentJob.onCartUpdated(cart.id, req.user!.userId).catch(console.error);
 
+    // Record authoritative ADD_TO_CART event for recommendations (non-blocking)
+    eventCollectorService
+      .recordServerEvent({
+        userId: req.user!.userId,
+        sessionId: (req.headers['x-session-id'] as string) || `user_${req.user!.userId}`,
+        eventType: RecommendationEventType.ADD_TO_CART,
+        productId,
+        metadata: { quantity: targetQuantity, source: 'cart_api' },
+      })
+      .catch(() => {});
+
     ResponseUtil.success(
       res,
       {
@@ -602,7 +615,7 @@ router.delete('/items/:id', async (req: Request, res: Response, next: NextFuncti
     const id = String(req.params.id);
     const itemRecord = await prisma.cartItem.findUnique({
       where: { id },
-      select: { cartId: true, flashSaleReservationId: true },
+      select: { cartId: true, productId: true, flashSaleReservationId: true },
     });
 
     if (itemRecord?.flashSaleReservationId) {
@@ -615,6 +628,15 @@ router.delete('/items/:id', async (req: Request, res: Response, next: NextFuncti
 
     if (itemRecord) {
       CartAbandonmentJob.onCartUpdated(itemRecord.cartId, req.user!.userId).catch(console.error);
+      eventCollectorService
+        .recordServerEvent({
+          userId: req.user!.userId,
+          sessionId: (req.headers['x-session-id'] as string) || `user_${req.user!.userId}`,
+          eventType: RecommendationEventType.REMOVE_FROM_CART,
+          productId: itemRecord.productId,
+          metadata: { source: 'cart_api' },
+        })
+        .catch(() => {});
     }
 
     ResponseUtil.success(res, null, 'Item removed from cart');

@@ -1,4102 +1,554 @@
 {
-  "prod_001": [
+  "852f6809-377a-4c39-81f9-921f1eacd7e0": [
     {
-      "productId": "prod_006",
-      "similarityScore": 1.0
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_016",
-      "similarityScore": 0.8167
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_011",
-      "similarityScore": 0.8167
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_036",
-      "similarityScore": 0.5667
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.4529
     },
     {
-      "productId": "prod_026",
-      "similarityScore": 0.5667
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_021",
-      "similarityScore": 0.5667
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_031",
-      "similarityScore": 0.5667
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_046",
-      "similarityScore": 0.5667
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_041",
-      "similarityScore": 0.5667
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_009",
-      "similarityScore": 0.5
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_005",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.3167
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.4
     }
   ],
-  "prod_002": [
+  "55edd2ab-35cc-4112-b6bc-385452b56608": [
     {
-      "productId": "prod_007",
-      "similarityScore": 1.0
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.8497
     },
     {
-      "productId": "prod_017",
-      "similarityScore": 0.8167
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_012",
-      "similarityScore": 0.8167
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_037",
-      "similarityScore": 0.5667
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_027",
-      "similarityScore": 0.5667
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_022",
-      "similarityScore": 0.5667
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_032",
-      "similarityScore": 0.5667
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_047",
-      "similarityScore": 0.5667
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_042",
-      "similarityScore": 0.5667
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_009",
-      "similarityScore": 0.5
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_003",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.3167
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.4
     }
   ],
-  "prod_003": [
+  "b7eb1939-c271-4bf4-b2f5-0ce2b185c814": [
     {
-      "productId": "prod_008",
-      "similarityScore": 1.0
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.8497
     },
     {
-      "productId": "prod_018",
-      "similarityScore": 0.8167
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_013",
-      "similarityScore": 0.8167
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.4541
     },
     {
-      "productId": "prod_033",
-      "similarityScore": 0.5667
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.4497
     },
     {
-      "productId": "prod_043",
-      "similarityScore": 0.5667
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_023",
-      "similarityScore": 0.5667
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_028",
-      "similarityScore": 0.5667
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_038",
-      "similarityScore": 0.5667
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_048",
-      "similarityScore": 0.5667
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_002",
-      "similarityScore": 0.5
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_005",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.3167
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.4
     }
   ],
-  "prod_004": [
+  "9bd28b3b-9171-4247-b256-a433d4701df5": [
     {
-      "productId": "prod_009",
-      "similarityScore": 1.0
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.6676
     },
     {
-      "productId": "prod_014",
-      "similarityScore": 0.8167
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_034",
-      "similarityScore": 0.5667
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_039",
-      "similarityScore": 0.5667
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_049",
-      "similarityScore": 0.5667
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_019",
-      "similarityScore": 0.5667
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_024",
-      "similarityScore": 0.5667
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_029",
-      "similarityScore": 0.5667
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_044",
-      "similarityScore": 0.5667
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_002",
-      "similarityScore": 0.5
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_005",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_017",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.3167
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.4
     }
   ],
-  "prod_005": [
+  "9c57e095-013f-49ff-81e7-5104770c326d": [
     {
-      "productId": "prod_015",
-      "similarityScore": 0.8167
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_010",
-      "similarityScore": 0.8167
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_035",
-      "similarityScore": 0.5667
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.4497
     },
     {
-      "productId": "prod_040",
-      "similarityScore": 0.5667
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_050",
-      "similarityScore": 0.5667
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_020",
-      "similarityScore": 0.5667
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_025",
-      "similarityScore": 0.5667
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_030",
-      "similarityScore": 0.5667
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_045",
-      "similarityScore": 0.5667
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_009",
-      "similarityScore": 0.5
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_004",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.3167
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.4
     }
   ],
-  "prod_006": [
+  "55a0a76e-862c-46b3-ab28-0496e3bc17c2": [
     {
-      "productId": "prod_001",
-      "similarityScore": 1.0
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.6676
     },
     {
-      "productId": "prod_016",
-      "similarityScore": 0.8167
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_011",
-      "similarityScore": 0.8167
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_036",
-      "similarityScore": 0.5667
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_026",
-      "similarityScore": 0.5667
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_021",
-      "similarityScore": 0.5667
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_031",
-      "similarityScore": 0.5667
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_046",
-      "similarityScore": 0.5667
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_041",
-      "similarityScore": 0.5667
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_009",
-      "similarityScore": 0.5
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_007",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.3167
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.4
     }
   ],
-  "prod_007": [
+  "dce69e42-caa5-400f-a48c-43962bddbb75": [
     {
-      "productId": "prod_002",
-      "similarityScore": 1.0
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.6529
     },
     {
-      "productId": "prod_017",
-      "similarityScore": 0.8167
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_012",
-      "similarityScore": 0.8167
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_037",
-      "similarityScore": 0.5667
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.4541
     },
     {
-      "productId": "prod_027",
-      "similarityScore": 0.5667
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.4529
     },
     {
-      "productId": "prod_022",
-      "similarityScore": 0.5667
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_032",
-      "similarityScore": 0.5667
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_047",
-      "similarityScore": 0.5667
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_042",
-      "similarityScore": 0.5667
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_009",
-      "similarityScore": 0.5
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_004",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.3167
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.4
     }
   ],
-  "prod_008": [
+  "d64def49-7fcd-4639-b728-297b465cd80a": [
     {
-      "productId": "prod_003",
-      "similarityScore": 1.0
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_018",
-      "similarityScore": 0.8167
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_013",
-      "similarityScore": 0.8167
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_033",
-      "similarityScore": 0.5667
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_043",
-      "similarityScore": 0.5667
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_023",
-      "similarityScore": 0.5667
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_028",
-      "similarityScore": 0.5667
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_038",
-      "similarityScore": 0.5667
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_048",
-      "similarityScore": 0.5667
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_004",
-      "similarityScore": 0.5
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_006",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.3167
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.4
     }
   ],
-  "prod_009": [
+  "50055e93-a2a9-4eac-a55b-616f430f259b": [
     {
-      "productId": "prod_004",
-      "similarityScore": 1.0
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_014",
-      "similarityScore": 0.8167
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_034",
-      "similarityScore": 0.5667
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_039",
-      "similarityScore": 0.5667
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_049",
-      "similarityScore": 0.5667
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_019",
-      "similarityScore": 0.5667
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_024",
-      "similarityScore": 0.5667
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_029",
-      "similarityScore": 0.5667
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_044",
-      "similarityScore": 0.5667
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_003",
-      "similarityScore": 0.5
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_007",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_017",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.3167
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.4
     }
   ],
-  "prod_010": [
+  "2e54e1eb-3f0e-44f2-b3e5-b620217055fe": [
     {
-      "productId": "prod_005",
-      "similarityScore": 0.8167
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.6529
     },
     {
-      "productId": "prod_015",
-      "similarityScore": 0.7678
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_035",
-      "similarityScore": 0.5178
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_040",
-      "similarityScore": 0.5178
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_050",
-      "similarityScore": 0.5178
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_020",
-      "similarityScore": 0.5178
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_025",
-      "similarityScore": 0.5178
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_030",
-      "similarityScore": 0.5178
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_045",
-      "similarityScore": 0.5178
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_003",
-      "similarityScore": 0.3167
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_006",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.2678
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.4
     }
   ],
-  "prod_011": [
+  "644c82ee-b45e-48ed-bb83-b3439a39d342": [
     {
-      "productId": "prod_001",
-      "similarityScore": 0.8167
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_006",
-      "similarityScore": 0.8167
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_016",
-      "similarityScore": 0.7678
+      "productId": "129a3012-963b-4416-b5b3-f51840a9d6f3",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_036",
-      "similarityScore": 0.5178
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_026",
-      "similarityScore": 0.5178
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_021",
-      "similarityScore": 0.5178
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_031",
-      "similarityScore": 0.5178
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_046",
-      "similarityScore": 0.5178
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_041",
-      "similarityScore": 0.5178
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_009",
-      "similarityScore": 0.3167
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_008",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.2678
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.4
     }
   ],
-  "prod_012": [
+  "129a3012-963b-4416-b5b3-f51840a9d6f3": [
     {
-      "productId": "prod_002",
-      "similarityScore": 0.8167
+      "productId": "9bd28b3b-9171-4247-b256-a433d4701df5",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_007",
-      "similarityScore": 0.8167
+      "productId": "dce69e42-caa5-400f-a48c-43962bddbb75",
+      "similarityScore": 0.6
     },
     {
-      "productId": "prod_017",
-      "similarityScore": 0.7678
+      "productId": "644c82ee-b45e-48ed-bb83-b3439a39d342",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_037",
-      "similarityScore": 0.5178
+      "productId": "2e54e1eb-3f0e-44f2-b3e5-b620217055fe",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_027",
-      "similarityScore": 0.5178
+      "productId": "9c57e095-013f-49ff-81e7-5104770c326d",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_022",
-      "similarityScore": 0.5178
+      "productId": "50055e93-a2a9-4eac-a55b-616f430f259b",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_032",
-      "similarityScore": 0.5178
+      "productId": "55a0a76e-862c-46b3-ab28-0496e3bc17c2",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_047",
-      "similarityScore": 0.5178
+      "productId": "d64def49-7fcd-4639-b728-297b465cd80a",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_042",
-      "similarityScore": 0.5178
+      "productId": "55edd2ab-35cc-4112-b6bc-385452b56608",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_003",
-      "similarityScore": 0.3167
+      "productId": "b7eb1939-c271-4bf4-b2f5-0ce2b185c814",
+      "similarityScore": 0.4
     },
     {
-      "productId": "prod_009",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_013": [
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_023",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_028",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_014": [
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_024",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_029",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_017",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_013",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_015": [
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_025",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_030",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_013",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_016": [
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_036",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_026",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_021",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_031",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_013",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_017": [
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_027",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_022",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_032",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_018": [
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.8167
-    },
-    {
-      "productId": "prod_013",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_023",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_028",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.3167
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_019": [
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_024",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_029",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_020": [
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_025",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_030",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_021": [
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_036",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_031",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_026",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_022": [
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_032",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_027",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_017",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_023": [
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_028",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_013",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_024": [
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_029",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_025": [
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_030",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_026": [
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_036",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_031",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_021",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_027": [
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_032",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_022",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_017",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_028": [
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_023",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_013",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_029": [
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_024",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_030": [
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_025",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_031": [
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_036",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_026",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_021",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_032": [
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_027",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_022",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_017",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_033": [
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_028",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_023",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_013",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_034": [
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_024",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_029",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_035": [
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_025",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_030",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_036": [
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_026",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_021",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_031",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_037": [
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_027",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_022",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_032",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_017",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_038": [
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_028",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_023",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_013",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_039": [
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_024",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_029",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_040": [
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_025",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_030",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_041": [
-    {
-      "productId": "prod_036",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_026",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_021",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_031",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_042": [
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_027",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_022",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_032",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_017",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_036",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_043": [
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_028",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_023",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_013",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_044": [
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_024",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_029",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_045": [
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_025",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_030",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_046": [
-    {
-      "productId": "prod_036",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_026",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_021",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_031",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_001",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_006",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_016",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_011",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_047": [
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_027",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_022",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_032",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_002",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_007",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_012",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_017",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_036",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_048": [
-    {
-      "productId": "prod_038",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_028",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_023",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_008",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_003",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_018",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_013",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_049": [
-    {
-      "productId": "prod_039",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_034",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_024",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_029",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_009",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_004",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_014",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_050",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
-    }
-  ],
-  "prod_050": [
-    {
-      "productId": "prod_040",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_045",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_035",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_020",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_025",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_030",
-      "similarityScore": 0.7678
-    },
-    {
-      "productId": "prod_005",
-      "similarityScore": 0.5667
-    },
-    {
-      "productId": "prod_015",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_010",
-      "similarityScore": 0.5178
-    },
-    {
-      "productId": "prod_049",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_037",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_042",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_041",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_048",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_044",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_043",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_047",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_046",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_019",
-      "similarityScore": 0.2678
-    },
-    {
-      "productId": "prod_033",
-      "similarityScore": 0.2678
+      "productId": "852f6809-377a-4c39-81f9-921f1eacd7e0",
+      "similarityScore": 0.4
     }
   ]
 }

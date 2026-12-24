@@ -17,6 +17,8 @@ import {
 import { config } from '../../config';
 import { hashClientIp, resolveClientIp } from '../../utils/client-ip.util';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
+import { eventCollectorService } from '../recommendations/services/event-collector.service';
+import { RecommendationEventType } from '../recommendations/types/recommendation.types';
 
 const router = Router();
 
@@ -114,6 +116,23 @@ router.get('/', searchLimiter, optionalAuth, async (req: Request, res: Response,
       userId: req.user?.userId,
       locale,
     });
+
+    const trimmedQuery = q ? String(q).trim() : '';
+    if (trimmedQuery.length >= 2) {
+      const sessionId =
+        (req.headers['x-session-id'] as string) ||
+        (req.user?.userId ? `user_${req.user.userId}` : 'anonymous_search');
+      eventCollectorService
+        .recordServerEvent({
+          userId: req.user?.userId,
+          sessionId,
+          eventType: RecommendationEventType.SEARCH,
+          searchQuery: trimmedQuery,
+          categoryId: categoryId ? String(categoryId).trim() : undefined,
+          metadata: { resultCount: result.total, source: 'search_api' },
+        })
+        .catch(() => {});
+    }
 
     ResponseUtil.paginated(
       res,

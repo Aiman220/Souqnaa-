@@ -2,6 +2,8 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { authenticate } from '../../middleware/auth.middleware';
 import { ResponseUtil } from '../../utils/response.util';
 import { WishlistService } from './wishlist.service';
+import { eventCollectorService } from '../recommendations/services/event-collector.service';
+import { RecommendationEventType } from '../recommendations/types/recommendation.types';
 
 const router = Router();
 router.use(authenticate);
@@ -126,6 +128,18 @@ router.post('/toggle', async (req: Request, res: Response, next: NextFunction) =
       variantId: variantId ? String(variantId) : null,
     });
 
+    eventCollectorService
+      .recordServerEvent({
+        userId: req.user!.userId,
+        sessionId: (req.headers['x-session-id'] as string) || `user_${req.user!.userId}`,
+        eventType: result.wishlisted
+          ? RecommendationEventType.ADD_TO_WISHLIST
+          : RecommendationEventType.REMOVE_FROM_WISHLIST,
+        productId: String(productId),
+        metadata: { source: 'wishlist_api' },
+      })
+      .catch(() => {});
+
     ResponseUtil.success(
       res,
       result,
@@ -170,6 +184,16 @@ router.post('/items', async (req: Request, res: Response, next: NextFunction) =>
       variantId,
       alertPreferences,
     });
+
+    eventCollectorService
+      .recordServerEvent({
+        userId: req.user!.userId,
+        sessionId: (req.headers['x-session-id'] as string) || `user_${req.user!.userId}`,
+        eventType: RecommendationEventType.ADD_TO_WISHLIST,
+        productId,
+        metadata: { source: 'wishlist_api' },
+      })
+      .catch(() => {});
 
     ResponseUtil.created(res, item, 'تمت إضافة المنتج إلى المفضلة بنجاح ❤️');
   } catch (error) {
@@ -241,6 +265,16 @@ router.post('/:productId', async (req: Request, res: Response, next: NextFunctio
       variantId,
       alertPreferences,
     });
+
+    eventCollectorService
+      .recordServerEvent({
+        userId: req.user!.userId,
+        sessionId: (req.headers['x-session-id'] as string) || `user_${req.user!.userId}`,
+        eventType: RecommendationEventType.ADD_TO_WISHLIST,
+        productId,
+        metadata: { source: 'wishlist_api' },
+      })
+      .catch(() => {});
 
     ResponseUtil.created(res, item, 'تمت إضافة المنتج إلى المفضلة بنجاح ❤️');
   } catch (error) {

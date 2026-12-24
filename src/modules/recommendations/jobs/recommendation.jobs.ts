@@ -132,6 +132,6 @@ export class RecommendationJobs {
    * Triggers offline model training pipeline.
    */
   static async triggerLightFmTraining(): Promise<boolean> {
-    return await pythonBridgeService.runOfflineTrainingScript('train_lightfm.py');
+    return await pythonBridgeService.runOfflineTrainingScript('train_and_promote.py');
   }
 }

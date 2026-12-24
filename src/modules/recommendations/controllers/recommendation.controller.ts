@@ -241,6 +241,43 @@ export class RecommendationController {
       });
     }
   }
+
+  /**
+   * POST /recommendations/impressions
+   * Records recommendation impressions separately in AnalyticsEvent.
+   */
+  async trackImpressions(req: Request, res: Response): Promise<void> {
+    try {
+      const userId = (req as any).user?.userId || (req as any).user?.id || undefined;
+      const body = req.body || {};
+      const sessionId =
+        (req.headers['x-session-id'] as string) ||
+        (typeof body.sessionId === 'string' ? body.sessionId : '') ||
+        (userId ? `user_${userId}` : 'anonymous_session');
+      const productIds = Array.isArray(body.productIds) ? body.productIds : [];
+
+      const result = await eventCollectorService.recordImpressions({
+        userId,
+        sessionId,
+        sectionType: typeof body.sectionType === 'string' ? body.sectionType : undefined,
+        sectionId: typeof body.sectionId === 'string' ? body.sectionId : undefined,
+        algorithm: typeof body.algorithm === 'string' ? body.algorithm : undefined,
+        productIds,
+      });
+
+      res.status(202).json({
+        success: true,
+        data: result,
+      });
+    } catch (err: any) {
+      console.error('[RecommendationController] trackImpressions error:', err);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to record recommendation impressions',
+        error: err.message,
+      });
+    }
+  }
 }
 
 export const recommendationController = new RecommendationController();

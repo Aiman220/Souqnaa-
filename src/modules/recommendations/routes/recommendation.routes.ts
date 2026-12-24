@@ -25,3 +25,8 @@ recommendationRoutes.get('/users/me', authenticate, (req, res) =>
 recommendationRoutes.post('/events', optionalAuth, (req, res) =>
   recommendationController.trackEvents(req, res)
 );
+
+// POST /recommendations/impressions
+recommendationRoutes.post('/impressions', optionalAuth, (req, res) =>
+  recommendationController.trackImpressions(req, res)
+);

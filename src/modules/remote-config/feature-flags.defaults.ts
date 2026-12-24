@@ -1121,7 +1121,7 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlagSeedDefinition[] = [
     descriptionEn: 'Display personalized product recommendations, similar items, and bundle suggestions',
     isSensitive: false,
     rolloutPercentage: 100,
-    platforms: ['android', 'ios', 'web'],
+    platforms: ['android', 'ios', 'web', 'windows'],
     dependencies: [],
   },
   {

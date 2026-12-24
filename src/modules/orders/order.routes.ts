@@ -28,6 +28,8 @@ import { supportedAreasService } from '../locations/supported-areas.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
 import { deliverySlotService } from '../../services/delivery/delivery-slot.service';
 import { flashSaleService } from '../flash-sales/flash-sale.service';
+import { eventCollectorService } from '../recommendations/services/event-collector.service';
+import { RecommendationEventType } from '../recommendations/types/recommendation.types';
 import { campaignPricingService, ActiveCampaignItemOffer } from '../promotions/services/campaign-pricing.service';
 import { VoucherCalculationService } from '../vouchers/services/voucher-calculation.service';
 import { VoucherRedemptionService } from '../vouchers/services/voucher-redemption.service';
@@ -2174,6 +2176,30 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       CartAbandonmentJob.onCheckoutCompleted(req.user!.userId, newOrder.id).catch(console.error);
     }
 
+    // Record authoritative PURCHASE events for every distinct product in the order (non-blocking)
+    prisma.orderItem
+      .findMany({
+        where: { sellerOrder: { orderId: newOrder.id } },
+        select: { productId: true },
+        distinct: ['productId'],
+      })
+      .then((items) => {
+        if (items.length === 0) return;
+        const sessionId =
+          (req.headers['x-session-id'] as string) || `user_${req.user!.userId}`;
+        return eventCollectorService.ingestBatch(
+          items.map((it) => ({
+            userId: req.user!.userId,
+            sessionId,
+            eventType: RecommendationEventType.PURCHASE,
+            productId: it.productId,
+            orderId: newOrder.id,
+            metadata: { source: 'order_create' },
+          }))
+        );
+      })
+      .catch(() => {});
+
     // Auto-fulfill digital items if order is already paid (e.g. SOUQNApay instant debit)
     const isWalletPayment = mappedPaymentMethod === PaymentMethodType.WALLET;
     if (isWalletPayment && hasDigitalItems) {
@@ -4086,6 +4112,26 @@ router.post(['/:id/confirm-delivery', '/:id/confirm-received', '/:id/received'],
         note: 'تم تأكيد استلام الشحنة من قبل العميل بنجاح',
       });
 
+      const deliveredItems = Array.from(
+        new Set(targetSellerOrder.items.map((it) => it.productId).filter(Boolean))
+      );
+      if (deliveredItems.length > 0) {
+        const sessionId =
+          (req.headers['x-session-id'] as string) || `user_${req.user!.userId}`;
+        eventCollectorService
+          .ingestBatch(
+            deliveredItems.map((pid) => ({
+              userId: req.user!.userId,
+              sessionId,
+              eventType: RecommendationEventType.ORDER_COMPLETED,
+              productId: pid,
+              orderId: targetSellerOrder.orderId,
+              metadata: { source: 'confirm_delivery', sellerOrderId: targetSellerOrder.id },
+            }))
+          )
+          .catch(() => {});
+      }
+
       const fullOrder = await prisma.order.findUnique({
         where: { id: targetSellerOrder.orderId },
         include: {
@@ -4161,6 +4207,26 @@ router.post(['/:id/confirm-delivery', '/:id/confirm-received', '/:id/received'],
         changedByRole: 'CUSTOMER',
         note: 'تم تأكيد استلام الشحنة من قبل العميل بنجاح',
       });
+    }
+
+    const completedProductIds = Array.from(
+      new Set(shippedSubOrders.flatMap((so) => so.items.map((it) => it.productId)).filter(Boolean))
+    );
+    if (completedProductIds.length > 0) {
+      const sessionId =
+        (req.headers['x-session-id'] as string) || `user_${req.user!.userId}`;
+      eventCollectorService
+        .ingestBatch(
+          completedProductIds.map((pid) => ({
+            userId: req.user!.userId,
+            sessionId,
+            eventType: RecommendationEventType.ORDER_COMPLETED,
+            productId: pid,
+            orderId: order.id,
+            metadata: { source: 'confirm_delivery' },
+          }))
+        )
+        .catch(() => {});
     }
 
     const fullUpdatedOrder = await prisma.order.findUnique({

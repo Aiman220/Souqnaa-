@@ -1,27 +1,43 @@
 """
 SOUQNAA — Recommendation Engine
 FastAPI Microservice for Low-Latency Hybrid Machine Learning Inference
+
+Production features:
+- Constant-time X-Internal-Token authentication on inference/admin endpoints
+- Fail-closed token requirement in production
+- Safe unpickler mapping SouqnaHybridRecommender -> train_lightfm.SouqnaHybridRecommender
+- Refuses to serve synthetic dev artifacts in production
+- Optional non-blocking boot & periodic background retraining against PostgreSQL
+  (so Render free/ephemeral disks stay fresh without needing a separate paid Cron/Disk)
 """
 
-import os
-import sys
+import hmac
 import json
+import os
 import pickle
 import subprocess
+import sys
+import threading
+import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-# Add training directory to import path so pickled SouqnaHybridRecommender class is found
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+ML_ROOT_DIR = os.path.abspath(os.path.join(CURRENT_DIR, '..'))
 TRAINING_DIR = os.path.abspath(os.path.join(CURRENT_DIR, '../training'))
 MODELS_DIR = os.path.abspath(os.path.join(CURRENT_DIR, '../models'))
+
+# Load local .env files if present without overriding platform-injected env vars (e.g. Render)
+load_dotenv(os.path.join(ML_ROOT_DIR, '.env'), override=False)
+load_dotenv(os.path.join(ML_ROOT_DIR, '../.env'), override=False)
 if TRAINING_DIR not in sys.path:
     sys.path.insert(0, TRAINING_DIR)
 
-import train_lightfm  # Ensures SouqnaHybridRecommender is registered for pickle unpickling
+import train_lightfm  # noqa: F401,E402
 
-from schemas import (
+from schemas import (  # noqa: E402
     UserRecommendationRequest,
     UserRecommendationResponse,
     TrainingTriggerRequest,
@@ -29,68 +45,232 @@ from schemas import (
     ProductScore,
 )
 
+ALLOWED_TRAINING_SCRIPTS = {
+    "build_dataset.py",
+    "build_features.py",
+    "train_lightfm.py",
+    "train_collaborative.py",
+    "train_similarity.py",
+    "evaluate.py",
+    "export_model.py",
+    "train_and_promote.py",
+}
+
 model_instance = None
 model_metadata = {}
+model_lock = threading.Lock()
+training_state = {
+    "running": False,
+    "lastRunAt": None,
+    "lastStatus": "idle",
+    "lastPromoted": False,
+}
+_stop_scheduler = threading.Event()
+
+
+def _is_production() -> bool:
+    return os.getenv("ENV", os.getenv("NODE_ENV", "development")).lower() == "production"
+
+
+def verify_internal_token(x_internal_token: str | None = Header(default=None)):
+    expected = os.getenv("REC_ML_INTERNAL_TOKEN", "").strip()
+    if not expected:
+        if _is_production():
+            raise HTTPException(
+                status_code=503,
+                detail="REC_ML_INTERNAL_TOKEN is not configured on ML service",
+            )
+        return
+    if not x_internal_token or not hmac.compare_digest(x_internal_token, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized internal request")
+
 
 def load_active_model():
     global model_instance, model_metadata
     meta_path = os.path.join(MODELS_DIR, 'metadata.json')
+    loaded_meta = {}
     if os.path.exists(meta_path):
-        with open(meta_path, 'r', encoding='utf-8') as f:
-            model_metadata = json.load(f)
+        try:
+            with open(meta_path, 'r', encoding='utf-8') as f:
+                loaded_meta = json.load(f)
+        except Exception as e:
+            print(f"[FastAPI] Warning reading metadata.json ({e}).")
+            loaded_meta = {}
 
-    version = model_metadata.get('modelVersion', 'model_v1')
+    version = loaded_meta.get('modelVersion', 'model_v1')
+    if not version or '/' in version or '\\' in version or '..' in version:
+        with model_lock:
+            model_instance = None
+            model_metadata = loaded_meta
+        return
+
+    if _is_production() and loaded_meta.get("dataSource") == "synthetic":
+        print("[FastAPI] Refusing to load synthetic model artifact in production.")
+        with model_lock:
+            model_instance = None
+            model_metadata = loaded_meta
+        return
+
+    # In production, only serve a model that passed holdout promotion (unless explicitly allowed)
+    eval_path = os.path.join(MODELS_DIR, 'evaluation_metrics.json')
+    allow_below = os.getenv("REC_ML_ALLOW_BELOW_BASELINE", "").lower() == "true"
+    if _is_production() and not allow_below and os.path.exists(eval_path):
+        try:
+            with open(eval_path, 'r', encoding='utf-8') as f:
+                eval_report = json.load(f)
+            if (
+                eval_report.get("status") != "EVALUATED_HOLDOUT"
+                or not eval_report.get("beatsPopularityNDCG10", False)
+            ):
+                print(
+                    "[FastAPI] Model did not beat popularity baseline; keeping rule-based fallback active."
+                )
+                with model_lock:
+                    model_instance = None
+                    model_metadata = loaded_meta
+                return
+        except Exception:
+            pass
+
     model_path = os.path.join(MODELS_DIR, f"{version}.pkl")
-
+    loaded_instance = None
     if os.path.exists(model_path):
         try:
+            class _SafeRecommenderUnpickler(pickle.Unpickler):
+                def find_class(self, module, name):
+                    if name == 'SouqnaHybridRecommender':
+                        return train_lightfm.SouqnaHybridRecommender
+                    return super().find_class(module, name)
+
             with open(model_path, 'rb') as f:
-                model_instance = pickle.load(f)
+                loaded_instance = _SafeRecommenderUnpickler(f).load()
             print(f"[FastAPI] Loaded active recommendation model: {version}")
         except Exception as e:
-            print(f"[FastAPI] Warning loading model ({e}). Rebuilding...")
-            model_instance = None
+            print(f"[FastAPI] Warning loading model ({e}). Serving empty fallback.")
+            loaded_instance = None
     else:
-        print("[FastAPI] No model artifact found on boot. Model will train on trigger.")
+        print("[FastAPI] No model artifact found on boot. Serving empty fallback.")
+
+    with model_lock:
+        model_instance = loaded_instance
+        model_metadata = loaded_meta
+
+
+def _run_background_retrain():
+    if training_state["running"]:
+        return
+    if not (os.getenv("REC_DATABASE_URL") or os.getenv("DATABASE_URL")):
+        print("[FastAPI] No DATABASE_URL configured; skipping background retrain.")
+        return
+
+    training_state["running"] = True
+    try:
+        from train_and_promote import run_pipeline
+        result = run_pipeline(model_version="model_v1", epochs=25, notify_reload=False)
+        training_state["lastRunAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        training_state["lastStatus"] = result.get("status", "UNKNOWN")
+        training_state["lastPromoted"] = bool(result.get("promoted", False))
+        load_active_model()
+    except Exception as e:
+        training_state["lastRunAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        training_state["lastStatus"] = f"ERROR: {str(e)[:120]}"
+        training_state["lastPromoted"] = False
+        print(f"[FastAPI] Background retrain error: {e}")
+    finally:
+        training_state["running"] = False
+
+
+def _scheduler_loop():
+    train_on_boot = os.getenv("REC_ML_TRAIN_ON_BOOT", "false").lower() == "true"
+    interval_hours = float(os.getenv("REC_ML_RETRAIN_INTERVAL_HOURS", "24") or "24")
+
+    if train_on_boot and not _stop_scheduler.is_set():
+        # Small delay so Render /health probe finishes first
+        if not _stop_scheduler.wait(5):
+            _run_background_retrain()
+
+    if interval_hours <= 0:
+        return
+
+    interval_seconds = max(300.0, interval_hours * 3600.0)
+    while not _stop_scheduler.wait(interval_seconds):
+        _run_background_retrain()
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _stop_scheduler.clear()
     load_active_model()
+    if (
+        os.getenv("REC_ML_TRAIN_ON_BOOT", "false").lower() == "true"
+        or float(os.getenv("REC_ML_RETRAIN_INTERVAL_HOURS", "0") or "0") > 0
+    ):
+        t = threading.Thread(target=_scheduler_loop, daemon=True)
+        t.start()
     yield
+    _stop_scheduler.set()
+
 
 app = FastAPI(
     title="SOUQNAA Recommendation Engine API",
-    description="High-performance open-source LightFM & Hybrid WARP recommendation inference service",
-    version="1.0.0",
+    description="Self-hosted Hybrid WARP recommendation inference service",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
+allowed_origins = [
+    o.strip()
+    for o in os.getenv("REC_ML_ALLOWED_ORIGINS", "http://localhost:4000,http://127.0.0.1:4000").split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "Authorization", "X-Internal-Token"],
 )
+
 
 @app.get("/health")
 async def health_check():
+    with model_lock:
+        loaded = model_instance is not None
+        version = model_metadata.get("modelVersion", "none")
+        algo = model_metadata.get("algorithm", "none")
+        source = model_metadata.get("dataSource", "unknown")
     return {
         "status": "healthy",
         "service": "souqnaa-ml-recommendations",
-        "modelLoaded": model_instance is not None,
-        "modelVersion": model_metadata.get("modelVersion", "none"),
-        "algorithm": model_metadata.get("algorithm", "none"),
+        "modelLoaded": loaded,
+        "modelVersion": version,
+        "algorithm": algo,
+        "dataSource": source,
+        "trainingRunning": training_state["running"],
+        "lastTrainingStatus": training_state["lastStatus"],
     }
 
-@app.post("/recommendations/user", response_model=UserRecommendationResponse)
-async def recommend_for_user(req: UserRecommendationRequest):
-    global model_instance
-    if model_instance is None:
-        load_active_model()
 
-    if model_instance is None:
-        # Fallback to empty list so Node.js rule-based engine automatically kicks in
+@app.post("/models/reload", dependencies=[Depends(verify_internal_token)])
+async def reload_model():
+    load_active_model()
+    with model_lock:
+        return {
+            "success": True,
+            "modelLoaded": model_instance is not None,
+            "modelVersion": model_metadata.get("modelVersion", "none"),
+            "dataSource": model_metadata.get("dataSource", "unknown"),
+        }
+
+
+@app.post("/recommendations/user", response_model=UserRecommendationResponse, dependencies=[Depends(verify_internal_token)])
+async def recommend_for_user(req: UserRecommendationRequest):
+    with model_lock:
+        active = model_instance
+        version = model_metadata.get("modelVersion", "model_v1")
+
+    if active is None:
         return UserRecommendationResponse(
             userId=req.userId,
             modelVersion="rule_fallback",
@@ -98,34 +278,50 @@ async def recommend_for_user(req: UserRecommendationRequest):
         )
 
     try:
-        raw_recs = model_instance.predict(req.userId)
+        raw_recs = active.predict(req.userId)
+        limit = max(1, min(100, int(req.limit or 20)))
         clamped = [
-            ProductScore(productId=pid, score=round(float(score), 4))
-            for pid, score in raw_recs[: req.limit or 20]
+            ProductScore(productId=str(pid), score=round(float(score), 4))
+            for pid, score in raw_recs[:limit]
         ]
         return UserRecommendationResponse(
             userId=req.userId,
-            modelVersion=model_metadata.get("modelVersion", "model_v1"),
+            modelVersion=version,
             recommendations=clamped,
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Inference error: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Recommendation inference failed")
 
-@app.post("/training/trigger", response_model=TrainingTriggerResponse)
+
+@app.post("/training/trigger", response_model=TrainingTriggerResponse, dependencies=[Depends(verify_internal_token)])
 async def trigger_training(req: TrainingTriggerRequest):
-    script_path = os.path.join(TRAINING_DIR, req.pipelineName or "export_model.py")
+    pipeline_name = os.path.basename(req.pipelineName or "train_and_promote.py")
+    if pipeline_name not in ALLOWED_TRAINING_SCRIPTS:
+        raise HTTPException(status_code=400, detail="Unsupported training script name")
+
+    if pipeline_name == "train_and_promote.py":
+        if training_state["running"]:
+            return TrainingTriggerResponse(success=True, message="Training is already running")
+        t = threading.Thread(target=_run_background_retrain, daemon=True)
+        t.start()
+        return TrainingTriggerResponse(success=True, message="Launched gated training pipeline")
+
+    script_path = os.path.join(TRAINING_DIR, pipeline_name)
     if not os.path.exists(script_path):
-        raise HTTPException(status_code=400, detail=f"Script not found: {req.pipelineName}")
+        raise HTTPException(status_code=404, detail="Training script not found")
 
     try:
         subprocess.Popen([sys.executable, script_path], cwd=TRAINING_DIR)
         return TrainingTriggerResponse(
             success=True,
-            message=f"Launched offline training script: {req.pipelineName}",
+            message=f"Launched offline training script: {pipeline_name}",
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to start training: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to launch training script")
+
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="127.0.0.1", port=8008, reload=False)
+    host = os.getenv("REC_ML_HOST", "0.0.0.0" if _is_production() else "127.0.0.1")
+    port = int(os.getenv("PORT", os.getenv("REC_ML_PORT", "8008")))
+    uvicorn.run("main:app", host=host, port=port, reload=False)

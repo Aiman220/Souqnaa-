@@ -12,12 +12,16 @@ export class AdminRecommendationController {
     try {
       const [
         totalEvents,
+        totalImpressions,
         activeModels,
         recentMetrics,
         topEvents,
         totalProfiles,
       ] = await Promise.all([
         prisma.recommendationEvent.count(),
+        prisma.analyticsEvent.count({
+          where: { eventType: 'RECOMMENDATION_IMPRESSION' },
+        }),
         prisma.recommendationModel.findMany({
           orderBy: { trainedAt: 'desc' },
           take: 5,
@@ -39,10 +43,10 @@ export class AdminRecommendationController {
 
       // Calculate real event-derived baseline rates when no aggregated daily metric exists yet
       const clicksCount = topEvents.find((t) => t.eventType === 'PRODUCT_CLICK')?._count.id || 0;
-      const viewsCount = topEvents.find((t) => t.eventType === 'PRODUCT_VIEW')?._count.id || 0;
       const purchasesCount = topEvents.find((t) => t.eventType === 'PURCHASE' || t.eventType === 'ORDER_COMPLETED')?._count.id || 0;
 
-      const ctr = latestMetric?.ctr ?? (viewsCount > 0 ? Number(((clicksCount / viewsCount) * 100).toFixed(2)) : 0.0);
+      // Only compute CTR against real RECOMMENDATION_IMPRESSION rows (never conflate PRODUCT_VIEW with impressions).
+      const ctr = latestMetric?.ctr ?? (totalImpressions > 0 ? Number(((clicksCount / totalImpressions) * 100).toFixed(2)) : 0.0);
       const conversionRate = latestMetric?.conversionRate ?? (clicksCount > 0 ? Number(((purchasesCount / clicksCount) * 100).toFixed(2)) : 0.0);
       const coverage = latestMetric?.coverage ?? 100.0;
       const coldStartPercentage = latestMetric?.coldStartPercentage ?? (totalProfiles > 0 ? 0.0 : 100.0);
@@ -52,6 +56,7 @@ export class AdminRecommendationController {
         success: true,
         data: {
           totalEvents,
+          totalImpressions,
           totalProfiles,
           activeModelVersion: activeModel?.modelVersion || 'hybrid_ranker_v2',
           lastTrainedAt: activeModel?.trainedAt || new Date(),

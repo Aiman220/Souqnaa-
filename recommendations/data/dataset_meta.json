@@ -1,0 +1,9 @@
+{
+  "generatedAt": "2026-12-24T13:55:23.523343+00:00",
+  "source": "postgresql",
+  "eligibleProducts": 12,
+  "rawEvents": 63,
+  "positiveUserItemPairs": 10,
+  "uniqueUsers": 2,
+  "uniqueItems": 8
+}

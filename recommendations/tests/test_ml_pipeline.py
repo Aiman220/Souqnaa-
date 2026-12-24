@@ -30,7 +30,10 @@ from training.evaluate import (
     recall_at_k,
     average_precision_at_k,
     ndcg_at_k,
+    leak_free_split,
 )
+from training.build_dataset import parse_database_url, is_synthetic_product_list
+from training.build_features import _compute_price_tiers
 
 
 class TestMLPipeline(unittest.TestCase):
@@ -159,6 +162,67 @@ class TestMLPipeline(unittest.TestCase):
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+
+    def test_parse_database_url_preserves_ssl_and_extracts_schema(self):
+        """Ensure Prisma schema param is extracted safely and sslmode is preserved."""
+        clean_url, schema = parse_database_url(
+            "postgresql://user:pass@db.example.com:5432/appdb?schema=public&sslmode=require&connection_limit=10&pool_timeout=20"
+        )
+        self.assertEqual(schema, "public")
+        self.assertIn("sslmode=require", clean_url)
+        self.assertNotIn("schema=", clean_url)
+        self.assertNotIn("connection_limit=", clean_url)
+        self.assertNotIn("pool_timeout=", clean_url)
+
+        _, default_schema = parse_database_url("postgresql://user:pass@localhost:5432/appdb")
+        self.assertEqual(default_schema, "public")
+
+        with self.assertRaises(ValueError):
+            parse_database_url("postgresql://user:pass@localhost/db?schema=public;DROP TABLE User")
+
+    def test_is_synthetic_product_list_guard(self):
+        """Synthetic prod_001 IDs must be rejected; real UUIDs must pass."""
+        self.assertTrue(is_synthetic_product_list([{'id': 'prod_001'}, {'id': 'prod_002'}]))
+        self.assertFalse(is_synthetic_product_list([
+            {'id': '129a3012-963b-4416-b5b3-f51840a9d6f3'},
+            {'id': '2e54e1eb-3f0e-44f2-b3e5-b620217055fe'},
+        ]))
+
+    def test_yer_price_tiers_handle_decimal_strings(self):
+        """Price tiers must handle Decimal strings and large YER amounts without crashing."""
+        prices = pd.Series(['0', '15000.00', '45000.50', '120000', '500000'])
+        tiers = _compute_price_tiers(prices)
+        self.assertEqual(len(tiers), 5)
+        self.assertFalse(tiers.isna().any())
+
+    def test_reversed_feature_product_alignment(self):
+        """Model must align item_features strictly by feature_product_ids, not interaction order."""
+        reversed_ids = list(reversed(self.product_ids))
+        model = SouqnaHybridRecommender(no_components=8, learning_rate=0.03)
+        model.fit(
+            self.df_interactions,
+            self.item_features,
+            epochs=2,
+            feature_product_ids=reversed_ids,
+        )
+        self.assertEqual(model.product_to_feature_row[reversed_ids[0]], 0)
+        self.assertEqual(model.product_to_feature_row[reversed_ids[-1]], len(reversed_ids) - 1)
+        # Cold-start item prediction returns finite scores
+        cold_recs = model.predict("brand_new_user", self.product_ids[:5])
+        self.assertEqual(len(cold_recs), 5)
+        for _, score in cold_recs:
+            self.assertTrue(np.isfinite(score))
+
+    def test_leak_free_holdout_split_disjoint_pairs(self):
+        """Train and test splits must never share the same (user_id, product_id) pair."""
+        df_ts = self.df_interactions.copy()
+        df_ts['timestamp'] = pd.date_range('2026-12-01', periods=len(df_ts), freq='h', tz='UTC').astype(str)
+        train_df, test_df = leak_free_split(df_ts, holdout_ratio=0.2)
+        train_pairs = set(zip(train_df['user_id'], train_df['product_id']))
+        test_pairs = set(zip(test_df['user_id'], test_df['product_id']))
+        self.assertGreater(len(train_pairs), 0)
+        self.assertGreater(len(test_pairs), 0)
+        self.assertEqual(len(train_pairs & test_pairs), 0)
 
 
 if __name__ == '__main__':
