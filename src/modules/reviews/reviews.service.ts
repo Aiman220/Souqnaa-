@@ -353,6 +353,7 @@ export async function invalidateReviewCache(productId: string): Promise<void> {
     await Promise.all([
       redisService.delMany(`reviews:summary:${productId}`, `recommendations:product_page:${productId}`),
       redisService.bumpCacheVersion(`reviews:list:${productId}`),
+      redisService.bumpCacheVersion('recommendations'),
     ]);
   } catch (_) {}
 }

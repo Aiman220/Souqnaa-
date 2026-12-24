@@ -251,6 +251,11 @@ export class FeatureStoreService {
       const decay = this.calculateTimeDecay(evt.timestamp, evt.eventType);
       popularityScore += w * decay;
     }
+    // When there are no recent 7d events, fall back to real catalog sales/review counts
+    // (never fabricating scores: stays 0 when soldCount and reviewCount are both 0).
+    if (popularityScore === 0 && ((product.soldCount || 0) > 0 || (product.reviewCount || 0) > 0)) {
+      popularityScore = (product.soldCount || 0) * 2 + (product.reviewCount || 0);
+    }
 
     let trending24hScore = 0;
     for (const evt of recent24hEvents) {

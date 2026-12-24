@@ -76,7 +76,7 @@ export class AppLifecycleService {
         active: true,
         OR: [{ deviceType }, { deviceType: null }],
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
     });
 
     let defaultLatestVersion = '1.80.37';
@@ -403,6 +403,11 @@ export class AppLifecycleService {
         data: {
           latestVersion: release.version,
           latestBuild: release.buildNumber,
+          ...(release.minimumSupported === true && {
+            minimumSupportedVersion: release.version,
+            minimumSupportedBuild: release.buildNumber,
+            forceUpdateEnabled: true,
+          }),
           active: true,
         },
       });
@@ -1409,7 +1414,7 @@ export class AppLifecycleService {
           environment,
           active: true,
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
       });
 
       const storeLink = await prisma.appStoreLink.findFirst({

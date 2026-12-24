@@ -119,7 +119,8 @@ export class ContentSimilarityService {
    * Never pads with unrelated cross-category items.
    */
   async getSimilarProducts(productId: string, limit = 20): Promise<any[]> {
-    const cacheKey = `recommendations:product:similar:${productId}:${limit}:v2`;
+    const recVer = await redisService.getCacheVersion('recommendations');
+    const cacheKey = `recommendations:product:similar:v${recVer}:${productId}:${limit}`;
     const cached = await redisService.getJson<any[]>(cacheKey);
     if (cached && Array.isArray(cached) && cached.length > 0) {
       return cached;

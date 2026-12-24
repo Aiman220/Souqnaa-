@@ -17,6 +17,7 @@ import { recommendationService } from '../recommendations/services/recommendatio
 import { StorefrontInvalidatorService } from '../../services/storefront-invalidator.service';
 import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
 import { RemoteConfigService } from '../remote-config/remote-config.service';
+import { requireFeature } from '../remote-config/remote-config.middleware';
 import { digitalFulfillmentService } from '../../services/digital/digital-fulfillment.service';
 import { UrlSecurityUtil } from '../../utils/url-security.util';
 import { parseNonNegativeMoney, parseExactDecimal } from '../../utils/non-negative-money.util';
@@ -141,7 +142,7 @@ router.get('/', storefrontLimiter, optionalAuth, async (req: Request, res: Respo
       take: limit,
       orderBy: orderByClause,
       include: {
-        store: { select: { id: true, name: true, logo: true, isVerified: true } },
+        store: { select: { id: true, sellerId: true, name: true, logo: true, isVerified: true } },
         category: { select: { id: true, nameAr: true, nameEn: true, slug: true } },
         images: {
           orderBy: { sortOrder: 'asc' },
@@ -210,7 +211,7 @@ router.get('/featured', async (req: Request, res: Response, next: NextFunction) 
       where,
       take: 12,
       include: {
-        store: { select: { id: true, name: true, logo: true, isVerified: true } },
+        store: { select: { id: true, sellerId: true, name: true, logo: true, isVerified: true } },
         images: { where: { isPrimary: true } },
         inventory: { select: { quantity: true } },
       },
@@ -249,7 +250,7 @@ router.get('/best-sellers', async (req: Request, res: Response, next: NextFuncti
       orderBy: { soldCount: 'desc' },
       take: 12,
       include: {
-        store: { select: { id: true, name: true, logo: true, isVerified: true } },
+        store: { select: { id: true, sellerId: true, name: true, logo: true, isVerified: true } },
         images: { where: { isPrimary: true } },
         inventory: { select: { quantity: true } },
       },
@@ -308,10 +309,15 @@ router.get('/suggestions', async (req: Request, res: Response, next: NextFunctio
 });
 
 // GET /api/v1/products/:id/recommendations (§29)
-router.get('/:id/recommendations', optionalAuth, async (req: Request, res: Response) => {
-  const { recommendationController } = await import('../recommendations/controllers/recommendation.controller');
-  return recommendationController.getProductRecommendations(req, res);
-});
+router.get(
+  '/:id/recommendations',
+  requireFeature('recommendations', 'محرك الترشيحات والتوصيات معطل حالياً.'),
+  optionalAuth,
+  async (req: Request, res: Response) => {
+    const { recommendationController } = await import('../recommendations/controllers/recommendation.controller');
+    return recommendationController.getProductRecommendations(req, res);
+  }
+);
 
 // GET /api/v1/products/:id
 router.get('/:id', storefrontLimiter, optionalAuth, async (req: Request, res: Response, next: NextFunction) => {

@@ -93,7 +93,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
                 product: {
                   include: {
                     images: { orderBy: { sortOrder: 'asc' } },
-                    store: { select: { id: true, name: true, logo: true, slug: true, isActive: true } },
+                    store: { select: { id: true, sellerId: true, name: true, logo: true, slug: true, isActive: true } },
                     inventory: { select: { quantity: true, reserved: true } },
                     variants: true,
                   },
@@ -112,7 +112,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
           orderBy: [{ isFeatured: 'desc' }, { createdAt: 'desc' }],
           take: 16,
           include: {
-            store: { select: { id: true, name: true, slug: true, logo: true, isVerified: true, isActive: true } },
+            store: { select: { id: true, sellerId: true, name: true, slug: true, logo: true, isVerified: true, isActive: true } },
             images: { orderBy: { sortOrder: 'asc' } },
             inventory: { select: { quantity: true, reserved: true } },
             variants: true,
@@ -127,7 +127,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
           orderBy: [{ soldCount: 'desc' }, { createdAt: 'desc' }],
           take: 12,
           include: {
-            store: { select: { id: true, name: true, slug: true, logo: true, isVerified: true, isActive: true } },
+            store: { select: { id: true, sellerId: true, name: true, slug: true, logo: true, isVerified: true, isActive: true } },
             images: { orderBy: { sortOrder: 'asc' } },
             inventory: { select: { quantity: true, reserved: true } },
             variants: true,

@@ -11,16 +11,20 @@ export class RecommendationController {
    */
   async getHomeRecommendations(req: Request, res: Response): Promise<void> {
     try {
+      // Derive userId exclusively from verified auth context (never trust query params).
       const userId =
         (req as any).user?.userId ||
         (req as any).user?.id ||
-        (req.query.userId as string);
+        undefined;
       const sessionId =
         (req.headers['x-session-id'] as string) ||
         (req.query.sessionId as string) ||
         'anonymous_session';
 
-      const limit = parseInt((req.query.limit as string) || '10', 10);
+      const parsedLimit = parseInt((req.query.limit as string) || '10', 10);
+      const limit = Number.isFinite(parsedLimit)
+        ? Math.max(1, Math.min(50, parsedLimit))
+        : 10;
       const cursor = (req.query.cursor as string) || undefined;
       const forceRefresh =
         req.query.forceRefresh === 'true' ||
@@ -216,12 +220,12 @@ export class RecommendationController {
         events = [body];
       }
 
-      const userId = (req as any).user?.userId || (req as any).user?.id;
-      if (userId) {
-        events.forEach((e) => {
-          if (!e.userId) e.userId = userId;
-        });
-      }
+      // Always bind events to verified authenticated userId; prevent spoofing another user.
+      const userId = (req as any).user?.userId || (req as any).user?.id || undefined;
+      events = events.map((e) => ({
+        ...e,
+        userId,
+      }));
 
       const result = await eventCollectorService.ingestBatch(events, clientIp);
       res.status(202).json({

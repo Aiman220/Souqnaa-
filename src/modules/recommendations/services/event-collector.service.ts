@@ -20,24 +20,61 @@ export class EventCollectorService {
     let accepted = 0;
     let rejected = 0;
 
-    // Check anti-fraud rate limit per sessionId / IP
+    // Check anti-fraud rate limit per sessionId / IP and dedupe within the same batch
+    const inBatchSeen = new Set<string>();
+    const productMetaCache = new Map<string, { categoryId: string | null; sellerId: string | null } | null>();
+
     for (const evt of clampedBatch) {
-      const isValid = await this.validateAndFilterEvent(evt, clientIp);
+      const isValid = await this.validateAndFilterEvent(evt, clientIp, inBatchSeen);
       if (!isValid) {
         rejected++;
         continue;
       }
 
       try {
-        const timestamp = evt.timestamp ? new Date(evt.timestamp) : new Date();
+        let resolvedCategoryId = evt.categoryId || null;
+        let resolvedSellerId = evt.sellerId || null;
+
+        // Resolve authoritative categoryId/sellerId from the real catalog product so
+        // mismatched IDs (e.g. storeId passed as sellerId) never trigger FK failures
+        // and events from Home/list cards still carry valid affinity signals.
+        if (evt.productId) {
+          let meta = productMetaCache.get(evt.productId);
+          if (meta === undefined) {
+            const prod = await prisma.product.findUnique({
+              where: { id: evt.productId },
+              select: {
+                categoryId: true,
+                store: { select: { sellerId: true } },
+              },
+            });
+            meta = prod
+              ? {
+                  categoryId: prod.categoryId || null,
+                  sellerId: prod.store?.sellerId || null,
+                }
+              : null;
+            productMetaCache.set(evt.productId, meta);
+          }
+
+          if (!meta) {
+            rejected++;
+            continue;
+          }
+          resolvedCategoryId = meta.categoryId;
+          resolvedSellerId = meta.sellerId;
+        }
+
+        const parsedDate = evt.timestamp ? new Date(evt.timestamp) : new Date();
+        const timestamp = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
         await prisma.recommendationEvent.create({
           data: {
             userId: evt.userId || null,
             sessionId: evt.sessionId,
             eventType: evt.eventType,
             productId: evt.productId || null,
-            categoryId: evt.categoryId || null,
-            sellerId: evt.sellerId || null,
+            categoryId: resolvedCategoryId,
+            sellerId: resolvedSellerId,
             searchQuery: evt.searchQuery ? evt.searchQuery.trim().slice(0, 200) : null,
             orderId: evt.orderId || null,
             platform: evt.platform || 'flutter_customer',
@@ -77,13 +114,32 @@ export class EventCollectorService {
    * 2. Rapid repeated click/view filtering (debounce identical product views within 3 seconds)
    * 3. ID sanitization
    */
-  private async validateAndFilterEvent(evt: EventIngestionDto, clientIp?: string): Promise<boolean> {
+  private async validateAndFilterEvent(
+    evt: EventIngestionDto,
+    clientIp?: string,
+    inBatchSeen?: Set<string>
+  ): Promise<boolean> {
     if (!evt.sessionId || typeof evt.sessionId !== 'string' || evt.sessionId.length < 3) {
       return false;
     }
 
     if (!Object.values(RecommendationEventType).includes(evt.eventType)) {
       return false;
+    }
+
+    // Intra-batch deduplication for identical rapid events
+    if (
+      inBatchSeen &&
+      evt.productId &&
+      (evt.eventType === RecommendationEventType.PRODUCT_VIEW ||
+        evt.eventType === RecommendationEventType.PRODUCT_CLICK ||
+        evt.eventType === RecommendationEventType.SEARCH_RESULT_CLICK)
+    ) {
+      const batchKey = `${evt.sessionId}:${evt.productId}:${evt.eventType}`;
+      if (inBatchSeen.has(batchKey)) {
+        return false;
+      }
+      inBatchSeen.add(batchKey);
     }
 
     // Rate-limiting using Redis/In-memory
@@ -97,7 +153,7 @@ export class EventCollectorService {
       return false;
     }
 
-    // Rapid duplicate view debounce: If viewing same product within 3 seconds, ignore duplicate
+    // Rapid duplicate view/click debounce: If same product within 3 seconds, ignore duplicate
     if (evt.productId && (evt.eventType === RecommendationEventType.PRODUCT_VIEW || evt.eventType === RecommendationEventType.PRODUCT_CLICK)) {
       const debounceKey = `debounce:${evt.sessionId}:${evt.productId}:${evt.eventType}`;
       const existing = await redisService.get(debounceKey);

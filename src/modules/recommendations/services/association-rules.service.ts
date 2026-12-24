@@ -116,8 +116,9 @@ export class AssociationRulesService {
     limit = 5,
     options?: { allowFallback?: boolean }
   ): Promise<any[]> {
+    const recVer = await redisService.getCacheVersion('recommendations');
     const allowFallback = options?.allowFallback ?? false;
-    const cacheKey = `recommendations:product:fbt:${productId}:${limit}:${allowFallback ? 'fb' : 'strict'}:v2`;
+    const cacheKey = `recommendations:product:fbt:v${recVer}:${productId}:${limit}:${allowFallback ? 'fb' : 'strict'}`;
     const cached = await redisService.getJson<any[]>(cacheKey);
     if (cached && Array.isArray(cached) && cached.length > 0) {
       return cached;

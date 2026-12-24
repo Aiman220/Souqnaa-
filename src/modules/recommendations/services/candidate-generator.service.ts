@@ -138,8 +138,9 @@ export class CandidateGeneratorService {
       return [];
     }
 
+    const recVer = await redisService.getCacheVersion('recommendations');
     const cityKey = options?.cityId || (options?.serviceableStoreIds ? 'filtered' : 'all');
-    const cacheKey = `recommendations:trending:candidates:${limit}:${cityKey}`;
+    const cacheKey = `recommendations:trending:v${recVer}:candidates:${limit}:${cityKey}`;
     if (!options?.forceRefresh && !options?.serviceableStoreIds) {
       const cached = await redisService.getJson<CandidateProduct[]>(cacheKey);
       if (cached) return cached;
@@ -203,7 +204,9 @@ export class CandidateGeneratorService {
       return [];
     }
 
-    const cacheKey = `recommendations:popular:candidates:${limit}:all`;
+    const recVer = await redisService.getCacheVersion('recommendations');
+    const cityKey = options?.cityId || (options?.serviceableStoreIds ? 'filtered' : 'all');
+    const cacheKey = `recommendations:popular:v${recVer}:candidates:${limit}:${cityKey}`;
     if (!options?.forceRefresh && !options?.serviceableStoreIds) {
       const cached = await redisService.getJson<CandidateProduct[]>(cacheKey);
       if (cached) return cached;

@@ -47,14 +47,17 @@ export class RecommendationService {
         context.sessionId === 'anonymous_session' ||
         context.sessionId === 'customer_session');
 
+    const recVer = await redisService.getCacheVersion('recommendations');
     let cacheKey: string;
     const citySuffix = context.cityId ? `:city:${context.cityId}` : '';
     if (context.userId) {
-      cacheKey = `recommendations:home:user:${context.userId}:v2${citySuffix}`;
+      const userVer = await redisService.getCacheVersion(`rec:u:${context.userId}`);
+      cacheKey = `recommendations:home:v${recVer}:user:${context.userId}:uv${userVer}${citySuffix}`;
     } else if (!isGenericGuest) {
-      cacheKey = `recommendations:home:session:${context.sessionId}:v2${citySuffix}`;
+      const sessionVer = await redisService.getCacheVersion(`rec:s:${context.sessionId}`);
+      cacheKey = `recommendations:home:v${recVer}:session:${context.sessionId}:sv${sessionVer}${citySuffix}`;
     } else {
-      cacheKey = `recommendations:home:public_guest:v2${citySuffix}`;
+      cacheKey = `recommendations:home:v${recVer}:public_guest${citySuffix}`;
     }
 
     const hasPrivateSignals = Boolean(
@@ -320,9 +323,9 @@ export class RecommendationService {
       12,
       seenHomeIds
     );
-    const hasPersonalizedCandidates =
-      diversifiedForYou.some((c) => c.personalizationScore > 0.05) ||
-      Boolean(context.recentViewedIds && context.recentViewedIds.length > 0);
+    const hasPersonalizedCandidates = diversifiedForYou.some(
+      (c) => c.personalizationScore > 0.05
+    );
     const isPersonalized =
       Boolean(
         context.userId ||
@@ -633,8 +636,8 @@ export class RecommendationService {
         sections.push({
           id: 'rec_sec_frequently_bought',
           type: RecommendationType.FREQUENTLY_BOUGHT_TOGETHER,
-          title: 'Frequently Bought Together',
-          titleAr: 'غالباً ما يتم شراؤها معاً',
+          title: hasExactPairs ? 'Frequently Bought Together' : 'Pairs Well With',
+          titleAr: hasExactPairs ? 'غالباً ما يتم شراؤها معاً' : 'منتجات متوافقة ومكملة',
           subtitle: hasExactPairs
             ? `Often paired with "${anchorEn}"`
             : `Complementary items paired with "${anchorEn}"`,
@@ -735,10 +738,11 @@ export class RecommendationService {
     frequentlyBoughtTogether: any[];
     alsoViewed: any[];
   }> {
+    const recVer = await redisService.getCacheVersion('recommendations');
     const cacheKey =
       serviceableStoreIds !== undefined
-        ? `recommendations:product_page:${productId}:v3:city:${cityId || 'all'}`
-        : `recommendations:product_page:${productId}:v3`;
+        ? `recommendations:product_page:v${recVer}:${productId}:city:${cityId || 'all'}`
+        : `recommendations:product_page:v${recVer}:${productId}`;
 
     if (!forceRefresh) {
       const cached = await redisService.getJson<any>(cacheKey);
@@ -945,7 +949,14 @@ export class RecommendationService {
       })
       .slice(0, 10);
 
-    const recentlyViewed = recentlyViewedRaw.filter((p) => isProductAvailable(p, storeIdSet));
+    const recentlyViewedById = new Map(
+      recentlyViewedRaw
+        .filter((p) => isProductAvailable(p, storeIdSet))
+        .map((p) => [p.id, p])
+    );
+    const recentlyViewed = recentProductIds
+      .map((pid) => recentlyViewedById.get(pid))
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
 
     const seenBoughtIds = new Set<string>(purchasedIds);
     const becauseYouBought = fbtBatches
@@ -979,7 +990,10 @@ export class RecommendationService {
   async invalidateProductCache(productId: string): Promise<void> {
     await Promise.allSettled([
       redisService.bumpCacheVersion('recommendations'),
-      redisService.del(`recommendations:product_page:${productId}`),
+      redisService.delMany(
+        `recommendations:product_page:${productId}`,
+        `recommendations:product_page:${productId}:v3`
+      ),
     ]);
   }
 }
