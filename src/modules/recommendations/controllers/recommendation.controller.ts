@@ -4,12 +4,16 @@ import { Request, Response } from 'express';
 import { recommendationService } from '../services/recommendation.service';
 import { eventCollectorService } from '../services/event-collector.service';
 import { RecommendationContext, EventIngestionDto } from '../types/recommendation.types';
+import { backendTelemetry } from '../../../services/telemetry/backend-telemetry.service';
+import { pythonBridgeService } from '../services/python-bridge.service';
+import { recommendationMonitoringService } from '../services/recommendation-monitoring.service';
 
 export class RecommendationController {
   /**
    * GET /recommendations/home
    */
   async getHomeRecommendations(req: Request, res: Response): Promise<void> {
+    const startMs = Date.now();
     try {
       // Derive userId exclusively from verified auth context (never trust query params).
       const userId =
@@ -77,6 +81,41 @@ export class RecommendationController {
       };
 
       const sections = await recommendationService.getHomeSections(context);
+      const hasMl = sections.some((s) =>
+        typeof s.algorithm === 'string' && /lightfm|ml_hybrid/i.test(s.algorithm)
+      );
+      const hasColdStartFallback = sections.some(
+        (s) => s.algorithm === 'cold_start_curation' || s.algorithm === 'catalog_fallback'
+      );
+      const engineSource = hasMl
+        ? 'ml_hybrid'
+        : hasColdStartFallback
+          ? 'popular_fallback'
+          : 'rule_based';
+      const fallbackReason = hasMl
+        ? undefined
+        : pythonBridgeService.getLastFallbackReason() !== 'none'
+          ? pythonBridgeService.getLastFallbackReason()
+          : (hasColdStartFallback ? 'cold_start' : undefined);
+      const durationMs = Date.now() - startMs;
+      backendTelemetry.recordRecommendationRequest({
+        surface: 'home',
+        engineSource,
+        durationMs,
+        isEmpty: sections.length === 0,
+        fallbackReason,
+      });
+      recommendationMonitoringService.recordRecommendationResponse({
+        surface: 'home',
+        engineSource: hasMl ? 'python_ml' : hasColdStartFallback ? 'popularity_trending' : 'rule_based',
+        mlAttempted: Boolean(userId && pythonBridgeService.isEnabled()),
+        mlSucceeded: hasMl,
+        fallbackUsed: !hasMl,
+        fallbackReason,
+        latencyMs: durationMs,
+        isEmpty: sections.length === 0,
+        isError: false,
+      });
 
       res.json({
         success: true,
@@ -86,6 +125,25 @@ export class RecommendationController {
         },
       });
     } catch (err: any) {
+      const durationMs = Date.now() - startMs;
+      backendTelemetry.recordRecommendationRequest({
+        surface: 'home',
+        engineSource: 'error',
+        durationMs,
+        isEmpty: true,
+        isError: true,
+      });
+      recommendationMonitoringService.recordRecommendationResponse({
+        surface: 'home',
+        engineSource: 'error',
+        mlAttempted: false,
+        mlSucceeded: false,
+        fallbackUsed: false,
+        latencyMs: durationMs,
+        isEmpty: true,
+        isError: true,
+        errorCode: 'HOME_REC_ERROR',
+      });
       console.error('[RecommendationController] getHomeRecommendations error:', err);
       res.status(500).json({
         success: false,
@@ -99,6 +157,7 @@ export class RecommendationController {
    * GET /products/:id/recommendations
    */
   async getProductRecommendations(req: Request, res: Response): Promise<void> {
+    const startMs = Date.now();
     try {
       const id = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id);
       if (!id || id === 'undefined') {
@@ -134,11 +193,51 @@ export class RecommendationController {
         cityId,
         forceRefresh
       );
+      const isEmpty =
+        (!recommendations.similar || recommendations.similar.length === 0) &&
+        (!recommendations.frequentlyBoughtTogether || recommendations.frequentlyBoughtTogether.length === 0) &&
+        (!recommendations.alsoViewed || recommendations.alsoViewed.length === 0);
+      const durationMs = Date.now() - startMs;
+      backendTelemetry.recordRecommendationRequest({
+        surface: 'product',
+        engineSource: 'rule_based',
+        durationMs,
+        isEmpty,
+      });
+      recommendationMonitoringService.recordRecommendationResponse({
+        surface: 'product',
+        engineSource: 'rule_based',
+        mlAttempted: false,
+        mlSucceeded: false,
+        fallbackUsed: false,
+        latencyMs: durationMs,
+        isEmpty,
+        isError: false,
+      });
       res.json({
         success: true,
         data: recommendations,
       });
     } catch (err: any) {
+      const durationMs = Date.now() - startMs;
+      backendTelemetry.recordRecommendationRequest({
+        surface: 'product',
+        engineSource: 'error',
+        durationMs,
+        isEmpty: true,
+        isError: true,
+      });
+      recommendationMonitoringService.recordRecommendationResponse({
+        surface: 'product',
+        engineSource: 'error',
+        mlAttempted: false,
+        mlSucceeded: false,
+        fallbackUsed: false,
+        latencyMs: durationMs,
+        isEmpty: true,
+        isError: true,
+        errorCode: 'PRODUCT_REC_ERROR',
+      });
       console.error('[RecommendationController] getProductRecommendations error:', err);
       res.status(500).json({
         success: false,
@@ -152,6 +251,7 @@ export class RecommendationController {
    * GET /users/me/recommendations
    */
   async getUserRecommendations(req: Request, res: Response): Promise<void> {
+    const startMs = Date.now();
     try {
       const userId = (req as any).user?.userId || (req as any).user?.id;
       if (!userId) {
@@ -188,11 +288,57 @@ export class RecommendationController {
       };
 
       const recommendations = await recommendationService.getUserRecommendations(userId, context);
+      const isEmpty =
+        (!recommendations.personalized || recommendations.personalized.length === 0) &&
+        (!recommendations.wishlist || recommendations.wishlist.length === 0) &&
+        (!recommendations.recentlyViewed || recommendations.recentlyViewed.length === 0) &&
+        (!recommendations.becauseYouBought || recommendations.becauseYouBought.length === 0);
+      const fbReason = pythonBridgeService.getLastFallbackReason();
+      const durationMs = Date.now() - startMs;
+      const mlAttempted = Boolean(pythonBridgeService.isEnabled());
+      const mlSucceeded = mlAttempted && fbReason === 'none';
+      backendTelemetry.recordRecommendationRequest({
+        surface: 'user',
+        engineSource: mlSucceeded ? 'ml_hybrid' : 'rule_based',
+        durationMs,
+        isEmpty,
+        fallbackReason: fbReason !== 'none' ? fbReason : undefined,
+      });
+      recommendationMonitoringService.recordRecommendationResponse({
+        surface: 'user',
+        engineSource: mlSucceeded ? 'mixed_hybrid' : 'rule_based',
+        mlAttempted,
+        mlSucceeded,
+        fallbackUsed: !mlSucceeded,
+        fallbackReason: fbReason !== 'none' ? fbReason : undefined,
+        latencyMs: durationMs,
+        isEmpty,
+        isError: false,
+      });
       res.json({
         success: true,
         data: recommendations,
       });
     } catch (err: any) {
+      const durationMs = Date.now() - startMs;
+      backendTelemetry.recordRecommendationRequest({
+        surface: 'user',
+        engineSource: 'error',
+        durationMs,
+        isEmpty: true,
+        isError: true,
+      });
+      recommendationMonitoringService.recordRecommendationResponse({
+        surface: 'user',
+        engineSource: 'error',
+        mlAttempted: false,
+        mlSucceeded: false,
+        fallbackUsed: false,
+        latencyMs: durationMs,
+        isEmpty: true,
+        isError: true,
+        errorCode: 'USER_REC_ERROR',
+      });
       console.error('[RecommendationController] getUserRecommendations error:', err);
       res.status(500).json({
         success: false,

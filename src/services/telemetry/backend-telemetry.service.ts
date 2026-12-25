@@ -50,6 +50,26 @@ export interface PerformanceSnapshot {
     reconnectCount: number;
     duplicateInitPrevented: number;
   };
+  recommendations: {
+    requests: {
+      total: number;
+      home: number;
+      product: number;
+      user: number;
+    };
+    engineSource: Record<string, number>;
+    fallbackReasons: Record<string, number>;
+    emptyResponses: number;
+    errors: number;
+    latencyMs: {
+      min: number;
+      max: number;
+      avg: number;
+      p50: number;
+      p95: number;
+      p99: number;
+    };
+  };
 }
 
 export class BackendTelemetryService {
@@ -82,6 +102,15 @@ export class BackendTelemetryService {
   private activeSockets = 0;
   private socketReconnects = 0;
   private duplicateSocketInitsPrevented = 0;
+
+  // Recommendation Engine metrics (bounded, PII-free)
+  private recRequests = { total: 0, home: 0, product: 0, user: 0 };
+  private readonly recEngineSources: Record<string, number> = {};
+  private readonly recFallbackReasons: Record<string, number> = {};
+  private recEmptyResponses = 0;
+  private recErrors = 0;
+  private readonly recLatencies: number[] = [];
+  private readonly MAX_REC_LATENCY_SAMPLES = 500;
 
   private constructor() {}
 
@@ -168,6 +197,40 @@ export class BackendTelemetryService {
   }
 
   /**
+   * Records a recommendation surface request without storing any user/product PII.
+   */
+  public recordRecommendationRequest(params: {
+    surface: 'home' | 'product' | 'user';
+    engineSource: string;
+    durationMs: number;
+    isEmpty: boolean;
+    isError?: boolean;
+    fallbackReason?: string;
+  }): void {
+    this.recRequests.total++;
+    this.recRequests[params.surface]++;
+    this.recEngineSources[params.engineSource] = (this.recEngineSources[params.engineSource] || 0) + 1;
+    if (params.isError) {
+      this.recErrors++;
+    } else if (params.isEmpty) {
+      this.recEmptyResponses++;
+    }
+    if (params.fallbackReason) {
+      this.recFallbackReasons[params.fallbackReason] =
+        (this.recFallbackReasons[params.fallbackReason] || 0) + 1;
+    }
+    if (this.recLatencies.length >= this.MAX_REC_LATENCY_SAMPLES) {
+      this.recLatencies.shift();
+    }
+    this.recLatencies.push(Math.round(params.durationMs * 100) / 100);
+  }
+
+  public recordRecommendationFallback(reason: string): void {
+    if (!reason) return;
+    this.recFallbackReasons[reason] = (this.recFallbackReasons[reason] || 0) + 1;
+  }
+
+  /**
    * Generates a point-in-time performance and latency snapshot.
    */
   public getSnapshot(): PerformanceSnapshot {
@@ -201,6 +264,19 @@ export class BackendTelemetryService {
     const avgResponseBytes = this.totalRequests > 0
       ? Math.round(this.totalResponseBytes / this.totalRequests)
       : 0;
+
+    const recSorted = [...this.recLatencies].sort((a, b) => a - b);
+    const recCount = recSorted.length;
+    const recLatencyMs = recCount > 0
+      ? {
+          min: recSorted[0],
+          max: recSorted[recCount - 1],
+          avg: Math.round((recSorted.reduce((a, b) => a + b, 0) / recCount) * 100) / 100,
+          p50: recSorted[Math.floor(recCount * 0.5)],
+          p95: recSorted[Math.min(recCount - 1, Math.floor(recCount * 0.95))],
+          p99: recSorted[Math.min(recCount - 1, Math.floor(recCount * 0.99))],
+        }
+      : { min: 0, max: 0, avg: 0, p50: 0, p95: 0, p99: 0 };
 
     return {
       timestamp: new Date().toISOString(),
@@ -237,6 +313,14 @@ export class BackendTelemetryService {
         reconnectCount: this.socketReconnects,
         duplicateInitPrevented: this.duplicateSocketInitsPrevented,
       },
+      recommendations: {
+        requests: { ...this.recRequests },
+        engineSource: { ...this.recEngineSources },
+        fallbackReasons: { ...this.recFallbackReasons },
+        emptyResponses: this.recEmptyResponses,
+        errors: this.recErrors,
+        latencyMs: recLatencyMs,
+      },
     };
   }
 
@@ -253,6 +337,12 @@ export class BackendTelemetryService {
     this.recentSlowQueries.length = 0;
     this.socketReconnects = 0;
     this.duplicateSocketInitsPrevented = 0;
+    this.recRequests = { total: 0, home: 0, product: 0, user: 0 };
+    for (const k of Object.keys(this.recEngineSources)) delete this.recEngineSources[k];
+    for (const k of Object.keys(this.recFallbackReasons)) delete this.recFallbackReasons[k];
+    this.recEmptyResponses = 0;
+    this.recErrors = 0;
+    this.recLatencies.length = 0;
   }
 }
 

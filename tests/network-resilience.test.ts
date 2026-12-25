@@ -128,12 +128,19 @@ async function runTestSuite() {
     const readyRes = await fetch(`${baseUrl}/ready`);
     assert(readyRes.status === 200 || readyRes.status === 503, 'Readiness probe responds with standard code (200/503)');
 
-    // 2f. Telemetry metrics snapshot
+    // 2f. Telemetry metrics endpoint must require admin auth and return private no-store
     const metricsRes = await fetch(`${baseUrl}/telemetry/metrics`);
-    assert(metricsRes.status === 200, 'Authoritative telemetry endpoint responds with HTTP 200');
-    const metricsJson = (await metricsRes.json()) as any;
-    assert(metricsJson.success === true && metricsJson.data !== undefined, 'Telemetry snapshot returns valid structured data');
+    assert(metricsRes.status === 401, 'Telemetry metrics rejects unauthenticated callers with HTTP 401');
     assert(metricsRes.headers.get('cache-control')?.includes('no-store') === true, 'Telemetry metrics strictly private no-store');
+
+    const { backendTelemetry } = await import('../src/services/telemetry/backend-telemetry.service');
+    const snap = backendTelemetry.getSnapshot();
+    assert(
+      snap.recommendations !== undefined &&
+        typeof snap.recommendations.emptyResponses === 'number' &&
+        typeof snap.recommendations.errors === 'number',
+      'Telemetry snapshot includes recommendation counters distinguishing empty vs error'
+    );
 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

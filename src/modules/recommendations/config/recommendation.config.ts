@@ -152,8 +152,9 @@ export const DEFAULT_REMOTE_RECOMMENDATION_SETTINGS: RemoteRecommendationSetting
 
 class RecommendationConfigManager {
   private config: RecommendationConfig = { ...defaultRecommendationConfig };
-  private cachedRemoteSettings: { value: RemoteRecommendationSettings; fetchedAt: number } | null = null;
+  private cachedRemoteSettings = new Map<string, { value: RemoteRecommendationSettings; fetchedAt: number }>();
   private static readonly REMOTE_CACHE_TTL_MS = 15_000;
+  private static readonly MAX_REMOTE_CACHE_ENTRIES = 200;
 
   getConfig(): RecommendationConfig {
     return this.config;
@@ -162,15 +163,17 @@ class RecommendationConfigManager {
   /**
    * Reads authoritative recommendation settings from the existing Remote Config
    * `recommendations` FeatureFlag metadata (reuses draft/publish, audit logs, and configVersion).
-   * Memoized briefly (15s) and fails safe to defaults if DB/Remote Config is unreachable.
+   * Memoized briefly (15s) per userId (or global) and fails safe to defaults if DB/Remote Config is unreachable.
    */
   async getRemoteSettings(options?: { userId?: string; forceRefresh?: boolean }): Promise<RemoteRecommendationSettings> {
+    const cacheKey = options?.userId || '__global__';
+    const cached = this.cachedRemoteSettings.get(cacheKey);
     if (
       !options?.forceRefresh &&
-      this.cachedRemoteSettings &&
-      Date.now() - this.cachedRemoteSettings.fetchedAt < RecommendationConfigManager.REMOTE_CACHE_TTL_MS
+      cached &&
+      Date.now() - cached.fetchedAt < RecommendationConfigManager.REMOTE_CACHE_TTL_MS
     ) {
-      return this.cachedRemoteSettings.value;
+      return cached.value;
     }
 
     try {
@@ -205,15 +208,22 @@ class RecommendationConfigManager {
             : 'auto',
       };
 
-      this.cachedRemoteSettings = { value: settings, fetchedAt: Date.now() };
+      if (
+        this.cachedRemoteSettings.size >= RecommendationConfigManager.MAX_REMOTE_CACHE_ENTRIES &&
+        !this.cachedRemoteSettings.has(cacheKey)
+      ) {
+        const oldestKey = this.cachedRemoteSettings.keys().next().value;
+        if (oldestKey !== undefined) this.cachedRemoteSettings.delete(oldestKey);
+      }
+      this.cachedRemoteSettings.set(cacheKey, { value: settings, fetchedAt: Date.now() });
       return settings;
     } catch {
-      return this.cachedRemoteSettings?.value ?? { ...DEFAULT_REMOTE_RECOMMENDATION_SETTINGS };
+      return cached?.value ?? { ...DEFAULT_REMOTE_RECOMMENDATION_SETTINGS };
     }
   }
 
   clearRemoteSettingsCache(): void {
-    this.cachedRemoteSettings = null;
+    this.cachedRemoteSettings.clear();
   }
 
   updateConfig(partial: Partial<RecommendationConfig>): RecommendationConfig {

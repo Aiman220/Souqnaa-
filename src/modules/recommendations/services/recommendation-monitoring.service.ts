@@ -1,0 +1,925 @@
+/**
+ * SOUQNAA — Recommendation Engine Monitoring Service
+ *
+ * Lightweight, bounded, PII-free monitoring layer reusing:
+ *  - Existing PythonBridgeService health probe & fallback classification
+ *  - Existing PostgreSQL models (RecommendationModel, RecommendationEvent, RecommendationMetric, AnalyticsEvent)
+ *  - Existing AdminNotificationRouterService for cooldown-guarded alerts
+ *
+ * Reliability guarantee:
+ *  - Recording methods NEVER throw and NEVER block recommendation responses.
+ *  - All in-memory buffers are strictly bounded (zero unbounded growth).
+ *  - Missing metrics are returned as `null`, never fabricated as `0`.
+ */
+
+import fs from 'fs';
+import path from 'path';
+import { prisma } from '../../../database/prisma';
+import { pythonBridgeService } from './python-bridge.service';
+import { adminNotificationRouter } from '../../notifications/services/admin-notification-router.service';
+
+export type MonitoringRange = '15m' | '1h' | '24h' | '7d' | '30d';
+
+export type FallbackReasonCode =
+  | 'model_not_loaded'
+  | 'python_unavailable'
+  | 'internal_auth_failure'
+  | 'inference_timeout'
+  | 'circuit_breaker_open'
+  | 'invalid_ml_response'
+  | 'ml_disabled'
+  | 'concurrency_limit'
+  | 'empty_ml_response'
+  | 'cold_start'
+  | 'classified_error';
+
+export type EngineSourceCode =
+  | 'python_ml'
+  | 'rule_based'
+  | 'popularity_trending'
+  | 'mixed_hybrid'
+  | 'error';
+
+export interface RecommendationEventRecord {
+  id: string;
+  timestamp: string;
+  surface: 'home' | 'product' | 'user';
+  engineSource: EngineSourceCode;
+  mlAttempted: boolean;
+  mlSucceeded: boolean;
+  fallbackUsed: boolean;
+  fallbackReason: FallbackReasonCode | null;
+  latencyMs: number;
+  pythonLatencyMs: number | null;
+  isEmpty: boolean;
+  isError: boolean;
+  errorCode: string | null;
+}
+
+interface MinuteBucket {
+  epochMinute: number;
+  requests: number;
+  successes: number;
+  failures: number;
+  emptyResponses: number;
+  mlAttempts: number;
+  mlSuccesses: number;
+  mlFailures: number;
+  fallbacks: number;
+  apiLatencies: number[];
+  pythonLatencies: number[];
+  nodeRssMb: number | null;
+}
+
+export interface MonitoringAlertItem {
+  code: string;
+  severity: 'critical' | 'warning' | 'info';
+  titleEn: string;
+  titleAr: string;
+  messageEn: string;
+  messageAr: string;
+  metricValue: number | string | null;
+  threshold: number | string | null;
+  active: boolean;
+  lastTriggeredAt: string;
+}
+
+const RANGE_MS: Record<MonitoringRange, number> = {
+  '15m': 15 * 60 * 1000,
+  '1h': 60 * 60 * 1000,
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  '30d': 30 * 24 * 60 * 60 * 1000,
+};
+
+const MAX_BUCKETS = 1440; // 24 hours of 1-minute buckets
+const MAX_RECENT_EVENTS = 250;
+const MAX_BUCKET_LATENCY_SAMPLES = 120;
+const ALERT_COOLDOWN_MS = 15 * 60 * 1000;
+
+export function parseMonitoringRange(raw: unknown): MonitoringRange {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '24h';
+  if (s === '15m' || s === '1h' || s === '24h' || s === '7d' || s === '30d') {
+    return s;
+  }
+  return '24h';
+}
+
+export function normalizeFallbackReason(raw?: string | null): FallbackReasonCode | null {
+  if (!raw || raw === 'none') return null;
+  switch (raw) {
+    case 'model_not_loaded':
+    case 'no_model_loaded':
+      return 'model_not_loaded';
+    case 'python_unavailable':
+    case 'ml_unavailable':
+      return 'python_unavailable';
+    case 'internal_auth_failure':
+    case 'ml_auth_error':
+      return 'internal_auth_failure';
+    case 'inference_timeout':
+    case 'timeout':
+      return 'inference_timeout';
+    case 'circuit_breaker_open':
+    case 'circuit_open':
+      return 'circuit_breaker_open';
+    case 'invalid_ml_response':
+      return 'invalid_ml_response';
+    case 'ml_disabled':
+      return 'ml_disabled';
+    case 'concurrency_limit':
+      return 'concurrency_limit';
+    case 'empty_ml_response':
+      return 'empty_ml_response';
+    case 'cold_start':
+      return 'cold_start';
+    default:
+      return 'classified_error';
+  }
+}
+
+function calcStats(values: number[]): { avg: number | null; p95: number | null; min: number | null; max: number | null } {
+  if (values.length === 0) return { avg: null, p95: null, min: null, max: null };
+  const sorted = [...values].sort((a, b) => a - b);
+  const sum = sorted.reduce((a, b) => a + b, 0);
+  return {
+    avg: Math.round((sum / sorted.length) * 100) / 100,
+    p95: Math.round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] * 100) / 100,
+    min: Math.round(sorted[0] * 100) / 100,
+    max: Math.round(sorted[sorted.length - 1] * 100) / 100,
+  };
+}
+
+class RecommendationMonitoringService {
+  private buckets = new Map<number, MinuteBucket>();
+  private recentEvents: RecommendationEventRecord[] = [];
+  private eventSeq = 0;
+  private lastMlInferenceAt: string | null = null;
+  private lastPythonLatencyMs: number | null = null;
+  private lastNodeErrorAt: string | null = null;
+  private lastModelLoadedAt: string | null = null;
+  private lastKnownModelLoaded = false;
+
+  // Alert deduplication & cooldown state
+  private activeAlerts = new Map<string, { item: MonitoringAlertItem; lastNotifiedAt: number }>();
+
+  // Configurable thresholds (env-overridable)
+  private getThresholds() {
+    const num = (k: string, fallback: number) => {
+      const v = Number(process.env[k]);
+      return Number.isFinite(v) && v > 0 ? v : fallback;
+    };
+    return {
+      maxFallbackRatePct: num('REC_ALERT_FALLBACK_RATE_PCT', 80),
+      maxEmptyRatePct: num('REC_ALERT_EMPTY_RATE_PCT', 30),
+      maxP95LatencyMs: num('REC_ALERT_P95_LATENCY_MS', 2500),
+      maxTimeoutCount: num('REC_ALERT_TIMEOUT_COUNT', 5),
+      maxNodeRssMb: num('REC_ALERT_NODE_RSS_MB', 430),
+      minSamplesForRateAlert: num('REC_ALERT_MIN_SAMPLES', 10),
+    };
+  }
+
+  private getOrCreateBucket(nowMs: number): MinuteBucket {
+    const epochMinute = Math.floor(nowMs / 60_000);
+    let b = this.buckets.get(epochMinute);
+    if (!b) {
+      b = {
+        epochMinute,
+        requests: 0,
+        successes: 0,
+        failures: 0,
+        emptyResponses: 0,
+        mlAttempts: 0,
+        mlSuccesses: 0,
+        mlFailures: 0,
+        fallbacks: 0,
+        apiLatencies: [],
+        pythonLatencies: [],
+        nodeRssMb: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
+      };
+      this.buckets.set(epochMinute, b);
+      // Bound buffer to MAX_BUCKETS
+      if (this.buckets.size > MAX_BUCKETS) {
+        const oldest = this.buckets.keys().next().value;
+        if (oldest !== undefined) this.buckets.delete(oldest);
+      }
+    }
+    return b;
+  }
+
+  /**
+   * Records a Python ML inference attempt outcome (separate from API fallback success).
+   * Never throws.
+   */
+  recordMlInference(params: {
+    succeeded: boolean;
+    latencyMs: number;
+    reason?: string | null;
+  }): void {
+    try {
+      const now = Date.now();
+      const b = this.getOrCreateBucket(now);
+      b.mlAttempts++;
+      if (params.succeeded) {
+        b.mlSuccesses++;
+        this.lastMlInferenceAt = new Date(now).toISOString();
+      } else {
+        b.mlFailures++;
+      }
+      if (Number.isFinite(params.latencyMs) && params.latencyMs >= 0) {
+        this.lastPythonLatencyMs = Math.round(params.latencyMs * 100) / 100;
+        if (b.pythonLatencies.length >= MAX_BUCKET_LATENCY_SAMPLES) b.pythonLatencies.shift();
+        b.pythonLatencies.push(this.lastPythonLatencyMs);
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Records a recommendation API request outcome. Never throws.
+   */
+  recordRecommendationResponse(params: {
+    surface: 'home' | 'product' | 'user';
+    engineSource: EngineSourceCode;
+    mlAttempted: boolean;
+    mlSucceeded: boolean;
+    fallbackUsed: boolean;
+    fallbackReason?: string | null;
+    latencyMs: number;
+    isEmpty: boolean;
+    isError: boolean;
+    errorCode?: string | null;
+  }): void {
+    try {
+      const now = Date.now();
+      const b = this.getOrCreateBucket(now);
+      b.requests++;
+      if (params.isError) {
+        b.failures++;
+        this.lastNodeErrorAt = new Date(now).toISOString();
+      } else {
+        b.successes++;
+        if (params.isEmpty) b.emptyResponses++;
+      }
+      if (params.fallbackUsed) {
+        b.fallbacks++;
+      }
+      const lat = Math.max(0, Math.round(params.latencyMs * 100) / 100);
+      if (b.apiLatencies.length >= MAX_BUCKET_LATENCY_SAMPLES) b.apiLatencies.shift();
+      b.apiLatencies.push(lat);
+
+      const normalizedReason = normalizeFallbackReason(params.fallbackReason);
+      const evt: RecommendationEventRecord = {
+        id: `rec_evt_${++this.eventSeq}_${now}`,
+        timestamp: new Date(now).toISOString(),
+        surface: params.surface,
+        engineSource: params.engineSource,
+        mlAttempted: params.mlAttempted,
+        mlSucceeded: params.mlSucceeded,
+        fallbackUsed: params.fallbackUsed,
+        fallbackReason: normalizedReason,
+        latencyMs: lat,
+        pythonLatencyMs: params.mlAttempted ? this.lastPythonLatencyMs : null,
+        isEmpty: params.isEmpty,
+        isError: params.isError,
+        errorCode: params.errorCode || null,
+      };
+      this.recentEvents.unshift(evt);
+      if (this.recentEvents.length > MAX_RECENT_EVENTS) {
+        this.recentEvents.length = MAX_RECENT_EVENTS;
+      }
+    } catch (_) {}
+  }
+
+  private getWindowBuckets(range: MonitoringRange): MinuteBucket[] {
+    const cutoffMin = Math.floor((Date.now() - RANGE_MS[range]) / 60_000);
+    const out: MinuteBucket[] = [];
+    for (const b of this.buckets.values()) {
+      if (b.epochMinute >= cutoffMin) out.push(b);
+    }
+    out.sort((a, b) => a.epochMinute - b.epochMinute);
+    return out;
+  }
+
+  private aggregateWindow(range: MonitoringRange) {
+    const buckets = this.getWindowBuckets(range);
+    let requests = 0;
+    let successes = 0;
+    let failures = 0;
+    let emptyResponses = 0;
+    let mlAttempts = 0;
+    let mlSuccesses = 0;
+    let mlFailures = 0;
+    let fallbacks = 0;
+    const allApiLat: number[] = [];
+    const allPyLat: number[] = [];
+    for (const b of buckets) {
+      requests += b.requests;
+      successes += b.successes;
+      failures += b.failures;
+      emptyResponses += b.emptyResponses;
+      mlAttempts += b.mlAttempts;
+      mlSuccesses += b.mlSuccesses;
+      mlFailures += b.mlFailures;
+      fallbacks += b.fallbacks;
+      allApiLat.push(...b.apiLatencies);
+      allPyLat.push(...b.pythonLatencies);
+    }
+
+    const cutoffMs = Date.now() - RANGE_MS[range];
+    const engineDistribution: Record<string, number> = {};
+    const fallbackReasons: Record<string, number> = {};
+    let timeoutCount = 0;
+    for (const e of this.recentEvents) {
+      if (new Date(e.timestamp).getTime() < cutoffMs) continue;
+      engineDistribution[e.engineSource] = (engineDistribution[e.engineSource] || 0) + 1;
+      if (e.fallbackReason) {
+        fallbackReasons[e.fallbackReason] = (fallbackReasons[e.fallbackReason] || 0) + 1;
+        if (e.fallbackReason === 'inference_timeout') timeoutCount++;
+      }
+    }
+
+    const apiLat = calcStats(allApiLat);
+    const pyLat = calcStats(allPyLat);
+
+    return {
+      buckets,
+      requests,
+      successes,
+      failures,
+      emptyResponses,
+      mlAttempts,
+      mlSuccesses,
+      mlFailures,
+      fallbacks,
+      timeoutCount,
+      engineDistribution,
+      fallbackReasons,
+      mlSuccessRatePct: mlAttempts > 0 ? Math.round((mlSuccesses / mlAttempts) * 10000) / 100 : null,
+      fallbackRatePct: requests > 0 ? Math.round((fallbacks / requests) * 10000) / 100 : null,
+      emptyRatePct: successes > 0 ? Math.round((emptyResponses / successes) * 10000) / 100 : null,
+      avgLatencyMs: apiLat.avg,
+      p95LatencyMs: apiLat.p95,
+      pythonAvgLatencyMs: pyLat.avg,
+      pythonP95LatencyMs: pyLat.p95,
+    };
+  }
+
+  /**
+   * Read-only inspection of model metadata, holdout metrics, DB registry & storage durability.
+   */
+  async getModelInfo() {
+    const modelsDir = path.resolve(process.cwd(), 'recommendations/models');
+    const metaPath = path.join(modelsDir, 'metadata.json');
+    const evalPath = path.join(modelsDir, 'evaluation_metrics.json');
+
+    let localMeta: Record<string, any> | null = null;
+    let evalReport: Record<string, any> | null = null;
+    let localArtifactExists = false;
+
+    try {
+      if (fs.existsSync(metaPath)) {
+        localMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      }
+    } catch (_) {}
+    try {
+      if (fs.existsSync(evalPath)) {
+        evalReport = JSON.parse(fs.readFileSync(evalPath, 'utf8'));
+      }
+    } catch (_) {}
+
+    let dbModel: any = null;
+    let dbUnavailable = false;
+    try {
+      dbModel = await prisma.recommendationModel.findFirst({
+        orderBy: [{ isProduction: 'desc' }, { trainedAt: 'desc' }],
+      });
+    } catch (_) {
+      dbUnavailable = true;
+    }
+
+    const pythonHealth = await pythonBridgeService.probeHealth();
+    if (pythonHealth.modelLoaded && !this.lastKnownModelLoaded) {
+      this.lastModelLoadedAt = new Date().toISOString();
+    }
+    this.lastKnownModelLoaded = pythonHealth.modelLoaded;
+
+    const modelVersion =
+      (pythonHealth.modelLoaded && pythonHealth.modelVersion !== 'none' ? pythonHealth.modelVersion : null) ||
+      localMeta?.modelVersion ||
+      dbModel?.modelVersion ||
+      null;
+
+    if (modelVersion && !modelVersion.includes('/') && !modelVersion.includes('\\') && !modelVersion.includes('..')) {
+      try {
+        localArtifactExists = fs.existsSync(path.join(modelsDir, `${modelVersion}.pkl`));
+      } catch (_) {}
+    }
+
+    let dbMetrics: Record<string, any> | null = null;
+    if (dbModel?.metrics) {
+      try {
+        dbMetrics = typeof dbModel.metrics === 'string' ? JSON.parse(dbModel.metrics) : dbModel.metrics;
+      } catch (_) {}
+    }
+    const effectiveEval = evalReport || dbMetrics || null;
+    const ndcg10 = typeof effectiveEval?.['NDCG@10'] === 'number' ? effectiveEval['NDCG@10'] : null;
+    const baselineNdcg10 =
+      typeof effectiveEval?.popularityBaseline?.['NDCG@10'] === 'number'
+        ? effectiveEval.popularityBaseline['NDCG@10']
+        : null;
+    const beatsBaseline =
+      typeof effectiveEval?.beatsPopularityNDCG10 === 'boolean'
+        ? effectiveEval.beatsPopularityNDCG10
+        : null;
+
+    const remoteArtifactConfigured = Boolean(
+      (process.env.REC_ML_ARTIFACT_URL || '').trim() &&
+        (process.env.REC_ML_METADATA_URL || '').trim()
+    );
+    const artifactStorageType = remoteArtifactConfigured
+      ? 'persistent_https_object_store'
+      : localArtifactExists
+        ? 'ephemeral_local_disk'
+        : 'none';
+
+    return {
+      modelName: localMeta?.algorithm || dbModel?.algorithm || 'LIGHTFM_WARP_HYBRID',
+      modelVersion,
+      modelLoaded: pythonHealth.modelLoaded,
+      dataSource:
+        pythonHealth.dataSource !== 'unknown' && pythonHealth.dataSource !== 'none'
+          ? pythonHealth.dataSource
+          : localMeta?.dataSource || dbModel?.trainingDataRange || null,
+      artifactAvailable: localArtifactExists || remoteArtifactConfigured,
+      artifactStorageType,
+      durableArtifactConfigured: remoteArtifactConfigured,
+      lastSuccessfulModelLoadAt: this.lastModelLoadedAt,
+      lastEvaluationAt: localMeta?.trainedAt || (dbModel?.trainedAt ? new Date(dbModel.trainedAt).toISOString() : null),
+      ndcg10,
+      popularityBaselineNdcg10: baselineNdcg10,
+      qualityGatePassed: beatsBaseline,
+      qualityGateStatus: effectiveEval?.status || (beatsBaseline === null ? 'NOT_EVALUATED' : beatsBaseline ? 'PASSED' : 'FAILED'),
+      promotionStatus: dbModel?.isProduction
+        ? 'PROMOTED_IN_DB'
+        : beatsBaseline === false
+          ? 'BLOCKED_BELOW_BASELINE'
+          : modelVersion
+            ? 'STAGED_NOT_PROMOTED'
+            : 'NO_MODEL',
+      dbUnavailable,
+      readOnlyNotice: 'Model activation, retraining, and promotion are intentionally disabled on this monitoring view.',
+    };
+  }
+
+  /**
+   * Evaluates alerts with cooldown, deduplication, and recovery notifications via AdminNotificationRouterService.
+   */
+  async evaluateAlerts(overview: {
+    pythonHealth: any;
+    agg: ReturnType<RecommendationMonitoringService['aggregateWindow']>;
+    modelInfo: any;
+    nodeRssMb: number;
+  }): Promise<MonitoringAlertItem[]> {
+    const t = this.getThresholds();
+    const nowIso = new Date().toISOString();
+    const candidates: Array<Omit<MonitoringAlertItem, 'active' | 'lastTriggeredAt'>> = [];
+
+    if (!overview.pythonHealth.enabled) {
+      candidates.push({
+        code: 'PYTHON_ML_DISABLED',
+        severity: 'info',
+        titleEn: 'Python ML Bridge Disabled',
+        titleAr: 'جسر تعلم الآلة (Python ML) معطل',
+        messageEn: 'REC_ML_ENABLED is false. Rule-based and popularity recommendations remain active.',
+        messageAr: 'المتغير REC_ML_ENABLED معطل حالياً. محرك القواعد والشعبية يعمل بشكل طبيعي.',
+        metricValue: 'disabled',
+        threshold: 'enabled',
+      });
+    } else if (overview.pythonHealth.status === 'unavailable' || overview.pythonHealth.circuitOpen) {
+      candidates.push({
+        code: 'PYTHON_ML_UNAVAILABLE',
+        severity: 'critical',
+        titleEn: 'Python ML Service Unavailable',
+        titleAr: 'خدمة تعلم الآلة (Python ML) غير متاحة',
+        messageEn: overview.pythonHealth.circuitOpen
+          ? 'Circuit breaker is open after repeated ML failures. Rule-based fallback is serving traffic.'
+          : 'Internal Python FastAPI process is unreachable on localhost. Rule-based fallback is active.',
+        messageAr: overview.pythonHealth.circuitOpen
+          ? 'تم فتح قاطع الدائرة مؤقتاً بعد تعثر الخدمة. محرك القواعد يتولى الردود حالياً.'
+          : 'تعذر الوصول إلى خدمة Python الداخلية. يتم تقديم التوصيات الاحتياطية بأمان.',
+        metricValue: overview.pythonHealth.status,
+        threshold: 'healthy',
+      });
+    }
+
+    if (!overview.modelInfo.modelLoaded) {
+      candidates.push({
+        code: 'MODEL_NOT_LOADED',
+        severity: 'warning',
+        titleEn: 'No ML Model Loaded',
+        titleAr: 'لا يوجد نموذج تعلم آلة محمل',
+        messageEn: 'Rule-based / popularity fallback is serving recommendations safely until a gated model is promoted.',
+        messageAr: 'يتم حالياً تقديم التوصيات عبر محرك القواعد والشعبية حتى ترقية نموذج يجتاز بوابة الجودة.',
+        metricValue: overview.modelInfo.modelVersion || 'none',
+        threshold: 'loaded',
+      });
+    }
+
+    if (overview.modelInfo.qualityGatePassed === false) {
+      candidates.push({
+        code: 'MODEL_QUALITY_GATE_FAILED',
+        severity: 'warning',
+        titleEn: 'Model Quality Gate Not Passed',
+        titleAr: 'النموذج لم يجتز بوابة الجودة',
+        messageEn: `Latest NDCG@10 (${overview.modelInfo.ndcg10 ?? 'N/A'}) did not beat popularity baseline (${overview.modelInfo.popularityBaselineNdcg10 ?? 'N/A'}).`,
+        messageAr: `قيمة NDCG@10 (${overview.modelInfo.ndcg10 ?? 'غير متاح'}) لم تتجاوز خط الأساس (${overview.modelInfo.popularityBaselineNdcg10 ?? 'غير متاح'}).`,
+        metricValue: overview.modelInfo.ndcg10,
+        threshold: overview.modelInfo.popularityBaselineNdcg10,
+      });
+    }
+
+    if (overview.agg.timeoutCount >= t.maxTimeoutCount) {
+      candidates.push({
+        code: 'INFERENCE_TIMEOUT_SPIKE',
+        severity: 'warning',
+        titleEn: 'ML Inference Timeout Spike',
+        titleAr: 'ارتفاع مهل استجابة تعلم الآلة',
+        messageEn: `${overview.agg.timeoutCount} inference timeouts recorded in window.`,
+        messageAr: `تم تسجيل ${overview.agg.timeoutCount} حالة انتهاء مهلة في الفترة المحددة.`,
+        metricValue: overview.agg.timeoutCount,
+        threshold: t.maxTimeoutCount,
+      });
+    }
+
+    if (
+      overview.agg.requests >= t.minSamplesForRateAlert &&
+      overview.agg.fallbackRatePct !== null &&
+      overview.agg.fallbackRatePct >= t.maxFallbackRatePct
+    ) {
+      candidates.push({
+        code: 'HIGH_FALLBACK_RATE',
+        severity: 'warning',
+        titleEn: 'High Rule-Based Fallback Rate',
+        titleAr: 'ارتفاع نسبة التحويل للمحرك الاحتياطي',
+        messageEn: `Fallback rate is ${overview.agg.fallbackRatePct}% (threshold: ${t.maxFallbackRatePct}%).`,
+        messageAr: `نسبة التحويل الاحتياطي ${overview.agg.fallbackRatePct}% (الحد الأقصى: ${t.maxFallbackRatePct}%).`,
+        metricValue: overview.agg.fallbackRatePct,
+        threshold: t.maxFallbackRatePct,
+      });
+    }
+
+    if (
+      overview.agg.successes >= t.minSamplesForRateAlert &&
+      overview.agg.emptyRatePct !== null &&
+      overview.agg.emptyRatePct >= t.maxEmptyRatePct
+    ) {
+      candidates.push({
+        code: 'HIGH_EMPTY_RATE',
+        severity: 'warning',
+        titleEn: 'High Empty Recommendation Rate',
+        titleAr: 'ارتفاع نسبة التوصيات الفارغة',
+        messageEn: `Empty response rate is ${overview.agg.emptyRatePct}% (threshold: ${t.maxEmptyRatePct}%).`,
+        messageAr: `نسبة الاستجابات الفارغة ${overview.agg.emptyRatePct}% (الحد الأقصى: ${t.maxEmptyRatePct}%).`,
+        metricValue: overview.agg.emptyRatePct,
+        threshold: t.maxEmptyRatePct,
+      });
+    }
+
+    if (overview.agg.p95LatencyMs !== null && overview.agg.p95LatencyMs >= t.maxP95LatencyMs) {
+      candidates.push({
+        code: 'HIGH_LATENCY_P95',
+        severity: 'warning',
+        titleEn: 'High Recommendation Latency (p95)',
+        titleAr: 'ارتفاع زمن استجابة التوصيات (p95)',
+        messageEn: `p95 latency is ${overview.agg.p95LatencyMs}ms (threshold: ${t.maxP95LatencyMs}ms).`,
+        messageAr: `زمن الاستجابة p95 بلغ ${overview.agg.p95LatencyMs} مللي ثانية (الحد: ${t.maxP95LatencyMs}).`,
+        metricValue: overview.agg.p95LatencyMs,
+        threshold: t.maxP95LatencyMs,
+      });
+    }
+
+    if (overview.nodeRssMb >= t.maxNodeRssMb) {
+      candidates.push({
+        code: 'HIGH_NODE_MEMORY',
+        severity: 'warning',
+        titleEn: 'High Node.js Memory Usage',
+        titleAr: 'ارتفاع استهلاك ذاكرة Node.js',
+        messageEn: `Node.js RSS is ${overview.nodeRssMb}MB (threshold: ${t.maxNodeRssMb}MB).`,
+        messageAr: `استهلاك الذاكرة RSS بلغ ${overview.nodeRssMb} ميجابايت (الحد: ${t.maxNodeRssMb}).`,
+        metricValue: overview.nodeRssMb,
+        threshold: t.maxNodeRssMb,
+      });
+    }
+
+    const nowMs = Date.now();
+    const activeCodes = new Set(candidates.map((c) => c.code));
+
+    // Cooldown-guarded notifications for critical/warning alerts only
+    for (const c of candidates) {
+      const prev = this.activeAlerts.get(c.code);
+      const item: MonitoringAlertItem = {
+        ...c,
+        active: true,
+        lastTriggeredAt: prev?.item.lastTriggeredAt || nowIso,
+      };
+      if (!prev || nowMs - prev.lastNotifiedAt >= ALERT_COOLDOWN_MS) {
+        this.activeAlerts.set(c.code, { item, lastNotifiedAt: nowMs });
+        if (c.severity === 'critical') {
+          void adminNotificationRouter
+            .routeAndDispatch({
+              eventType: `REC_ENGINE_${c.code}`,
+              priority: 'HIGH',
+              titleAr: c.titleAr,
+              titleEn: c.titleEn,
+              messageAr: c.messageAr,
+              messageEn: c.messageEn,
+              incidentId: `rec_alert_${c.code}`,
+              requiredPermission: 'settings:manage',
+              deepLink: '/admin/recommendations/monitoring',
+            })
+            .catch(() => {});
+        }
+      } else {
+        this.activeAlerts.set(c.code, { item, lastNotifiedAt: prev.lastNotifiedAt });
+      }
+    }
+
+    // Recovery notifications for previously active critical alerts
+    for (const [code, prev] of Array.from(this.activeAlerts.entries())) {
+      if (!activeCodes.has(code)) {
+        this.activeAlerts.delete(code);
+        if (prev.item.severity === 'critical') {
+          void adminNotificationRouter
+            .routeAndDispatch({
+              eventType: `REC_ENGINE_${code}_RECOVERED`,
+              priority: 'NORMAL',
+              titleAr: `تعافي: ${prev.item.titleAr}`,
+              titleEn: `Recovered: ${prev.item.titleEn}`,
+              messageAr: 'عادت الخدمة للوضع الطبيعي.',
+              messageEn: 'Recommendation service condition has recovered.',
+              incidentId: `rec_alert_${code}`,
+              isResolved: true,
+              requiredPermission: 'settings:manage',
+              deepLink: '/admin/recommendations/monitoring',
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
+    return Array.from(this.activeAlerts.values()).map((v) => v.item);
+  }
+
+  async getOverview(rawRange: unknown) {
+    const range = parseMonitoringRange(rawRange);
+    const [pythonHealth, modelInfo] = await Promise.all([
+      pythonBridgeService.probeHealth(),
+      this.getModelInfo(),
+    ]);
+    const agg = this.aggregateWindow(range);
+    const mem = process.memoryUsage();
+    const nodeRssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10;
+    const nodeHeapUsedMb = Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10;
+
+    const currentServingEngine: EngineSourceCode =
+      pythonHealth.modelLoaded && pythonHealth.status === 'healthy'
+        ? 'python_ml'
+        : 'rule_based';
+
+    const nodeServiceStatus =
+      agg.requests >= 5 && agg.failures / agg.requests > 0.25 ? 'degraded' : 'healthy';
+
+    const overallStatus =
+      nodeServiceStatus === 'degraded'
+        ? 'degraded'
+        : pythonHealth.status === 'healthy'
+          ? 'healthy'
+          : pythonHealth.status === 'degraded' || pythonHealth.status === 'disabled'
+            ? 'degraded_fallback'
+            : 'fallback_active';
+
+    const alerts = await this.evaluateAlerts({ pythonHealth, agg, modelInfo, nodeRssMb });
+
+    return {
+      range,
+      timestamp: new Date().toISOString(),
+      overallStatus,
+      nodeServiceStatus,
+      pythonService: pythonHealth,
+      currentServingEngine,
+      telemetrySource: agg.requests > 0 ? 'live_in_memory' : 'no_traffic_in_window',
+      metrics: {
+        totalRequests: agg.requests,
+        successfulResponses: agg.successes,
+        failedRequests: agg.failures,
+        emptyResponses: agg.emptyResponses,
+        mlAttempts: agg.mlAttempts,
+        mlSuccesses: agg.mlSuccesses,
+        mlFailures: agg.mlFailures,
+        mlSuccessRatePct: agg.mlSuccessRatePct,
+        fallbackResponses: agg.fallbacks,
+        fallbackRatePct: agg.fallbackRatePct,
+        emptyRatePct: agg.emptyRatePct,
+        avgLatencyMs: agg.avgLatencyMs,
+        p95LatencyMs: agg.p95LatencyMs,
+        pythonAvgLatencyMs: agg.pythonAvgLatencyMs,
+        pythonP95LatencyMs: agg.pythonP95LatencyMs,
+      },
+      resources: {
+        nodeRssMb,
+        nodeHeapUsedMb,
+        nodeUptimeSeconds: Math.floor(process.uptime()),
+        pythonRssMb: null, // Not exposed cross-process without OS probe
+        cpuLoadAvailable: false,
+      },
+      engineDistribution: agg.engineDistribution,
+      fallbackReasons: agg.fallbackReasons,
+      model: modelInfo,
+      alertsCount: alerts.length,
+    };
+  }
+
+  async getPerformanceHistory(rawRange: unknown) {
+    const range = parseMonitoringRange(rawRange);
+    const cutoff = new Date(Date.now() - RANGE_MS[range]);
+    const isLongRange = range === '7d' || range === '30d';
+
+    if (isLongRange) {
+      // Reuse existing persisted RecommendationMetric rows for 7d/30d without inventing missing points
+      let dbRows: any[] = [];
+      let dbUnavailable = false;
+      try {
+        dbRows = await prisma.recommendationMetric.findMany({
+          where: { date: { gte: cutoff } },
+          orderBy: { date: 'asc' },
+          take: 100,
+        });
+      } catch (_) {
+        dbUnavailable = true;
+      }
+
+      return {
+        range,
+        source: dbRows.length > 0 ? 'postgresql_daily_metrics' : 'unavailable_in_range',
+        dbUnavailable,
+        granularity: 'daily',
+        points: dbRows.map((r) => ({
+          timestamp: new Date(r.date).toISOString(),
+          requests: null,
+          requestsPerMinute: null,
+          avgLatencyMs: null,
+          p95LatencyMs: null,
+          pythonAvgLatencyMs: null,
+          mlSuccessRatePct: null,
+          fallbackRatePct: typeof r.fallbackPercentage === 'number' ? r.fallbackPercentage : null,
+          emptyRatePct: null,
+          nodeRssMb: null,
+          impressions: r.impressions,
+          clicks: r.clicks,
+          purchases: r.purchases,
+        })),
+      };
+    }
+
+    const buckets = this.getWindowBuckets(range);
+    const points = buckets.map((b) => {
+      const apiLat = calcStats(b.apiLatencies);
+      const pyLat = calcStats(b.pythonLatencies);
+      return {
+        timestamp: new Date(b.epochMinute * 60_000).toISOString(),
+        requests: b.requests,
+        requestsPerMinute: b.requests,
+        avgLatencyMs: apiLat.avg,
+        p95LatencyMs: apiLat.p95,
+        pythonAvgLatencyMs: pyLat.avg,
+        mlSuccessRatePct: b.mlAttempts > 0 ? Math.round((b.mlSuccesses / b.mlAttempts) * 10000) / 100 : null,
+        fallbackRatePct: b.requests > 0 ? Math.round((b.fallbacks / b.requests) * 10000) / 100 : null,
+        emptyRatePct: b.successes > 0 ? Math.round((b.emptyResponses / b.successes) * 10000) / 100 : null,
+        nodeRssMb: b.nodeRssMb,
+      };
+    });
+
+    return {
+      range,
+      source: points.length > 0 ? 'live_in_memory' : 'no_traffic_in_window',
+      dbUnavailable: false,
+      granularity: '1m',
+      points,
+    };
+  }
+
+  getRecentEvents(params: { range?: unknown; page?: unknown; limit?: unknown; filter?: unknown }) {
+    const range = parseMonitoringRange(params.range);
+    const cutoffMs = Date.now() - RANGE_MS[range];
+    const page = Math.max(1, Math.floor(Number(params.page) || 1));
+    const limit = Math.max(1, Math.min(100, Math.floor(Number(params.limit) || 25)));
+    const filter = typeof params.filter === 'string' ? params.filter.toLowerCase() : 'all';
+
+    const filtered = this.recentEvents.filter((e) => {
+      if (new Date(e.timestamp).getTime() < cutoffMs) return false;
+      if (filter === 'error') return e.isError;
+      if (filter === 'fallback') return e.fallbackUsed;
+      if (filter === 'empty') return e.isEmpty;
+      return true;
+    });
+
+    const total = filtered.length;
+    const offset = (page - 1) * limit;
+    return {
+      range,
+      filter,
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      items: filtered.slice(offset, offset + limit),
+    };
+  }
+
+  /**
+   * Computes honest recommendation-attributed business conversion metrics from existing
+   * AnalyticsEvent (RECOMMENDATION_IMPRESSION) and RecommendationEvent tables.
+   * Never fabricates attribution or invents missing metrics.
+   */
+  async getBusinessMetrics(rawRange: unknown) {
+    const range = parseMonitoringRange(rawRange);
+    const cutoff = new Date(Date.now() - RANGE_MS[range]);
+
+    try {
+      const [impressions, eventsGrouped] = await Promise.all([
+        prisma.analyticsEvent.count({
+          where: {
+            eventType: 'RECOMMENDATION_IMPRESSION',
+            createdAt: { gte: cutoff },
+          },
+        }),
+        prisma.recommendationEvent.groupBy({
+          by: ['eventType'],
+          where: {
+            timestamp: { gte: cutoff },
+            eventType: {
+              in: ['PRODUCT_CLICK', 'ADD_TO_CART', 'PURCHASE', 'ORDER_COMPLETED'] as any,
+            },
+          },
+          _count: { id: true },
+        }),
+      ]);
+
+      const countOf = (t: string) => eventsGrouped.find((g) => g.eventType === t)?._count.id || 0;
+      const clicks = countOf('PRODUCT_CLICK');
+      const addToCart = countOf('ADD_TO_CART');
+      const purchases = countOf('PURCHASE') + countOf('ORDER_COMPLETED');
+
+      return {
+        range,
+        available: true,
+        source: 'postgresql_events',
+        attributionNote:
+          'Rates are computed only when recorded RECOMMENDATION_IMPRESSION rows exist in the selected range. Unrelated orders are not fabricated.',
+        impressions,
+        clicks,
+        addToCart,
+        purchases,
+        ctrPct: impressions > 0 ? Math.round((clicks / impressions) * 10000) / 100 : null,
+        addToCartRatePct: clicks > 0 ? Math.round((addToCart / clicks) * 10000) / 100 : null,
+        purchaseConversionRatePct: clicks > 0 ? Math.round((purchases / clicks) * 10000) / 100 : null,
+      };
+    } catch (_) {
+      return {
+        range,
+        available: false,
+        source: 'unavailable',
+        attributionNote: 'Monitoring database query failed; recommendation delivery remains unaffected.',
+        impressions: null,
+        clicks: null,
+        addToCart: null,
+        purchases: null,
+        ctrPct: null,
+        addToCartRatePct: null,
+        purchaseConversionRatePct: null,
+      };
+    }
+  }
+
+  async getAlertsSnapshot(rawRange: unknown) {
+    const overview = await this.getOverview(rawRange);
+    return {
+      range: overview.range,
+      thresholds: this.getThresholds(),
+      alerts: Array.from(this.activeAlerts.values()).map((v) => v.item),
+    };
+  }
+
+  resetForTests(): void {
+    this.buckets.clear();
+    this.recentEvents.length = 0;
+    this.activeAlerts.clear();
+    this.lastMlInferenceAt = null;
+    this.lastPythonLatencyMs = null;
+    this.lastNodeErrorAt = null;
+    this.lastModelLoadedAt = null;
+    this.lastKnownModelLoaded = false;
+  }
+}
+
+export const recommendationMonitoringService = new RecommendationMonitoringService();

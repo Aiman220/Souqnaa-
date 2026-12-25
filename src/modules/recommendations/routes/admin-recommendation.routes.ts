@@ -31,3 +31,23 @@ adminRecommendationRoutes.post('/train', (req, res) =>
 adminRecommendationRoutes.post('/rollback', (req, res) =>
   adminRecommendationController.rollbackModel(req, res)
 );
+
+// ── Read-Only Recommendation Engine Monitoring APIs (ADMIN only) ──
+adminRecommendationRoutes.get('/monitoring/overview', (req, res) =>
+  adminRecommendationController.getMonitoringOverview(req, res)
+);
+adminRecommendationRoutes.get('/monitoring/performance', (req, res) =>
+  adminRecommendationController.getMonitoringPerformance(req, res)
+);
+adminRecommendationRoutes.get('/monitoring/model', (req, res) =>
+  adminRecommendationController.getMonitoringModel(req, res)
+);
+adminRecommendationRoutes.get('/monitoring/events', (req, res) =>
+  adminRecommendationController.getMonitoringEvents(req, res)
+);
+adminRecommendationRoutes.get('/monitoring/business', (req, res) =>
+  adminRecommendationController.getMonitoringBusiness(req, res)
+);
+adminRecommendationRoutes.get('/monitoring/alerts', (req, res) =>
+  adminRecommendationController.getMonitoringAlerts(req, res)
+);

@@ -621,6 +621,11 @@ export const createApp = (): Application => {
   app.get(`${config.apiPrefix}/ready`, readinessHandler);
 
   // Authoritative Telemetry & Performance Observability Endpoint (§1, §9)
+  // Protected behind admin authentication to prevent public disclosure of SQL snippets, cache errors, and latency internals.
+  const telemetryNoStore = (_req: Request, res: Response, next: express.NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+    next();
+  };
   const telemetryHandler = (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, private');
     res.json({
@@ -631,8 +636,8 @@ export const createApp = (): Application => {
       },
     });
   };
-  app.get('/telemetry/metrics', telemetryHandler);
-  app.get(`${config.apiPrefix}/telemetry/metrics`, telemetryHandler);
+  app.get('/telemetry/metrics', telemetryNoStore, authenticate, requireAdmin, telemetryHandler);
+  app.get(`${config.apiPrefix}/telemetry/metrics`, telemetryNoStore, authenticate, requireAdmin, telemetryHandler);
 
   // Admin-only deep PostgreSQL & Redis diagnostics (connections, locks, bloat, slow queries, WAL)
   app.get(

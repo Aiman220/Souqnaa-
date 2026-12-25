@@ -4,6 +4,7 @@ import { prisma } from '../../database/prisma';
 import { redis } from '../../database/redis';
 import { authenticate } from '../../middleware/auth.middleware';
 import { ResponseUtil } from '../../utils/response.util';
+import { UrlSecurityUtil } from '../../utils/url-security.util';
 import { AppError } from '../../middleware/error.middleware';
 import { checkoutLimiter } from '../../middleware/rate-limiter.middleware';
 import {
@@ -643,6 +644,23 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         const isProvActive = await remoteConfigService.isWalletProviderActive(String(walletProvider));
         if (!isProvActive) {
           throw new AppError(`مزود المحفظة الإلكترونية [${walletProvider}] معطل حالياً من قبل إدارة المنصة.`, 400, 'PROVIDER_DISABLED');
+        }
+      }
+      if (mappedPaymentMethod === PaymentMethodType.YEMENI_WALLET) {
+        const cleanReceiptUrl = typeof walletReceiptUrl === 'string' ? walletReceiptUrl.trim() : '';
+        if (!cleanReceiptUrl) {
+          throw new AppError(
+            'يرجى إرفاق صورة إشعار التحويل البنكي لإتمام الطلب.',
+            400,
+            'RECEIPT_REQUIRED'
+          );
+        }
+        if (!UrlSecurityUtil.isSafeUrl(cleanReceiptUrl)) {
+          throw new AppError(
+            'رابط إشعار التحويل غير صالح أو غير مسموح به لأسباب أمنية.',
+            400,
+            'INVALID_RECEIPT_URL'
+          );
         }
       }
     }
@@ -2034,6 +2052,11 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
         );
       }
 
+      const sanitizedReceiptUrl =
+        typeof walletReceiptUrl === 'string' && walletReceiptUrl.trim().length > 0
+          ? walletReceiptUrl.trim()
+          : null;
+
       const createdPayment = await tx.payment.create({
         data: {
           orderId: createdOrder.id,
@@ -2045,7 +2068,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
           walletProvider: effectiveProvider,
           walletSenderNumber: walletSenderNumber || null,
           walletTransactionRef: walletTransactionRef || null,
-          walletReceiptUrl: walletReceiptUrl || null,
+          walletReceiptUrl: sanitizedReceiptUrl,
         },
       });
 
@@ -2088,7 +2111,7 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
               walletProvider: effectiveProvider,
               walletSenderNumber,
               walletTransactionRef,
-              walletReceiptUrl,
+              walletReceiptUrl: sanitizedReceiptUrl,
               channel: 'MANUAL_WALLET_TRANSFER',
               submittedAt: new Date(),
             }),

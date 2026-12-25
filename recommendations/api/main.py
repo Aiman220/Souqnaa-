@@ -11,6 +11,7 @@ Production features:
   (so Render free/ephemeral disks stay fresh without needing a separate paid Cron/Disk)
 """
 
+import hashlib
 import hmac
 import json
 import os
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -83,6 +85,76 @@ def verify_internal_token(x_internal_token: str | None = Header(default=None)):
         return
     if not x_internal_token or not hmac.compare_digest(x_internal_token, expected):
         raise HTTPException(status_code=401, detail="Unauthorized internal request")
+
+
+def _download_verified_file(url: str, dest_path: str, max_bytes: int = 50 * 1024 * 1024, expected_sha256: str = "") -> bool:
+    if _is_production() and not url.lower().startswith("https://"):
+        print("[FastAPI] Refusing non-HTTPS artifact URL in production.")
+        return False
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    tmp_path = f"{dest_path}.tmp"
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "SOUQNAA-ML-ArtifactSync/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp, open(tmp_path, "wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError("Artifact exceeds maximum allowed size")
+                hasher.update(chunk)
+                out.write(chunk)
+        if expected_sha256 and not hmac.compare_digest(hasher.hexdigest().lower(), expected_sha256.strip().lower()):
+            raise ValueError("Artifact SHA-256 checksum mismatch")
+        os.replace(tmp_path, dest_path)
+        return True
+    except Exception as e:
+        print(f"[FastAPI] Artifact download skipped ({e}).")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        return False
+
+
+def _maybe_fetch_remote_artifact():
+    """
+    Optional persistent artifact hydration for ephemeral container filesystems (e.g. Render).
+    No-op unless REC_ML_ARTIFACT_URL and REC_ML_METADATA_URL are explicitly set.
+    """
+    artifact_url = os.getenv("REC_ML_ARTIFACT_URL", "").strip()
+    meta_url = os.getenv("REC_ML_METADATA_URL", "").strip()
+    eval_url = os.getenv("REC_ML_EVAL_URL", "").strip()
+    expected_sha = os.getenv("REC_ML_ARTIFACT_SHA256", "").strip()
+    if not artifact_url or not meta_url:
+        return
+
+    meta_dest = os.path.join(MODELS_DIR, "metadata.json")
+    if not _download_verified_file(meta_url, meta_dest, max_bytes=1024 * 1024):
+        return
+    try:
+        with open(meta_dest, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        version = meta.get("modelVersion", "model_v1")
+        if not version or "/" in version or "\\" in version or ".." in version:
+            print("[FastAPI] Rejected invalid modelVersion in remote metadata.json.")
+            return
+    except Exception:
+        return
+
+    if eval_url:
+        _download_verified_file(eval_url, os.path.join(MODELS_DIR, "evaluation_metrics.json"), max_bytes=1024 * 1024)
+
+    _download_verified_file(
+        artifact_url,
+        os.path.join(MODELS_DIR, f"{version}.pkl"),
+        max_bytes=50 * 1024 * 1024,
+        expected_sha256=expected_sha,
+    )
 
 
 def load_active_model():
@@ -200,6 +272,7 @@ def _scheduler_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _stop_scheduler.clear()
+    _maybe_fetch_remote_artifact()
     load_active_model()
     if (
         os.getenv("REC_ML_TRAIN_ON_BOOT", "false").lower() == "true"

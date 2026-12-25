@@ -129,10 +129,12 @@ router.post(
         );
       }
 
-      if (walletReceiptUrl && typeof walletReceiptUrl === 'string') {
-        if (!UrlSecurityUtil.isSafeUrl(walletReceiptUrl.trim())) {
-          throw new AppError('رابط إشعار التحويل غير صالح أو غير مسموح به لأسباب أمنية', 400, 'INVALID_RECEIPT_URL');
-        }
+      const cleanReceiptUrl = typeof walletReceiptUrl === 'string' ? walletReceiptUrl.trim() : '';
+      if (!cleanReceiptUrl) {
+        throw new AppError('يرجى إرفاق صورة إشعار التحويل البنكي لإتمام العملية', 400, 'RECEIPT_REQUIRED');
+      }
+      if (!UrlSecurityUtil.isSafeUrl(cleanReceiptUrl)) {
+        throw new AppError('رابط إشعار التحويل غير صالح أو غير مسموح به لأسباب أمنية', 400, 'INVALID_RECEIPT_URL');
       }
 
       const isProviderActive = await remoteConfigService.isWalletProviderActive(walletProvider);
@@ -160,7 +162,7 @@ router.post(
             walletProvider,
             walletSenderNumber,
             walletTransactionRef,
-            walletReceiptUrl,
+            walletReceiptUrl: cleanReceiptUrl,
           },
         });
       } else {
@@ -172,7 +174,7 @@ router.post(
             walletProvider,
             walletSenderNumber,
             walletTransactionRef,
-            walletReceiptUrl,
+            walletReceiptUrl: cleanReceiptUrl,
           },
         });
       }
@@ -188,7 +190,7 @@ router.post(
             walletProvider,
             walletSenderNumber,
             walletTransactionRef,
-            walletReceiptUrl,
+            walletReceiptUrl: cleanReceiptUrl,
             submittedAt: new Date(),
             userId: req.user!.userId,
           }),

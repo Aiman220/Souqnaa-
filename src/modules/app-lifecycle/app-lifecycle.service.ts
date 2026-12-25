@@ -209,6 +209,11 @@ export function validateUpdateConfigFields(
   if (iosUrl.includes('1680000001') || iosUrl.includes('1680000002') || iosUrl.includes('1680000003')) {
     warnings.push('رابط App Store يستخدم معرّفاً مؤقتاً (placeholder) — يرجى تحديثه بالمعرّف الحقيقي قبل الإطلاق.');
   }
+  if (parsedLatest && compareAppVersions(latestVersion, '1.80.37', latestBuild, 202610) < 0) {
+    warnings.push(
+      `ملاحظة SemVer: الإصدار ${latestVersion} (+${latestBuild}) أقدم رقمياً من خط الأساس الحالي 1.80.37 (+202610) لأن ${parsedLatest.minor} < 80 — لن يظهر كتحديث للتطبيقات المثبتة على 1.80.37.`
+    );
+  }
 
   let classification: 'NONE' | 'OPTIONAL' | 'MANDATORY' = 'NONE';
   if (fields.enabled !== false && parsedLatest && parsedMin) {
@@ -668,6 +673,14 @@ export class AppLifecycleService {
     // IMPORTANT: Never overwrite app_branding_config.appVersion here.
     // Published update config must stay strictly separated from installed app version.
 
+    // Keep app_update_configs_v1 in sync so Releases tab and Update Configs tab never diverge.
+    await this.syncManagedUpdateConfig(release.appType, release.platform, {
+      latestVersion: release.version,
+      latestBuildNumber: release.buildNumber,
+      releaseNotesAr: release.releaseNotesAr ?? undefined,
+      releaseNotesEn: release.releaseNotesEn ?? undefined,
+    }, 'release-sync');
+
     // Invalidate version gate policy cache & update config cache immediately
     this.clearPolicyCache();
     this.clearUpdateConfigCache();
@@ -773,6 +786,16 @@ export class AppLifecycleService {
       requestId
     );
 
+    // Keep app_update_configs_v1 in sync when edited via the legacy Version Policies tab
+    await this.syncManagedUpdateConfig(updated.appType, updated.platform, {
+      latestVersion: updated.latestVersion,
+      latestBuildNumber: updated.latestBuild,
+      minimumSupportedVersion: updated.minimumSupportedVersion,
+      minimumSupportedBuildNumber: updated.minimumSupportedBuild,
+      forceUpdate: updated.forceUpdateEnabled,
+      enabled: updated.active,
+    }, adminId);
+
     this.clearPolicyCache();
     this.clearUpdateConfigCache();
 
@@ -836,6 +859,36 @@ export class AppLifecycleService {
       JSON.stringify(updated),
       requestId
     );
+
+    // Keep app_update_configs_v1 store URL in sync when edited via Store Links tab
+    try {
+      const appTypeUpper = String(updated.appType).toUpperCase();
+      const platUpper = String(updated.platform).toUpperCase();
+      if (
+        (appTypeUpper === 'CUSTOMER' || appTypeUpper === 'SELLER') &&
+        (platUpper === 'ANDROID' || platUpper === 'IOS')
+      ) {
+        const map = { ...(await this.loadUpdateConfigsMap()) };
+        const urlField = platUpper === 'IOS' ? 'updateUrlIOS' : 'updateUrlAndroid';
+        let changed = false;
+        for (const p of ['ANDROID', 'IOS']) {
+          const k = `${appTypeUpper}:${p}`;
+          if (map[k]) {
+            changed = true;
+            map[k] = {
+              ...map[k],
+              draft: { ...map[k].draft, [urlField]: updated.storeUrl },
+              published: map[k].published
+                ? { ...map[k].published!, [urlField]: updated.storeUrl }
+                : null,
+            };
+          }
+        }
+        if (changed) {
+          await this.persistUpdateConfigsMap(map);
+        }
+      }
+    } catch (_) {}
 
     this.clearPolicyCache();
     this.clearUpdateConfigCache();
@@ -1557,6 +1610,52 @@ export class AppLifecycleService {
 
   clearUpdateConfigCache(): void {
     this.updateConfigCache = null;
+  }
+
+  private async syncManagedUpdateConfig(
+    appTypeRaw: string,
+    platformRaw: string,
+    fields: Partial<UpdateConfigFields>,
+    actorId: string
+  ): Promise<void> {
+    try {
+      const appTypeUpper = String(appTypeRaw).toUpperCase();
+      const platUpper = String(platformRaw).toUpperCase();
+      if (
+        (appTypeUpper !== 'CUSTOMER' && appTypeUpper !== 'SELLER') ||
+        (platUpper !== 'ANDROID' && platUpper !== 'IOS')
+      ) {
+        return;
+      }
+      const key = `${appTypeUpper}:${platUpper}`;
+      const map = { ...(await this.loadUpdateConfigsMap()) };
+      if (!map[key]) return;
+      const prev = map[key];
+      const nextVer = (prev.published?.configVersion ?? 0) + 1;
+      const nowIso = new Date().toISOString();
+      const definedFields = Object.fromEntries(
+        Object.entries(fields).filter(([, v]) => v !== undefined)
+      ) as Partial<UpdateConfigFields>;
+      map[key] = {
+        ...prev,
+        status: 'PUBLISHED',
+        hasUnpublishedChanges: false,
+        draft: {
+          ...prev.draft,
+          ...definedFields,
+          updatedBy: actorId,
+          updatedAt: nowIso,
+        },
+        published: {
+          ...(prev.published ?? prev.draft),
+          ...definedFields,
+          configVersion: nextVer,
+          publishedBy: actorId,
+          publishedAt: nowIso,
+        },
+      };
+      await this.persistUpdateConfigsMap(map);
+    } catch (_) {}
   }
 
   private assertStrictManagedTarget(

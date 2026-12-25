@@ -127,6 +127,22 @@ export class EventCollectorService {
       return false;
     }
 
+    // Optional explicit eventId idempotency guard to prevent duplicate event counting
+    const explicitEventId =
+      evt.metadata && typeof (evt.metadata as any).eventId === 'string'
+        ? (evt.metadata as any).eventId.trim().slice(0, 128)
+        : '';
+    if (explicitEventId) {
+      const idempKey = `dedupe:rec_evt_id:${explicitEventId}`;
+      if (inBatchSeen) {
+        if (inBatchSeen.has(idempKey)) return false;
+        inBatchSeen.add(idempKey);
+      }
+      const alreadySeen = await redisService.get(idempKey);
+      if (alreadySeen) return false;
+      await redisService.set(idempKey, '1', 86400);
+    }
+
     // Intra-batch deduplication for identical rapid events
     if (
       inBatchSeen &&
