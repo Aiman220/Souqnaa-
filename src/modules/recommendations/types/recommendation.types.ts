@@ -76,9 +76,40 @@ export interface RecommendationContext {
   userProfile?: any;
 }
 
+export type RecommendationSourceCode =
+  | 'LIGHTFM'
+  | 'ML_HYBRID'
+  | 'RULE_BASED'
+  | 'POPULARITY'
+  | 'TRENDING'
+  | 'COLD_START'
+  | 'CONTENT_BASED';
+
+export interface MlCallMeta {
+  attempted: boolean;
+  succeeded: boolean;
+  modelVersion: string | null;
+  candidateCount: number;
+  fallbackReason: string | null;
+}
+
+export interface RecommendationExecutionMeta {
+  isAuthenticated: boolean;
+  mlAttempted: boolean;
+  mlSucceeded: boolean;
+  mlContributed: boolean;
+  mlContributedCount: number;
+  modelVersion: string | null;
+  fallbackUsed: boolean;
+  fallbackReason: string | null;
+  primarySource: RecommendationSourceCode;
+  sectionSources: Record<string, RecommendationSourceCode>;
+}
+
 export interface CandidateProduct {
   productId: string;
   source: 'PERSONAL_HISTORY' | 'COLLABORATIVE' | 'SIMILAR' | 'POPULAR' | 'TRENDING' | 'CATEGORY' | 'SELLER' | 'FBT' | 'CAMPAIGN' | 'NEW_ARRIVALS' | 'LIGHTFM';
+  sources?: CandidateProduct['source'][];
   rawScore: number;
   sourceMetadata?: Record<string, any>;
 }

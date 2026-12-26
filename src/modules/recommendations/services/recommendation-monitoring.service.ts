@@ -30,7 +30,9 @@ export type FallbackReasonCode =
   | 'ml_disabled'
   | 'concurrency_limit'
   | 'empty_ml_response'
+  | 'ml_candidates_filtered_or_ineligible'
   | 'cold_start'
+  | 'rule_based_fallback'
   | 'classified_error';
 
 export type EngineSourceCode =
@@ -45,8 +47,12 @@ export interface RecommendationEventRecord {
   timestamp: string;
   surface: 'home' | 'product' | 'user';
   engineSource: EngineSourceCode;
+  isAuthenticated: boolean;
   mlAttempted: boolean;
   mlSucceeded: boolean;
+  mlContributed: boolean;
+  mlContributedCount: number;
+  modelVersion: string | null;
   fallbackUsed: boolean;
   fallbackReason: FallbackReasonCode | null;
   latencyMs: number;
@@ -59,13 +65,18 @@ export interface RecommendationEventRecord {
 interface MinuteBucket {
   epochMinute: number;
   requests: number;
+  authenticatedRequests: number;
   successes: number;
   failures: number;
   emptyResponses: number;
   mlAttempts: number;
   mlSuccesses: number;
   mlFailures: number;
+  mlContributedResponses: number;
+  mlContributedItems: number;
   fallbacks: number;
+  coldStartFallbacks: number;
+  ruleBasedFallbacks: number;
   apiLatencies: number[];
   pythonLatencies: number[];
   nodeRssMb: number | null;
@@ -131,20 +142,35 @@ export function normalizeFallbackReason(raw?: string | null): FallbackReasonCode
       return 'concurrency_limit';
     case 'empty_ml_response':
       return 'empty_ml_response';
+    case 'ml_candidates_filtered_or_ineligible':
+      return 'ml_candidates_filtered_or_ineligible';
     case 'cold_start':
       return 'cold_start';
+    case 'rule_based_fallback':
+      return 'rule_based_fallback';
     default:
       return 'classified_error';
   }
 }
 
-function calcStats(values: number[]): { avg: number | null; p95: number | null; min: number | null; max: number | null } {
-  if (values.length === 0) return { avg: null, p95: null, min: null, max: null };
+function calcStats(values: number[]): {
+  avg: number | null;
+  p50: number | null;
+  p95: number | null;
+  p99: number | null;
+  min: number | null;
+  max: number | null;
+} {
+  if (values.length === 0) return { avg: null, p50: null, p95: null, p99: null, min: null, max: null };
   const sorted = [...values].sort((a, b) => a - b);
   const sum = sorted.reduce((a, b) => a + b, 0);
+  const pct = (q: number) =>
+    Math.round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] * 100) / 100;
   return {
     avg: Math.round((sum / sorted.length) * 100) / 100,
-    p95: Math.round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] * 100) / 100,
+    p50: pct(0.5),
+    p95: pct(0.95),
+    p99: pct(0.99),
     min: Math.round(sorted[0] * 100) / 100,
     max: Math.round(sorted[sorted.length - 1] * 100) / 100,
   };
@@ -186,13 +212,18 @@ class RecommendationMonitoringService {
       b = {
         epochMinute,
         requests: 0,
+        authenticatedRequests: 0,
         successes: 0,
         failures: 0,
         emptyResponses: 0,
         mlAttempts: 0,
         mlSuccesses: 0,
         mlFailures: 0,
+        mlContributedResponses: 0,
+        mlContributedItems: 0,
         fallbacks: 0,
+        coldStartFallbacks: 0,
+        ruleBasedFallbacks: 0,
         apiLatencies: [],
         pythonLatencies: [],
         nodeRssMb: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
@@ -240,8 +271,12 @@ class RecommendationMonitoringService {
   recordRecommendationResponse(params: {
     surface: 'home' | 'product' | 'user';
     engineSource: EngineSourceCode;
+    isAuthenticated?: boolean;
     mlAttempted: boolean;
     mlSucceeded: boolean;
+    mlContributed?: boolean;
+    mlContributedCount?: number;
+    modelVersion?: string | null;
     fallbackUsed: boolean;
     fallbackReason?: string | null;
     latencyMs: number;
@@ -252,7 +287,11 @@ class RecommendationMonitoringService {
     try {
       const now = Date.now();
       const b = this.getOrCreateBucket(now);
+      const isAuth = Boolean(params.isAuthenticated);
+      const mlContributed = Boolean(params.mlContributed);
+      const mlContributedCount = Math.max(0, Math.floor(params.mlContributedCount || 0));
       b.requests++;
+      if (isAuth) b.authenticatedRequests++;
       if (params.isError) {
         b.failures++;
         this.lastNodeErrorAt = new Date(now).toISOString();
@@ -260,21 +299,34 @@ class RecommendationMonitoringService {
         b.successes++;
         if (params.isEmpty) b.emptyResponses++;
       }
+      if (mlContributed) {
+        b.mlContributedResponses++;
+        b.mlContributedItems += mlContributedCount;
+      }
+      const normalizedReason = normalizeFallbackReason(params.fallbackReason);
       if (params.fallbackUsed) {
         b.fallbacks++;
+        if (normalizedReason === 'cold_start' || params.engineSource === 'popularity_trending') {
+          b.coldStartFallbacks++;
+        } else {
+          b.ruleBasedFallbacks++;
+        }
       }
       const lat = Math.max(0, Math.round(params.latencyMs * 100) / 100);
       if (b.apiLatencies.length >= MAX_BUCKET_LATENCY_SAMPLES) b.apiLatencies.shift();
       b.apiLatencies.push(lat);
 
-      const normalizedReason = normalizeFallbackReason(params.fallbackReason);
       const evt: RecommendationEventRecord = {
         id: `rec_evt_${++this.eventSeq}_${now}`,
         timestamp: new Date(now).toISOString(),
         surface: params.surface,
         engineSource: params.engineSource,
+        isAuthenticated: isAuth,
         mlAttempted: params.mlAttempted,
         mlSucceeded: params.mlSucceeded,
+        mlContributed,
+        mlContributedCount,
+        modelVersion: params.modelVersion || null,
         fallbackUsed: params.fallbackUsed,
         fallbackReason: normalizedReason,
         latencyMs: lat,
@@ -303,24 +355,34 @@ class RecommendationMonitoringService {
   private aggregateWindow(range: MonitoringRange) {
     const buckets = this.getWindowBuckets(range);
     let requests = 0;
+    let authenticatedRequests = 0;
     let successes = 0;
     let failures = 0;
     let emptyResponses = 0;
     let mlAttempts = 0;
     let mlSuccesses = 0;
     let mlFailures = 0;
+    let mlContributedResponses = 0;
+    let mlContributedItems = 0;
     let fallbacks = 0;
+    let coldStartFallbacks = 0;
+    let ruleBasedFallbacks = 0;
     const allApiLat: number[] = [];
     const allPyLat: number[] = [];
     for (const b of buckets) {
       requests += b.requests;
+      authenticatedRequests += b.authenticatedRequests;
       successes += b.successes;
       failures += b.failures;
       emptyResponses += b.emptyResponses;
       mlAttempts += b.mlAttempts;
       mlSuccesses += b.mlSuccesses;
       mlFailures += b.mlFailures;
+      mlContributedResponses += b.mlContributedResponses;
+      mlContributedItems += b.mlContributedItems;
       fallbacks += b.fallbacks;
+      coldStartFallbacks += b.coldStartFallbacks;
+      ruleBasedFallbacks += b.ruleBasedFallbacks;
       allApiLat.push(...b.apiLatencies);
       allPyLat.push(...b.pythonLatencies);
     }
@@ -344,23 +406,40 @@ class RecommendationMonitoringService {
     return {
       buckets,
       requests,
+      authenticatedRequests,
       successes,
       failures,
       emptyResponses,
       mlAttempts,
       mlSuccesses,
       mlFailures,
+      mlContributedResponses,
+      mlContributedItems,
       fallbacks,
+      coldStartFallbacks,
+      ruleBasedFallbacks,
       timeoutCount,
       engineDistribution,
       fallbackReasons,
       mlSuccessRatePct: mlAttempts > 0 ? Math.round((mlSuccesses / mlAttempts) * 10000) / 100 : null,
+      mlContributionRatePct:
+        authenticatedRequests > 0
+          ? Math.round((mlContributedResponses / authenticatedRequests) * 10000) / 100
+          : null,
       fallbackRatePct: requests > 0 ? Math.round((fallbacks / requests) * 10000) / 100 : null,
+      coldStartFallbackRatePct:
+        requests > 0 ? Math.round((coldStartFallbacks / requests) * 10000) / 100 : null,
+      ruleBasedFallbackRatePct:
+        requests > 0 ? Math.round((ruleBasedFallbacks / requests) * 10000) / 100 : null,
       emptyRatePct: successes > 0 ? Math.round((emptyResponses / successes) * 10000) / 100 : null,
       avgLatencyMs: apiLat.avg,
+      p50LatencyMs: apiLat.p50,
       p95LatencyMs: apiLat.p95,
+      p99LatencyMs: apiLat.p99,
       pythonAvgLatencyMs: pyLat.avg,
+      pythonP50LatencyMs: pyLat.p50,
       pythonP95LatencyMs: pyLat.p95,
+      pythonP99LatencyMs: pyLat.p99,
     };
   }
 
@@ -436,11 +515,45 @@ class RecommendationMonitoringService {
       (process.env.REC_ML_ARTIFACT_URL || '').trim() &&
         (process.env.REC_ML_METADATA_URL || '').trim()
     );
-    const artifactStorageType = remoteArtifactConfigured
-      ? 'persistent_https_object_store'
-      : localArtifactExists
-        ? 'ephemeral_local_disk'
-        : 'none';
+    const dbArtifactIsDurable =
+      typeof dbModel?.artifactPath === 'string' &&
+      (dbModel.artifactPath.startsWith('s3://') || dbModel.artifactPath.startsWith('https://'));
+    const artifactStorageType =
+      localMeta?.storageType === 's3_r2_private' || dbArtifactIsDurable
+        ? 's3_r2_private'
+        : remoteArtifactConfigured
+          ? 'persistent_https_object_store'
+          : localArtifactExists
+            ? 'ephemeral_local_disk'
+            : 'none';
+    const durableArtifactConfigured =
+      artifactStorageType === 's3_r2_private' ||
+      artifactStorageType === 'persistent_https_object_store';
+
+    const evalSampleSizes = effectiveEval?.sampleSizes || (effectiveEval
+      ? {
+          uniqueUsers: null,
+          evalUsers: null,
+          trainPairs: typeof effectiveEval.trainPairs === 'number' ? effectiveEval.trainPairs : null,
+          testPairs: typeof effectiveEval.testPairs === 'number' ? effectiveEval.testPairs : null,
+          uniqueItems: null,
+          catalogSize: null,
+          purchaseEvents: null,
+          candidateAvailabilityPct: null,
+        }
+      : null);
+    const evaluationSufficiencyStatus =
+      typeof effectiveEval?.evaluationSufficiencyStatus === 'string'
+        ? effectiveEval.evaluationSufficiencyStatus
+        : typeof effectiveEval?.sufficiencyPassed === 'boolean'
+          ? (effectiveEval.sufficiencyPassed ? 'SUFFICIENT' : 'INSUFFICIENT_DATA')
+          : effectiveEval?.status === 'INSUFFICIENT_DATA'
+            ? 'INSUFFICIENT_DATA'
+            : 'UNVERIFIED_LEGACY';
+    const sufficiencyReasons = Array.isArray(effectiveEval?.sufficiencyReasons)
+      ? effectiveEval.sufficiencyReasons
+      : [];
+    const ndcg10DeltaCi95 = effectiveEval?.ndcg10DeltaCi95 || null;
 
     return {
       modelName: localMeta?.algorithm || dbModel?.algorithm || 'LIGHTFM_WARP_HYBRID',
@@ -450,22 +563,29 @@ class RecommendationMonitoringService {
         pythonHealth.dataSource !== 'unknown' && pythonHealth.dataSource !== 'none'
           ? pythonHealth.dataSource
           : localMeta?.dataSource || dbModel?.trainingDataRange || null,
-      artifactAvailable: localArtifactExists || remoteArtifactConfigured,
+      artifactAvailable: localArtifactExists || durableArtifactConfigured,
       artifactStorageType,
-      durableArtifactConfigured: remoteArtifactConfigured,
+      durableArtifactConfigured,
+      artifactSha256: typeof localMeta?.sha256 === 'string' ? localMeta.sha256.slice(0, 16) : null,
       lastSuccessfulModelLoadAt: this.lastModelLoadedAt,
       lastEvaluationAt: localMeta?.trainedAt || (dbModel?.trainedAt ? new Date(dbModel.trainedAt).toISOString() : null),
       ndcg10,
       popularityBaselineNdcg10: baselineNdcg10,
+      ndcg10DeltaCi95,
+      evalSampleSizes,
+      evaluationSufficiencyStatus,
+      sufficiencyReasons,
       qualityGatePassed: beatsBaseline,
       qualityGateStatus: effectiveEval?.status || (beatsBaseline === null ? 'NOT_EVALUATED' : beatsBaseline ? 'PASSED' : 'FAILED'),
       promotionStatus: dbModel?.isProduction
         ? 'PROMOTED_IN_DB'
-        : beatsBaseline === false
-          ? 'BLOCKED_BELOW_BASELINE'
-          : modelVersion
-            ? 'STAGED_NOT_PROMOTED'
-            : 'NO_MODEL',
+        : evaluationSufficiencyStatus === 'INSUFFICIENT_DATA'
+          ? 'BLOCKED_INSUFFICIENT_DATA'
+          : beatsBaseline === false
+            ? 'BLOCKED_BELOW_BASELINE'
+            : modelVersion
+              ? 'STAGED_NOT_PROMOTED'
+              : 'NO_MODEL',
       dbUnavailable,
       readOnlyNotice: 'Model activation, retraining, and promotion are intentionally disabled on this monitoring view.',
     };
@@ -710,6 +830,7 @@ class RecommendationMonitoringService {
       telemetrySource: agg.requests > 0 ? 'live_in_memory' : 'no_traffic_in_window',
       metrics: {
         totalRequests: agg.requests,
+        authenticatedRequests: agg.authenticatedRequests,
         successfulResponses: agg.successes,
         failedRequests: agg.failures,
         emptyResponses: agg.emptyResponses,
@@ -717,13 +838,22 @@ class RecommendationMonitoringService {
         mlSuccesses: agg.mlSuccesses,
         mlFailures: agg.mlFailures,
         mlSuccessRatePct: agg.mlSuccessRatePct,
+        mlContributedResponses: agg.mlContributedResponses,
+        mlContributedItems: agg.mlContributedItems,
+        mlContributionRatePct: agg.mlContributionRatePct,
         fallbackResponses: agg.fallbacks,
         fallbackRatePct: agg.fallbackRatePct,
+        coldStartFallbackRatePct: agg.coldStartFallbackRatePct,
+        ruleBasedFallbackRatePct: agg.ruleBasedFallbackRatePct,
         emptyRatePct: agg.emptyRatePct,
         avgLatencyMs: agg.avgLatencyMs,
+        p50LatencyMs: agg.p50LatencyMs,
         p95LatencyMs: agg.p95LatencyMs,
+        p99LatencyMs: agg.p99LatencyMs,
         pythonAvgLatencyMs: agg.pythonAvgLatencyMs,
+        pythonP50LatencyMs: agg.pythonP50LatencyMs,
         pythonP95LatencyMs: agg.pythonP95LatencyMs,
+        pythonP99LatencyMs: agg.pythonP99LatencyMs,
       },
       resources: {
         nodeRssMb,

@@ -228,7 +228,13 @@ export class PythonBridgeService {
     userId: string,
     limit: number,
     timeoutMs: number
-  ): Promise<{ ok: boolean; retryable: boolean; reason?: string; recs: Array<{ productId: string; score: number }> }> {
+  ): Promise<{
+    ok: boolean;
+    retryable: boolean;
+    reason?: string;
+    modelVersion: string | null;
+    recs: Array<{ productId: string; score: number }>;
+  }> {
     const { baseUrl, internalToken } = this.getServiceEndpoint(timeoutMs);
     const target = new URL('/recommendations/user', baseUrl);
     const client = target.protocol === 'https:' ? https : http;
@@ -243,7 +249,13 @@ export class PythonBridgeService {
 
     return new Promise((resolve) => {
       let settled = false;
-      const done = (val: { ok: boolean; retryable: boolean; reason?: string; recs: Array<{ productId: string; score: number }> }) => {
+      const done = (val: {
+        ok: boolean;
+        retryable: boolean;
+        reason?: string;
+        modelVersion: string | null;
+        recs: Array<{ productId: string; score: number }>;
+      }) => {
         if (!settled) {
           settled = true;
           resolve(val);
@@ -269,10 +281,17 @@ export class PythonBridgeService {
             if (status === 200) {
               try {
                 const parsed = JSON.parse(body);
-                const rawRecs = Array.isArray(parsed?.recommendations) ? parsed.recommendations : [];
+                if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.recommendations)) {
+                  done({ ok: false, retryable: false, reason: 'invalid_ml_response', modelVersion: null, recs: [] });
+                  return;
+                }
+                const modelVersion =
+                  typeof parsed.modelVersion === 'string' && parsed.modelVersion.trim().length > 0
+                    ? parsed.modelVersion.trim()
+                    : null;
                 const seen = new Set<string>();
                 const validRecs: Array<{ productId: string; score: number }> = [];
-                for (const r of rawRecs) {
+                for (const r of parsed.recommendations) {
                   if (
                     r &&
                     typeof r.productId === 'string' &&
@@ -289,27 +308,33 @@ export class PythonBridgeService {
                 }
                 const emptyReason =
                   validRecs.length === 0
-                    ? (parsed?.modelVersion === 'rule_fallback' ? 'no_model_loaded' : 'empty_ml_response')
+                    ? (modelVersion === 'rule_fallback' ? 'no_model_loaded' : 'empty_ml_response')
                     : undefined;
-                done({ ok: true, retryable: false, reason: emptyReason, recs: validRecs });
+                done({ ok: true, retryable: false, reason: emptyReason, modelVersion, recs: validRecs });
               } catch {
-                done({ ok: false, retryable: false, reason: 'ml_error', recs: [] });
+                done({ ok: false, retryable: false, reason: 'invalid_ml_response', modelVersion: null, recs: [] });
               }
             } else if (status >= 500) {
-              done({ ok: false, retryable: true, reason: 'ml_error', recs: [] });
+              done({ ok: false, retryable: true, reason: 'ml_error', modelVersion: null, recs: [] });
             } else {
               // 400/401/403/404 are non-retryable configuration/client errors
-              done({ ok: false, retryable: false, reason: status === 401 || status === 403 ? 'ml_auth_error' : 'ml_error', recs: [] });
+              done({
+                ok: false,
+                retryable: false,
+                reason: status === 401 || status === 403 ? 'ml_auth_error' : 'ml_error',
+                modelVersion: null,
+                recs: [],
+              });
             }
           });
         }
       );
 
-      req.on('error', () => done({ ok: false, retryable: true, reason: 'ml_unavailable', recs: [] }));
+      req.on('error', () => done({ ok: false, retryable: true, reason: 'ml_unavailable', modelVersion: null, recs: [] }));
       req.on('timeout', () => {
         req.destroy();
         // Do not retry after a timeout to avoid piling up slow inference calls
-        done({ ok: false, retryable: false, reason: 'timeout', recs: [] });
+        done({ ok: false, retryable: false, reason: 'timeout', modelVersion: null, recs: [] });
       });
 
       req.write(postData);
@@ -318,31 +343,36 @@ export class PythonBridgeService {
   }
 
   /**
-   * Request Hybrid ML inference from internal Python service (127.0.0.1:8001).
-   * Enforces: feature gate, max concurrency cap, strict timeout, 1 limited retry on
-   * transient 5xx/connection error, 30s circuit breaker, and strict output validation.
+   * Detailed per-request ML inference call returning recommendations plus exact
+   * attribution metadata so callers never confuse fallback/empty responses with ML hits.
    */
-  async getPythonRecommendations(
+  async getPythonRecommendationsDetailed(
     userId: string,
     limit = 20,
     options?: { timeoutMs?: number }
-  ): Promise<Array<{ productId: string; score: number }>> {
+  ): Promise<{
+    recs: Array<{ productId: string; score: number }>;
+    attempted: boolean;
+    succeeded: boolean;
+    modelVersion: string | null;
+    fallbackReason: string | null;
+  }> {
     if (!this.isEnabled()) {
       this.recordFallback('ml_disabled');
-      return [];
+      return { recs: [], attempted: false, succeeded: false, modelVersion: null, fallbackReason: 'ml_disabled' };
     }
     if (!userId) {
-      return [];
+      return { recs: [], attempted: false, succeeded: false, modelVersion: null, fallbackReason: null };
     }
     if (this.isCircuitOpen()) {
       this.recordFallback('circuit_open');
-      return [];
+      return { recs: [], attempted: true, succeeded: false, modelVersion: null, fallbackReason: 'circuit_open' };
     }
 
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
     if (this.inFlight >= this.getMaxConcurrency()) {
       this.recordFallback('concurrency_limit');
-      return [];
+      return { recs: [], attempted: true, succeeded: false, modelVersion: null, fallbackReason: 'concurrency_limit' };
     }
 
     const { timeoutMs } = this.getServiceEndpoint(options?.timeoutMs);
@@ -354,33 +384,48 @@ export class PythonBridgeService {
         if (res.ok) {
           this.resetCircuit();
           const mlLatency = Date.now() - mlStart;
-          if (res.recs.length === 0 && res.reason) {
-            this.recordFallback(res.reason);
+          if (res.recs.length === 0) {
+            const fb = res.reason || 'empty_ml_response';
+            this.recordFallback(fb);
             void import('./recommendation-monitoring.service')
-              .then((m) => m.recommendationMonitoringService.recordMlInference({ succeeded: false, latencyMs: mlLatency, reason: res.reason }))
+              .then((m) => m.recommendationMonitoringService.recordMlInference({ succeeded: false, latencyMs: mlLatency, reason: fb }))
               .catch(() => {});
-          } else {
-            this.lastFallbackReason = 'none';
-            void import('./recommendation-monitoring.service')
-              .then((m) => m.recommendationMonitoringService.recordMlInference({ succeeded: true, latencyMs: mlLatency }))
-              .catch(() => {});
+            return { recs: [], attempted: true, succeeded: false, modelVersion: res.modelVersion, fallbackReason: fb };
           }
-          return res.recs;
+          this.lastFallbackReason = 'none';
+          void import('./recommendation-monitoring.service')
+            .then((m) => m.recommendationMonitoringService.recordMlInference({ succeeded: true, latencyMs: mlLatency }))
+            .catch(() => {});
+          return { recs: res.recs, attempted: true, succeeded: true, modelVersion: res.modelVersion, fallbackReason: null };
         }
         if (!res.retryable || attempt === PythonBridgeService.MAX_RETRIES) {
           const mlLatency = Date.now() - mlStart;
+          const fb = res.reason || 'ml_error';
           this.openCircuit();
-          this.recordFallback(res.reason || 'ml_error');
+          this.recordFallback(fb);
           void import('./recommendation-monitoring.service')
-            .then((m) => m.recommendationMonitoringService.recordMlInference({ succeeded: false, latencyMs: mlLatency, reason: res.reason || 'ml_error' }))
+            .then((m) => m.recommendationMonitoringService.recordMlInference({ succeeded: false, latencyMs: mlLatency, reason: fb }))
             .catch(() => {});
-          return [];
+          return { recs: [], attempted: true, succeeded: false, modelVersion: null, fallbackReason: fb };
         }
       }
-      return [];
+      return { recs: [], attempted: true, succeeded: false, modelVersion: null, fallbackReason: 'ml_error' };
     } finally {
       this.inFlight = Math.max(0, this.inFlight - 1);
     }
+  }
+
+  /**
+   * Request Hybrid ML inference from internal Python service (127.0.0.1:8001).
+   * Backward-compatible wrapper around getPythonRecommendationsDetailed().
+   */
+  async getPythonRecommendations(
+    userId: string,
+    limit = 20,
+    options?: { timeoutMs?: number }
+  ): Promise<Array<{ productId: string; score: number }>> {
+    const detailed = await this.getPythonRecommendationsDetailed(userId, limit, options);
+    return detailed.recs;
   }
 
   /**

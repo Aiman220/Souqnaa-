@@ -16,6 +16,7 @@ import hmac
 import json
 import os
 import pickle
+import re
 import subprocess
 import sys
 import threading
@@ -58,8 +59,17 @@ ALLOWED_TRAINING_SCRIPTS = {
     "train_and_promote.py",
 }
 
+VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
 model_instance = None
 model_metadata = {}
+model_load_state = {
+    "lastSuccessfulLoadAt": None,
+    "lastLoadError": None,
+    "artifactSha256": None,
+    "artifactStorageType": "none",
+    "sufficiencyStatus": None,
+}
 model_lock = threading.Lock()
 training_state = {
     "running": False,
@@ -85,6 +95,21 @@ def verify_internal_token(x_internal_token: str | None = Header(default=None)):
         return
     if not x_internal_token or not hmac.compare_digest(x_internal_token, expected):
         raise HTTPException(status_code=401, detail="Unauthorized internal request")
+
+
+def _is_valid_version(version: str) -> bool:
+    return bool(version and VERSION_PATTERN.match(version) and ".." not in version)
+
+
+def _compute_file_sha256(file_path: str) -> str:
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def _download_verified_file(url: str, dest_path: str, max_bytes: int = 50 * 1024 * 1024, expected_sha256: str = "") -> bool:
@@ -121,44 +146,87 @@ def _download_verified_file(url: str, dest_path: str, max_bytes: int = 50 * 1024
         return False
 
 
-def _maybe_fetch_remote_artifact():
+def _maybe_fetch_remote_artifact() -> bool:
     """
     Optional persistent artifact hydration for ephemeral container filesystems (e.g. Render).
     No-op unless REC_ML_ARTIFACT_URL and REC_ML_METADATA_URL are explicitly set.
+    Stages files into MODELS_DIR only after checksum and version validation pass.
     """
     artifact_url = os.getenv("REC_ML_ARTIFACT_URL", "").strip()
     meta_url = os.getenv("REC_ML_METADATA_URL", "").strip()
     eval_url = os.getenv("REC_ML_EVAL_URL", "").strip()
     expected_sha = os.getenv("REC_ML_ARTIFACT_SHA256", "").strip()
     if not artifact_url or not meta_url:
-        return
+        return False
 
-    meta_dest = os.path.join(MODELS_DIR, "metadata.json")
-    if not _download_verified_file(meta_url, meta_dest, max_bytes=1024 * 1024):
-        return
+    tmp_meta_dest = os.path.join(MODELS_DIR, ".metadata.incoming.json")
+    if not _download_verified_file(meta_url, tmp_meta_dest, max_bytes=1024 * 1024):
+        model_load_state["lastLoadError"] = "remote_metadata_fetch_failed"
+        return False
     try:
-        with open(meta_dest, "r", encoding="utf-8") as f:
+        with open(tmp_meta_dest, "r", encoding="utf-8") as f:
             meta = json.load(f)
-        version = meta.get("modelVersion", "model_v1")
-        if not version or "/" in version or "\\" in version or ".." in version:
+        version = str(meta.get("modelVersion", ""))
+        if not _is_valid_version(version):
             print("[FastAPI] Rejected invalid modelVersion in remote metadata.json.")
-            return
+            model_load_state["lastLoadError"] = "invalid_remote_model_version"
+            try:
+                os.remove(tmp_meta_dest)
+            except Exception:
+                pass
+            return False
+        meta_sha = str(meta.get("sha256", "")).strip()
+        if not expected_sha and meta_sha:
+            expected_sha = meta_sha
     except Exception:
-        return
+        model_load_state["lastLoadError"] = "invalid_remote_metadata_json"
+        return False
+
+    model_dest = os.path.join(MODELS_DIR, f"{version}.pkl")
+    if not _download_verified_file(
+        artifact_url,
+        model_dest,
+        max_bytes=50 * 1024 * 1024,
+        expected_sha256=expected_sha,
+    ):
+        model_load_state["lastLoadError"] = "remote_artifact_fetch_or_checksum_failed"
+        try:
+            os.remove(tmp_meta_dest)
+        except Exception:
+            pass
+        return False
 
     if eval_url:
         _download_verified_file(eval_url, os.path.join(MODELS_DIR, "evaluation_metrics.json"), max_bytes=1024 * 1024)
 
-    _download_verified_file(
-        artifact_url,
-        os.path.join(MODELS_DIR, f"{version}.pkl"),
-        max_bytes=50 * 1024 * 1024,
-        expected_sha256=expected_sha,
-    )
+    os.replace(tmp_meta_dest, os.path.join(MODELS_DIR, "metadata.json"))
+    model_load_state["artifactStorageType"] = "persistent_https_object_store"
+    return True
 
 
-def load_active_model():
+def load_active_model(preserve_last_good: bool = True):
+    """
+    Loads the active model artifact with strict version, integrity (SHA-256),
+    and quality-gate checks. When `preserve_last_good=True` and a model is already
+    loaded in memory, a missing/corrupted/invalid candidate artifact will NEVER
+    replace or wipe the running last-known-good model.
+    """
     global model_instance, model_metadata
+    with model_lock:
+        had_good_model = model_instance is not None
+
+    def _keep_or_clear(err_code: str, candidate_meta: dict | None = None):
+        global model_instance, model_metadata
+        with model_lock:
+            model_load_state["lastLoadError"] = err_code
+            if preserve_last_good and model_instance is not None:
+                print(f"[FastAPI] Keeping last-known-good model '{model_metadata.get('modelVersion', 'unknown')}' ({err_code}).")
+                return
+            model_instance = None
+            if candidate_meta is not None:
+                model_metadata = candidate_meta
+            model_load_state["artifactSha256"] = None
+
     meta_path = os.path.join(MODELS_DIR, 'metadata.json')
     loaded_meta = {}
     if os.path.exists(meta_path):
@@ -167,65 +235,96 @@ def load_active_model():
                 loaded_meta = json.load(f)
         except Exception as e:
             print(f"[FastAPI] Warning reading metadata.json ({e}).")
-            loaded_meta = {}
+            _keep_or_clear("invalid_metadata_json")
+            return
 
-    version = loaded_meta.get('modelVersion', 'model_v1')
-    if not version or '/' in version or '\\' in version or '..' in version:
-        with model_lock:
-            model_instance = None
-            model_metadata = loaded_meta
+    version = str(loaded_meta.get('modelVersion', 'model_v1'))
+    if not _is_valid_version(version):
+        _keep_or_clear("invalid_model_version", loaded_meta)
         return
 
     if _is_production() and loaded_meta.get("dataSource") == "synthetic":
         print("[FastAPI] Refusing to load synthetic model artifact in production.")
-        with model_lock:
-            model_instance = None
-            model_metadata = loaded_meta
+        _keep_or_clear("synthetic_artifact_blocked", loaded_meta)
         return
 
-    # In production, only serve a model that passed holdout promotion (unless explicitly allowed)
+    # In production, enforce quality gate & optional sufficiency metadata
     eval_path = os.path.join(MODELS_DIR, 'evaluation_metrics.json')
     allow_below = os.getenv("REC_ML_ALLOW_BELOW_BASELINE", "").lower() == "true"
-    if _is_production() and not allow_below and os.path.exists(eval_path):
+    allow_insufficient = os.getenv("REC_ML_ALLOW_INSUFFICIENT_DATA", "").lower() == "true"
+    eval_report = None
+    if os.path.exists(eval_path):
         try:
             with open(eval_path, 'r', encoding='utf-8') as f:
                 eval_report = json.load(f)
-            if (
-                eval_report.get("status") != "EVALUATED_HOLDOUT"
-                or not eval_report.get("beatsPopularityNDCG10", False)
-            ):
-                print(
-                    "[FastAPI] Model did not beat popularity baseline; keeping rule-based fallback active."
-                )
-                with model_lock:
-                    model_instance = None
-                    model_metadata = loaded_meta
-                return
         except Exception:
-            pass
+            eval_report = None
+
+    if eval_report:
+        model_load_state["sufficiencyStatus"] = eval_report.get("evaluationSufficiencyStatus") or eval_report.get("status")
+        if _is_production() and not allow_below:
+            status = eval_report.get("status")
+            suff_passed = eval_report.get("sufficiencyPassed")
+            if status == "INSUFFICIENT_DATA" and not allow_insufficient:
+                print("[FastAPI] Model evaluation marked INSUFFICIENT_DATA; blocking load.")
+                _keep_or_clear("insufficient_evaluation_data", loaded_meta)
+                return
+            if suff_passed is False and not allow_insufficient:
+                print("[FastAPI] Model evaluation failed minimum sufficiency thresholds; blocking load.")
+                _keep_or_clear("insufficient_evaluation_data", loaded_meta)
+                return
+            if (
+                status not in ("EVALUATED_HOLDOUT", None)
+                or (status == "EVALUATED_HOLDOUT" and not eval_report.get("beatsPopularityNDCG10", False))
+            ):
+                print("[FastAPI] Model did not beat popularity baseline; keeping safe state.")
+                _keep_or_clear("quality_gate_failed", loaded_meta)
+                return
 
     model_path = os.path.join(MODELS_DIR, f"{version}.pkl")
-    loaded_instance = None
-    if os.path.exists(model_path):
-        try:
-            class _SafeRecommenderUnpickler(pickle.Unpickler):
-                def find_class(self, module, name):
-                    if name == 'SouqnaHybridRecommender':
-                        return train_lightfm.SouqnaHybridRecommender
-                    return super().find_class(module, name)
+    if not os.path.exists(model_path):
+        print("[FastAPI] No model artifact found on disk.")
+        _keep_or_clear("artifact_missing", loaded_meta if not had_good_model else None)
+        return
 
-            with open(model_path, 'rb') as f:
-                loaded_instance = _SafeRecommenderUnpickler(f).load()
-            print(f"[FastAPI] Loaded active recommendation model: {version}")
-        except Exception as e:
-            print(f"[FastAPI] Warning loading model ({e}). Serving empty fallback.")
-            loaded_instance = None
-    else:
-        print("[FastAPI] No model artifact found on boot. Serving empty fallback.")
+    # Verify SHA-256 checksum whenever provided by metadata or environment
+    actual_sha = _compute_file_sha256(model_path)
+    expected_sha = str(os.getenv("REC_ML_ARTIFACT_SHA256", "") or loaded_meta.get("sha256", "")).strip()
+    if expected_sha and not hmac.compare_digest(actual_sha.lower(), expected_sha.lower()):
+        print(f"[FastAPI] Artifact SHA-256 mismatch for {version}; rejecting artifact.")
+        _keep_or_clear("artifact_checksum_mismatch")
+        return
 
+    try:
+        class _SafeRecommenderUnpickler(pickle.Unpickler):
+            def find_class(self, module, name):
+                if name == 'SouqnaHybridRecommender':
+                    return train_lightfm.SouqnaHybridRecommender
+                return super().find_class(module, name)
+
+        with open(model_path, 'rb') as f:
+            loaded_instance = _SafeRecommenderUnpickler(f).load()
+        if not hasattr(loaded_instance, "predict") or not callable(loaded_instance.predict):
+            raise ValueError("Loaded artifact does not expose a callable predict() method")
+        print(f"[FastAPI] Loaded active recommendation model: {version} (sha256={actual_sha[:12]}...)")
+    except Exception as e:
+        print(f"[FastAPI] Warning loading model ({e}).")
+        _keep_or_clear("artifact_corrupted_or_unreadable")
+        return
+
+    remote_configured = bool(
+        os.getenv("REC_ML_ARTIFACT_URL", "").strip() and os.getenv("REC_ML_METADATA_URL", "").strip()
+    )
     with model_lock:
         model_instance = loaded_instance
         model_metadata = loaded_meta
+        model_load_state["lastSuccessfulLoadAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        model_load_state["lastLoadError"] = None
+        model_load_state["artifactSha256"] = actual_sha
+        model_load_state["artifactStorageType"] = (
+            loaded_meta.get("storageType")
+            or ("persistent_https_object_store" if remote_configured else "ephemeral_local_disk")
+        )
 
 
 def _run_background_retrain():
@@ -321,6 +420,11 @@ async def health_check():
         "modelVersion": version,
         "algorithm": algo,
         "dataSource": source,
+        "lastSuccessfulLoadAt": model_load_state["lastSuccessfulLoadAt"],
+        "lastLoadError": model_load_state["lastLoadError"],
+        "artifactSha256": model_load_state["artifactSha256"][:16] if model_load_state["artifactSha256"] else None,
+        "artifactStorageType": model_load_state["artifactStorageType"],
+        "sufficiencyStatus": model_load_state["sufficiencyStatus"],
         "trainingRunning": training_state["running"],
         "lastTrainingStatus": training_state["lastStatus"],
     }
@@ -328,13 +432,16 @@ async def health_check():
 
 @app.post("/models/reload", dependencies=[Depends(verify_internal_token)])
 async def reload_model():
-    load_active_model()
+    _maybe_fetch_remote_artifact()
+    load_active_model(preserve_last_good=True)
     with model_lock:
         return {
             "success": True,
             "modelLoaded": model_instance is not None,
             "modelVersion": model_metadata.get("modelVersion", "none"),
             "dataSource": model_metadata.get("dataSource", "unknown"),
+            "lastLoadError": model_load_state["lastLoadError"],
+            "artifactSha256": model_load_state["artifactSha256"][:16] if model_load_state["artifactSha256"] else None,
         }
 
 

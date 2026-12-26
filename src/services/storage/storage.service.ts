@@ -172,7 +172,7 @@ class CloudflareR2StorageService implements IStorageService {
 
   isPrivatePrefix(key: string): boolean {
     const k = this.cleanKey(key);
-    return /^(chat|refunds|support|disputes|documents|reports|customer-deposits|finance_proofs|refund-evidence|seller-verification|withdrawals)\//.test(k);
+    return /^(private|ml-models|chat|refunds|support|disputes|documents|reports|customer-deposits|finance_proofs|refund-evidence|seller-verification|withdrawals)\//.test(k);
   }
 
   async createPresignedDownloadUrl(key: string, expiresIn = 3600): Promise<string> {

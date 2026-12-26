@@ -70,7 +70,7 @@ export class RecommendationRankerV2 {
     const config = recommendationConfigManager.getConfig();
     const weights = config.rankingWeights;
 
-    // Group candidate sources per product
+    // Group candidate sources per product (preserving merged provenance without altering scores)
     const productSourcesMap = new Map<string, { sources: Set<string>; maxRawScore: number }>();
     for (const c of candidates) {
       if (!productSourcesMap.has(c.productId)) {
@@ -78,6 +78,9 @@ export class RecommendationRankerV2 {
       }
       const item = productSourcesMap.get(c.productId)!;
       item.sources.add(c.source);
+      if (Array.isArray(c.sources)) {
+        for (const s of c.sources) item.sources.add(s);
+      }
       if (c.rawScore > item.maxRawScore) item.maxRawScore = c.rawScore;
     }
 
@@ -244,6 +247,13 @@ export class RecommendationRankerV2 {
         sourceType: 'CATEGORY_POPULAR',
         sourceName: catName,
         sourceNameAr: catNameAr,
+      };
+    }
+    if (sources.includes('LIGHTFM')) {
+      return {
+        reason: 'Picked for your interests',
+        reasonAr: 'مختار وفق اهتماماتك',
+        sourceType: 'ML_PERSONALIZED',
       };
     }
     return {

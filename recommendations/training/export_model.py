@@ -6,7 +6,9 @@ and registers the model in PostgreSQL using the real schema from DATABASE_URL.
 """
 
 import argparse
+import hashlib
 import os
+import subprocess
 import sys
 import json
 import psycopg2
@@ -42,7 +44,40 @@ DATA_DIR = os.path.join(OUTPUT_DIR, '../data')
 MODELS_DIR = os.path.join(OUTPUT_DIR, '../models')
 
 
-def export_and_register_model(allow_synthetic: bool = False):
+def _compute_sha256(file_path: str) -> str:
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _upload_to_durable_store(models_dir: str) -> dict:
+    """
+    Uploads model binary + metadata + evaluation report to the private S3/R2 store
+    using the backend's existing Node @aws-sdk/client-s3 helper (no boto3 needed).
+    """
+    backend_root = os.path.abspath(os.path.join(OUTPUT_DIR, '../..'))
+    cli_js = os.path.join(backend_root, 'dist/scripts/ml-artifact-cli.js')
+    if os.path.exists(cli_js):
+        cmd = ['node', cli_js, 'upload', models_dir]
+    else:
+        cmd = ['npx', 'ts-node', os.path.join(backend_root, 'scripts/ml-artifact-cli.ts'), 'upload', models_dir]
+    try:
+        proc = subprocess.run(cmd, cwd=backend_root, capture_output=True, text=True, timeout=120)
+        stdout = (proc.stdout or '').strip().splitlines()
+        payload = json.loads(stdout[-1]) if stdout else {'ok': False, 'reason': 'empty_cli_output'}
+        if proc.returncode != 0 and payload.get('ok'):
+            payload['ok'] = False
+        return payload
+    except Exception as e:
+        return {'ok': False, 'reason': f'upload_bridge_error:{str(e)[:120]}'}
+
+
+def export_and_register_model(allow_synthetic: bool = False, require_durable_store: bool | None = None):
     meta_path = os.path.join(MODELS_DIR, 'metadata.json')
     if not os.path.exists(meta_path):
         raise FileNotFoundError(f"metadata.json not found at {meta_path}. Run train_lightfm.py first.")
@@ -67,11 +102,51 @@ def export_and_register_model(allow_synthetic: bool = False):
 
     model_version = meta.get('modelVersion', 'model_v1')
     algorithm = meta.get('algorithm', 'LIGHTFM_WARP_HYBRID')
-    artifact_path = os.path.join(MODELS_DIR, f"{model_version}.pkl")
-    if not os.path.exists(artifact_path):
-        raise FileNotFoundError(f"Model artifact not found at {artifact_path}")
+    local_artifact_path = os.path.join(MODELS_DIR, f"{model_version}.pkl")
+    if not os.path.exists(local_artifact_path):
+        raise FileNotFoundError(f"Model artifact not found at {local_artifact_path}")
 
-    parameters = json.dumps(meta.get('parameters', {}))
+    artifact_sha256 = _compute_sha256(local_artifact_path)
+    meta['sha256'] = artifact_sha256
+    meta['sizeBytes'] = os.path.getsize(local_artifact_path)
+    with open(meta_path, 'w', encoding='utf-8') as f:
+        json.dump(meta, f, indent=2)
+
+    if require_durable_store is None:
+        require_durable_store = os.getenv('REC_ML_REQUIRE_DURABLE_STORE', 'true').lower() == 'true'
+
+    storage_provider = os.getenv('REC_ML_STORAGE_PROVIDER', os.getenv('STORAGE_PROVIDER', 'local')).lower()
+    durable_configured = storage_provider in ('s3', 'r2') and bool(
+        os.getenv('AWS_ACCESS_KEY_ID') or os.getenv('REC_ML_S3_ACCESS_KEY_ID')
+    )
+
+    artifact_path = local_artifact_path
+    storage_type = 'ephemeral_local_disk'
+    if durable_configured:
+        upload_res = _upload_to_durable_store(MODELS_DIR)
+        if not upload_res.get('ok'):
+            reason = upload_res.get('reason', 'unknown')
+            raise RuntimeError(
+                f"[export_model] Refusing promotion: durable artifact upload/verification failed ({reason})."
+            )
+        artifact_path = upload_res.get('storageUri') or local_artifact_path
+        storage_type = 's3_r2_private'
+        meta['storageType'] = storage_type
+        meta['durableUri'] = artifact_path
+        with open(meta_path, 'w', encoding='utf-8') as f:
+            json.dump(meta, f, indent=2)
+    elif require_durable_store and os.getenv('ENV', os.getenv('NODE_ENV', 'development')).lower() == 'production':
+        raise RuntimeError(
+            "[export_model] Refusing production promotion without durable object storage configured "
+            "(set STORAGE_PROVIDER=s3 + R2/S3 credentials, or explicitly override REC_ML_REQUIRE_DURABLE_STORE=false)."
+        )
+
+    params_obj = dict(meta.get('parameters', {}))
+    params_obj['sha256'] = artifact_sha256
+    params_obj['storageType'] = storage_type
+    params_obj['durable'] = storage_type == 's3_r2_private'
+
+    parameters = json.dumps(params_obj)
     metrics = json.dumps(meta.get('metrics', {}))
     training_range = meta.get('dataSource', 'postgresql')
 

@@ -75,13 +75,15 @@ def run_pipeline(
     report = run_evaluation()
 
     status = report.get("status", "UNKNOWN")
+    sufficiency_passed = bool(report.get("sufficiencyPassed", status == "EVALUATED_HOLDOUT"))
+    pair_overlap = int(report.get("pairOverlapCount", 0) or 0)
     beats_baseline = bool(report.get("beatsPopularityNDCG10", False))
     allow_below = os.getenv("REC_ML_ALLOW_BELOW_BASELINE", "").lower() == "true"
 
-    if status == "EVALUATED_HOLDOUT" and (beats_baseline or force_register or allow_below):
+    if status == "EVALUATED_HOLDOUT" and sufficiency_passed and pair_overlap == 0 and (beats_baseline or force_register or allow_below):
         print(
             f"[train_and_promote] Promoting {model_version} "
-            f"(beatsPopularity={beats_baseline}, force={force_register}, allowBelow={allow_below})..."
+            f"(beatsPopularity={beats_baseline}, sufficiencyPassed={sufficiency_passed}, force={force_register}, allowBelow={allow_below})..."
         )
         export_and_register_model(allow_synthetic=False)
         if notify_reload:
@@ -90,9 +92,16 @@ def run_pipeline(
 
     print(
         f"[train_and_promote] Skipping promotion of {model_version} "
-        f"(status={status}, beatsPopularityNDCG10={beats_baseline}). Rule-based engine remains primary."
+        f"(status={status}, sufficiencyPassed={sufficiency_passed}, pairOverlap={pair_overlap}, "
+        f"beatsPopularityNDCG10={beats_baseline}). Rule-based engine remains primary."
     )
-    return {"status": status, "promoted": False, "beatsPopularityNDCG10": beats_baseline, "metrics": report}
+    return {
+        "status": status,
+        "promoted": False,
+        "sufficiencyPassed": sufficiency_passed,
+        "beatsPopularityNDCG10": beats_baseline,
+        "metrics": report,
+    }
 
 
 if __name__ == "__main__":

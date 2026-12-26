@@ -1,6 +1,9 @@
 import { prisma } from '../../../database/prisma';
 import { redisService } from '../../../database/redis';
 import {
+  MlCallMeta,
+  RecommendationExecutionMeta,
+  RecommendationSourceCode,
   RecommendationType,
   RecommendationSectionDto,
   RecommendationContext,
@@ -35,9 +38,31 @@ export class RecommendationService {
    * and strict cross-section deduplication + placement accuracy.
    */
   async getHomeSections(context: RecommendationContext): Promise<RecommendationSectionDto[]> {
+    const res = await this.getHomeSectionsWithMeta(context);
+    return res.sections;
+  }
+
+  async getHomeSectionsWithMeta(context: RecommendationContext): Promise<{
+    sections: RecommendationSectionDto[];
+    meta: RecommendationExecutionMeta;
+  }> {
+    const isAuthenticated = Boolean(context.userId);
+    const makeEmptyMeta = (fallbackReason: string | null = null): RecommendationExecutionMeta => ({
+      isAuthenticated,
+      mlAttempted: false,
+      mlSucceeded: false,
+      mlContributed: false,
+      mlContributedCount: 0,
+      modelVersion: null,
+      fallbackUsed: false,
+      fallbackReason,
+      primarySource: isAuthenticated ? 'RULE_BASED' : 'COLD_START',
+      sectionSources: {},
+    });
+
     // Immediate empty guard when destination has zero serviceable stores
     if (context.serviceableStoreIds !== undefined && context.serviceableStoreIds.length === 0) {
-      return [];
+      return { sections: [], meta: makeEmptyMeta('no_serviceable_stores') };
     }
 
     const remoteSettings = await recommendationConfigManager.getRemoteSettings({
@@ -45,7 +70,7 @@ export class RecommendationService {
       forceRefresh: context.forceRefresh,
     });
     if (!remoteSettings.recommendations_enabled) {
-      return [];
+      return { sections: [], meta: makeEmptyMeta('recommendations_disabled') };
     }
     const cacheTtlSeconds = remoteSettings.recommendation_cache_ttl;
 
@@ -78,7 +103,20 @@ export class RecommendationService {
     if (!context.forceRefresh && !hasPrivateSignals) {
       const cached = await redisService.getJson<RecommendationSectionDto[]>(cacheKey);
       if (cached && Array.isArray(cached) && cached.length > 0) {
-        return cached;
+        const cachedMeta = await redisService.getJson<RecommendationExecutionMeta>(`${cacheKey}:meta`);
+        if (cachedMeta && typeof cachedMeta === 'object') {
+          return { sections: cached, meta: cachedMeta };
+        }
+        const hasMlCached = cached.some((s) => typeof s.algorithm === 'string' && /lightfm|ml_hybrid/i.test(s.algorithm));
+        const hasColdCached = cached.some((s) => s.algorithm === 'cold_start_curation' || s.algorithm === 'catalog_fallback');
+        return {
+          sections: cached,
+          meta: {
+            ...makeEmptyMeta(hasMlCached ? null : hasColdCached ? 'cold_start' : null),
+            mlContributed: hasMlCached,
+            primarySource: hasMlCached ? 'ML_HYBRID' : hasColdCached ? 'COLD_START' : 'RULE_BASED',
+          },
+        };
       }
     }
 
@@ -155,6 +193,13 @@ export class RecommendationService {
       cityId: context.cityId,
     });
 
+    const mlMeta: MlCallMeta = {
+      attempted: false,
+      succeeded: false,
+      modelVersion: null,
+      candidateCount: 0,
+      fallbackReason: null,
+    };
     const [
       newArrivalsAll,
       forYouCandidates,
@@ -169,6 +214,7 @@ export class RecommendationService {
         trendingCandidates: trendingPromise,
         popularCandidates: popularPromise,
         newArrivalCandidates: newArrivalCandidatesPromise,
+        mlMetaOut: mlMeta,
       }),
       trendingPromise,
       popularPromise,
@@ -254,12 +300,16 @@ export class RecommendationService {
     const cartSet = new Set(context.cartProductIds || []);
     const seenHomeIds = new Set<string>(cartSet);
 
+    const sectionSources: Record<string, RecommendationSourceCode> = {};
+    let totalMlContributedCount = 0;
+
     // ── Section 1: NEW ARRIVALS (Always freshest active inventory first) ──────
     const newArrivals = uniqueById(
       newArrivalsRaw.filter((p) => !cartSet.has(p.id) && isProductAvailable(p, storeIdSet))
     ).slice(0, 10);
     if (newArrivals.length > 0) {
       newArrivals.forEach((p) => seenHomeIds.add(p.id));
+      sectionSources['rec_sec_new_arrivals'] = 'RULE_BASED';
       sections.push({
         id: 'rec_sec_new_arrivals',
         type: RecommendationType.NEW_ARRIVALS,
@@ -371,9 +421,13 @@ export class RecommendationService {
       12,
       seenHomeIds
     );
-    const hasPersonalizedCandidates = diversifiedForYou.some(
-      (c) => c.personalizationScore > 0.05
-    );
+    const forYouMlCount = diversifiedForYou.filter(
+      (c) => Array.isArray(c.candidateSources) && c.candidateSources.includes('LIGHTFM')
+    ).length;
+    totalMlContributedCount += forYouMlCount;
+    const forYouMlContributed = isAuthenticated && mlMeta.succeeded && forYouMlCount > 0;
+    const hasPersonalizedCandidates =
+      diversifiedForYou.some((c) => c.personalizationScore > 0.05) || forYouMlContributed;
     const isPersonalized =
       Boolean(
         context.userId ||
@@ -381,8 +435,19 @@ export class RecommendationService {
           (userProfile?.totalInteractions ?? 0) > 0
       ) && hasPersonalizedCandidates;
 
+    const forYouAlgorithm = forYouMlContributed
+      ? 'ml_hybrid'
+      : isPersonalized
+        ? 'hybrid_ranker_v2'
+        : 'cold_start_curation';
+
     if (diversifiedForYou.length > 0) {
       diversifiedForYou.forEach((c) => seenHomeIds.add(c.productId));
+      sectionSources['rec_sec_for_you'] = forYouMlContributed
+        ? 'ML_HYBRID'
+        : isPersonalized
+          ? 'RULE_BASED'
+          : 'COLD_START';
       sections.push({
         id: 'rec_sec_for_you',
         type: RecommendationType.FOR_YOU,
@@ -395,21 +460,28 @@ export class RecommendationService {
           ? 'مختارة خصيصاً بناءً على اهتماماتك وتصفحك'
           : 'تشكيلة متميزة من المنتجات الأكثر طلباً وإقبالاً',
         products: diversifiedForYou.map((c) => c.product),
-        items: diversifiedForYou.map((c) => ({
-          product: c.product,
-          score: c.finalScore,
-          explanation: isPersonalized
-            ? c.explanation
-            : {
-                reason: 'Top Pick in SOUQNAA',
-                reasonAr: 'من المنتجات الأكثر طلباً في سوقناا',
-                sourceType: 'POPULAR_SELECTION',
-              },
-          algorithm: isPersonalized ? 'hybrid_ranker_v2' : 'cold_start_curation',
-        })),
+        items: diversifiedForYou.map((c) => {
+          const itemHasMl =
+            isAuthenticated &&
+            mlMeta.succeeded &&
+            Array.isArray(c.candidateSources) &&
+            c.candidateSources.includes('LIGHTFM');
+          return {
+            product: c.product,
+            score: c.finalScore,
+            explanation: isPersonalized
+              ? c.explanation
+              : {
+                  reason: 'Top Pick in SOUQNAA',
+                  reasonAr: 'من المنتجات الأكثر طلباً في سوقناا',
+                  sourceType: 'POPULAR_SELECTION',
+                },
+            algorithm: itemHasMl ? 'lightfm_hybrid' : forYouAlgorithm,
+          };
+        }),
         hasMore: true,
         nextCursor: 'cursor_for_you_p2',
-        algorithm: isPersonalized ? 'hybrid_ranker_v2' : 'cold_start_curation',
+        algorithm: forYouAlgorithm,
       });
     }
 
@@ -443,6 +515,7 @@ export class RecommendationService {
     }
     if (diversifiedTrending.length > 0) {
       diversifiedTrending.forEach((c) => seenHomeIds.add(c.productId));
+      sectionSources['rec_sec_trending'] = 'TRENDING';
       sections.push({
         id: 'rec_sec_trending',
         type: RecommendationType.TRENDING,
@@ -490,6 +563,7 @@ export class RecommendationService {
     }
     if (diversifiedPopular.length > 0) {
       diversifiedPopular.forEach((c) => seenHomeIds.add(c.productId));
+      sectionSources['rec_sec_popular'] = 'POPULARITY';
       sections.push({
         id: 'rec_sec_popular',
         type: RecommendationType.POPULAR,
@@ -645,6 +719,7 @@ export class RecommendationService {
 
       if (finalHomeSimilar.length > 0) {
         finalHomeSimilar.forEach((p) => seenHomeIds.add(p.id));
+        sectionSources['rec_sec_similar_products'] = 'CONTENT_BASED';
         const anchorEn = similarAnchorProd.nameEn || 'Featured Item';
         const anchorAr = similarAnchorProd.nameAr || 'منتج مميز';
         sections.push({
@@ -687,6 +762,7 @@ export class RecommendationService {
       if (finalHomeFbt.length > 0) {
         const hasExactPairs = finalHomeFbt.some((p: any) => p.isExactAssociation === true);
         finalHomeFbt.forEach((p) => seenHomeIds.add(p.id));
+        sectionSources['rec_sec_frequently_bought'] = hasExactPairs ? 'RULE_BASED' : 'CONTENT_BASED';
         const anchorEn = fbtAnchorProd.nameEn || 'Popular Item';
         const anchorAr = fbtAnchorProd.nameAr || 'منتج شائع';
         sections.push({
@@ -771,12 +847,43 @@ export class RecommendationService {
     }
 
     const filteredSections = sections.filter((sec) => sec.products && sec.products.length > 0);
+    const mlContributed = isAuthenticated && mlMeta.succeeded && totalMlContributedCount > 0;
+    const primarySource: RecommendationSourceCode = mlContributed
+      ? 'ML_HYBRID'
+      : sectionSources['rec_sec_for_you'] === 'COLD_START' || !isAuthenticated
+        ? 'COLD_START'
+        : sectionSources['rec_sec_for_you'] === 'RULE_BASED'
+          ? 'RULE_BASED'
+          : sectionSources['rec_sec_popular']
+            ? 'POPULARITY'
+            : 'RULE_BASED';
+    const fallbackUsed = !mlContributed;
+    const fallbackReason = mlContributed
+      ? null
+      : mlMeta.fallbackReason ||
+        (!isAuthenticated ? 'cold_start' : mlMeta.succeeded ? 'ml_candidates_filtered_or_ineligible' : 'rule_based_fallback');
+
+    const meta: RecommendationExecutionMeta = {
+      isAuthenticated,
+      mlAttempted: mlMeta.attempted,
+      mlSucceeded: mlMeta.succeeded,
+      mlContributed,
+      mlContributedCount: totalMlContributedCount,
+      modelVersion: mlMeta.modelVersion,
+      fallbackUsed,
+      fallbackReason,
+      primarySource,
+      sectionSources,
+    };
 
     // Cache assembled sections using Remote Config TTL (invalidated immediately on product/user mutations)
     if (!hasPrivateSignals && cacheTtlSeconds > 0) {
-      await redisService.setJson(cacheKey, filteredSections, cacheTtlSeconds);
+      await Promise.allSettled([
+        redisService.setJson(cacheKey, filteredSections, cacheTtlSeconds),
+        redisService.setJson(`${cacheKey}:meta`, meta, cacheTtlSeconds),
+      ]);
     }
-    return filteredSections;
+    return { sections: filteredSections, meta };
   }
 
   /**
@@ -939,15 +1046,52 @@ export class RecommendationService {
     recentlyViewed: any[];
     becauseYouBought: any[];
   }> {
+    const res = await this.getUserRecommendationsWithMeta(userId, context);
+    return res.data;
+  }
+
+  async getUserRecommendationsWithMeta(
+    userId: string,
+    context: RecommendationContext
+  ): Promise<{
+    data: {
+      personalized: any[];
+      wishlist: any[];
+      recentlyViewed: any[];
+      becauseYouBought: any[];
+    };
+    meta: RecommendationExecutionMeta;
+  }> {
     const storeIdSet = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
     if (storeIdSet && storeIdSet.size === 0) {
-      return { personalized: [], wishlist: [], recentlyViewed: [], becauseYouBought: [] };
+      return {
+        data: { personalized: [], wishlist: [], recentlyViewed: [], becauseYouBought: [] },
+        meta: {
+          isAuthenticated: true,
+          mlAttempted: false,
+          mlSucceeded: false,
+          mlContributed: false,
+          mlContributedCount: 0,
+          modelVersion: null,
+          fallbackUsed: false,
+          fallbackReason: 'no_serviceable_stores',
+          primarySource: 'RULE_BASED',
+          sectionSources: {},
+        },
+      };
     }
 
     const activeWhere = buildActiveProductWhere(context.serviceableStoreIds);
+    const mlMeta: MlCallMeta = {
+      attempted: false,
+      succeeded: false,
+      modelVersion: null,
+      candidateCount: 0,
+      fallbackReason: null,
+    };
 
     const [candidates, wishlistItems, recentEvents, pastOrders] = await Promise.all([
-      candidateGeneratorService.generateCandidates({ ...context, userId }, 60),
+      candidateGeneratorService.generateCandidates({ ...context, userId }, 60, { mlMetaOut: mlMeta }),
       prisma.wishlistItem.findMany({
         where: { wishlist: { userId } },
         select: { productId: true },
@@ -998,9 +1142,11 @@ export class RecommendationService {
       ),
     ]);
 
-    const personalized = diversityRerankerService
-      .rerankAndDiversify(ranked, context, 15)
-      .map((c) => c.product);
+    const diversifiedPersonalized = diversityRerankerService.rerankAndDiversify(ranked, context, 15);
+    const mlContributedCount = diversifiedPersonalized.filter(
+      (c) => Array.isArray(c.candidateSources) && c.candidateSources.includes('LIGHTFM')
+    ).length;
+    const personalized = diversifiedPersonalized.map((c) => c.product);
 
     const seenWishlistIds = new Set<string>();
     const wishlistRecs = wishlistSimBatches
@@ -1039,11 +1185,33 @@ export class RecommendationService {
     const formatted = await formatProductsWithCampaigns(Array.from(uniqueMap.values()));
     const lookup = new Map<string, any>(formatted.map((p: any) => [p.id, p]));
 
+    const mlContributed = mlMeta.succeeded && mlContributedCount > 0;
     return {
-      personalized: personalized.map((p) => lookup.get(p.id) || p),
-      wishlist: wishlistRecs.map((p) => lookup.get(p.id) || p),
-      recentlyViewed: recentlyViewed.map((p) => lookup.get(p.id) || p),
-      becauseYouBought: becauseYouBought.map((p) => lookup.get(p.id) || p),
+      data: {
+        personalized: personalized.map((p) => lookup.get(p.id) || p),
+        wishlist: wishlistRecs.map((p) => lookup.get(p.id) || p),
+        recentlyViewed: recentlyViewed.map((p) => lookup.get(p.id) || p),
+        becauseYouBought: becauseYouBought.map((p) => lookup.get(p.id) || p),
+      },
+      meta: {
+        isAuthenticated: true,
+        mlAttempted: mlMeta.attempted,
+        mlSucceeded: mlMeta.succeeded,
+        mlContributed,
+        mlContributedCount,
+        modelVersion: mlMeta.modelVersion,
+        fallbackUsed: !mlContributed,
+        fallbackReason: mlContributed
+          ? null
+          : mlMeta.fallbackReason || (mlMeta.succeeded ? 'ml_candidates_filtered_or_ineligible' : 'rule_based_fallback'),
+        primarySource: mlContributed ? 'ML_HYBRID' : 'RULE_BASED',
+        sectionSources: {
+          personalized: mlContributed ? 'ML_HYBRID' : 'RULE_BASED',
+          wishlist: 'CONTENT_BASED',
+          recentlyViewed: 'RULE_BASED',
+          becauseYouBought: 'RULE_BASED',
+        },
+      },
     };
   }
 

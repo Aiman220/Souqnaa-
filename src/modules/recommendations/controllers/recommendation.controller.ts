@@ -5,7 +5,6 @@ import { recommendationService } from '../services/recommendation.service';
 import { eventCollectorService } from '../services/event-collector.service';
 import { RecommendationContext, EventIngestionDto } from '../types/recommendation.types';
 import { backendTelemetry } from '../../../services/telemetry/backend-telemetry.service';
-import { pythonBridgeService } from '../services/python-bridge.service';
 import { recommendationMonitoringService } from '../services/recommendation-monitoring.service';
 
 export class RecommendationController {
@@ -80,38 +79,36 @@ export class RecommendationController {
         forceRefresh,
       };
 
-      const sections = await recommendationService.getHomeSections(context);
-      const hasMl = sections.some((s) =>
-        typeof s.algorithm === 'string' && /lightfm|ml_hybrid/i.test(s.algorithm)
-      );
-      const hasColdStartFallback = sections.some(
-        (s) => s.algorithm === 'cold_start_curation' || s.algorithm === 'catalog_fallback'
-      );
-      const engineSource = hasMl
+      const { sections, meta } = await recommendationService.getHomeSectionsWithMeta(context);
+      const engineSource = meta.mlContributed
         ? 'ml_hybrid'
-        : hasColdStartFallback
+        : meta.primarySource === 'COLD_START' || meta.primarySource === 'POPULARITY'
           ? 'popular_fallback'
           : 'rule_based';
-      const fallbackReason = hasMl
-        ? undefined
-        : pythonBridgeService.getLastFallbackReason() !== 'none'
-          ? pythonBridgeService.getLastFallbackReason()
-          : (hasColdStartFallback ? 'cold_start' : undefined);
+      const monitoringSource = meta.mlContributed
+        ? 'python_ml'
+        : meta.primarySource === 'COLD_START' || meta.primarySource === 'POPULARITY'
+          ? 'popularity_trending'
+          : 'rule_based';
       const durationMs = Date.now() - startMs;
       backendTelemetry.recordRecommendationRequest({
         surface: 'home',
         engineSource,
         durationMs,
         isEmpty: sections.length === 0,
-        fallbackReason,
+        fallbackReason: meta.fallbackReason || undefined,
       });
       recommendationMonitoringService.recordRecommendationResponse({
         surface: 'home',
-        engineSource: hasMl ? 'python_ml' : hasColdStartFallback ? 'popularity_trending' : 'rule_based',
-        mlAttempted: Boolean(userId && pythonBridgeService.isEnabled()),
-        mlSucceeded: hasMl,
-        fallbackUsed: !hasMl,
-        fallbackReason,
+        engineSource: monitoringSource,
+        isAuthenticated: meta.isAuthenticated,
+        mlAttempted: meta.mlAttempted,
+        mlSucceeded: meta.mlSucceeded,
+        mlContributed: meta.mlContributed,
+        mlContributedCount: meta.mlContributedCount,
+        modelVersion: meta.modelVersion,
+        fallbackUsed: meta.fallbackUsed,
+        fallbackReason: meta.fallbackReason,
         latencyMs: durationMs,
         isEmpty: sections.length === 0,
         isError: false,
@@ -287,30 +284,31 @@ export class RecommendationController {
         serviceableStoreIds,
       };
 
-      const recommendations = await recommendationService.getUserRecommendations(userId, context);
+      const { data: recommendations, meta } = await recommendationService.getUserRecommendationsWithMeta(userId, context);
       const isEmpty =
         (!recommendations.personalized || recommendations.personalized.length === 0) &&
         (!recommendations.wishlist || recommendations.wishlist.length === 0) &&
         (!recommendations.recentlyViewed || recommendations.recentlyViewed.length === 0) &&
         (!recommendations.becauseYouBought || recommendations.becauseYouBought.length === 0);
-      const fbReason = pythonBridgeService.getLastFallbackReason();
       const durationMs = Date.now() - startMs;
-      const mlAttempted = Boolean(pythonBridgeService.isEnabled());
-      const mlSucceeded = mlAttempted && fbReason === 'none';
       backendTelemetry.recordRecommendationRequest({
         surface: 'user',
-        engineSource: mlSucceeded ? 'ml_hybrid' : 'rule_based',
+        engineSource: meta.mlContributed ? 'ml_hybrid' : 'rule_based',
         durationMs,
         isEmpty,
-        fallbackReason: fbReason !== 'none' ? fbReason : undefined,
+        fallbackReason: meta.fallbackReason || undefined,
       });
       recommendationMonitoringService.recordRecommendationResponse({
         surface: 'user',
-        engineSource: mlSucceeded ? 'mixed_hybrid' : 'rule_based',
-        mlAttempted,
-        mlSucceeded,
-        fallbackUsed: !mlSucceeded,
-        fallbackReason: fbReason !== 'none' ? fbReason : undefined,
+        engineSource: meta.mlContributed ? 'mixed_hybrid' : 'rule_based',
+        isAuthenticated: true,
+        mlAttempted: meta.mlAttempted,
+        mlSucceeded: meta.mlSucceeded,
+        mlContributed: meta.mlContributed,
+        mlContributedCount: meta.mlContributedCount,
+        modelVersion: meta.modelVersion,
+        fallbackUsed: meta.fallbackUsed,
+        fallbackReason: meta.fallbackReason,
         latencyMs: durationMs,
         isEmpty,
         isError: false,

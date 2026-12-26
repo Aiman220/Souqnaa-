@@ -1,6 +1,6 @@
 import { prisma } from '../../../database/prisma';
 import { redisService } from '../../../database/redis';
-import { CandidateProduct, RecommendationContext } from '../types/recommendation.types';
+import { CandidateProduct, MlCallMeta, RecommendationContext } from '../types/recommendation.types';
 import { featureStoreService } from './feature-store.service';
 import { contentSimilarityService } from './content-similarity.service';
 import { associationRulesService } from './association-rules.service';
@@ -20,6 +20,7 @@ export class CandidateGeneratorService {
       trendingCandidates?: CandidateProduct[] | Promise<CandidateProduct[]>;
       popularCandidates?: CandidateProduct[] | Promise<CandidateProduct[]>;
       newArrivalCandidates?: CandidateProduct[] | Promise<CandidateProduct[]>;
+      mlMetaOut?: MlCallMeta;
     }
   ): Promise<CandidateProduct[]> {
     if (context.serviceableStoreIds !== undefined && context.serviceableStoreIds.length === 0) {
@@ -39,10 +40,29 @@ export class CandidateGeneratorService {
 
     const candidateMap = new Map<string, CandidateProduct>();
 
+    // Preserve ALL contributing channel sources across dedupe (without changing rawScore or ranking math)
     const addCandidate = (cand: CandidateProduct) => {
       const existing = candidateMap.get(cand.productId);
-      if (!existing || cand.rawScore > existing.rawScore) {
-        candidateMap.set(cand.productId, cand);
+      if (!existing) {
+        candidateMap.set(cand.productId, {
+          ...cand,
+          sources: cand.sources ? Array.from(new Set([cand.source, ...cand.sources])) : [cand.source],
+        });
+        return;
+      }
+      const mergedSources = Array.from(
+        new Set([
+          ...(existing.sources || [existing.source]),
+          ...(cand.sources || [cand.source]),
+        ])
+      );
+      if (cand.rawScore > existing.rawScore) {
+        candidateMap.set(cand.productId, {
+          ...cand,
+          sources: mergedSources,
+        });
+      } else {
+        existing.sources = mergedSources;
       }
     };
 
@@ -70,7 +90,12 @@ export class CandidateGeneratorService {
         ? this.getPersonalHistoryCandidates(enrichedContext)
         : Promise.resolve([]),
       remoteSettings.personalized_recommendations_enabled
-        ? this.getLightFmCandidates(enrichedContext, 40, remoteSettings.recommendation_timeout_ms)
+        ? this.getLightFmCandidates(
+            enrichedContext,
+            40,
+            remoteSettings.recommendation_timeout_ms,
+            preloaded?.mlMetaOut
+          )
         : Promise.resolve([]),
       remoteSettings.trending_products_enabled
         ? (preloaded?.trendingCandidates
@@ -124,7 +149,8 @@ export class CandidateGeneratorService {
   private async getLightFmCandidates(
     context: RecommendationContext,
     limit = 40,
-    timeoutMs?: number
+    timeoutMs?: number,
+    mlMetaOut?: MlCallMeta
   ): Promise<CandidateProduct[]> {
     if (
       !context.userId ||
@@ -132,27 +158,53 @@ export class CandidateGeneratorService {
       !recommendationConfigManager.getFlag('mlRecommendations.enabled') ||
       !recommendationConfigManager.getFlag('lightfm.enabled')
     ) {
+      if (mlMetaOut) {
+        mlMetaOut.attempted = false;
+        mlMetaOut.succeeded = false;
+        mlMetaOut.modelVersion = null;
+        mlMetaOut.candidateCount = 0;
+        mlMetaOut.fallbackReason = !context.userId
+          ? 'cold_start'
+          : !pythonBridgeService.isEnabled()
+            ? 'ml_disabled'
+            : null;
+      }
       return [];
     }
 
     try {
-      const mlRecs = await pythonBridgeService.getPythonRecommendations(context.userId, limit, {
+      const detailed = await pythonBridgeService.getPythonRecommendationsDetailed(context.userId, limit, {
         timeoutMs,
       });
-      if (!mlRecs || mlRecs.length === 0) return [];
+      if (mlMetaOut) {
+        mlMetaOut.attempted = detailed.attempted;
+        mlMetaOut.succeeded = detailed.succeeded;
+        mlMetaOut.modelVersion = detailed.modelVersion;
+        mlMetaOut.candidateCount = detailed.recs.length;
+        mlMetaOut.fallbackReason = detailed.fallbackReason;
+      }
+      if (!detailed.recs || detailed.recs.length === 0) return [];
 
       // Normalize raw scores to [0.4, 0.95] preserving rank order
-      const maxScore = Math.max(...mlRecs.map((r) => r.score));
-      const minScore = Math.min(...mlRecs.map((r) => r.score));
+      // Note: these are uncalibrated rank-preserving scores, NOT probabilities.
+      const maxScore = Math.max(...detailed.recs.map((r) => r.score));
+      const minScore = Math.min(...detailed.recs.map((r) => r.score));
       const span = maxScore - minScore;
 
-      return mlRecs.map((r) => ({
+      return detailed.recs.map((r) => ({
         productId: r.productId,
         source: 'LIGHTFM' as const,
+        sources: ['LIGHTFM'],
         rawScore: span > 1e-6 ? 0.4 + ((r.score - minScore) / span) * 0.55 : 0.75,
-        sourceMetadata: { modelScore: r.score },
+        sourceMetadata: { modelScore: r.score, modelVersion: detailed.modelVersion },
       }));
     } catch {
+      if (mlMetaOut) {
+        mlMetaOut.attempted = true;
+        mlMetaOut.succeeded = false;
+        mlMetaOut.candidateCount = 0;
+        mlMetaOut.fallbackReason = 'ml_error';
+      }
       return [];
     }
   }
