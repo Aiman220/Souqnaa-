@@ -1,19 +1,20 @@
 /**
  * SOUQNAA — Internal ML Artifact CLI Bridge
  *
- * Allows Python training/export workflows to upload/verify/sync model artifacts
- * against the existing private S3/R2 object store using @aws-sdk/client-s3,
- * avoiding a duplicate boto3 dependency inside the production Docker image.
+ * Allows Python training/export workflows and container startup to upload,
+ * verify, and sync model artifacts against the private S3/R2 object store
+ * using @aws-sdk/client-s3 (zero boto3 dependency required).
  *
  * Never prints credentials or signed URLs.
  */
 
 import fs from 'fs';
 import path from 'path';
-import { mlArtifactStoreService } from '../modules/recommendations/services/ml-artifact-store.service';
+import { mlArtifactStoreService } from '../src/modules/recommendations/services/ml-artifact-store.service';
 
 async function main() {
   const [cmd, ...args] = process.argv.slice(2);
+
   if (cmd === 'upload') {
     const modelsDir = args[0] || path.resolve(__dirname, '../recommendations/models');
     const metaPath = path.join(modelsDir, 'metadata.json');
@@ -59,18 +60,27 @@ async function main() {
     process.exit(res.ok ? 0 : 1);
   }
 
+  if (cmd === 'sync-active') {
+    const targetDir = args[0] || path.resolve(__dirname, '../recommendations/models');
+    const res = await mlArtifactStoreService.syncActiveProductionModelFromDb(targetDir);
+    console.log(JSON.stringify(res));
+    process.exit(res.ok ? 0 : 1);
+  }
+
   if (cmd === 'status') {
     console.log(
       JSON.stringify({
         ok: true,
         durableStoreConfigured: mlArtifactStoreService.isDurableStoreConfigured(),
-        bucket: mlArtifactStoreService.getBucketName(),
+        bucket: mlArtifactStoreService.getBucketNameOrNull(),
+        environment: process.env.REC_ML_ENVIRONMENT || process.env.APP_ENV || process.env.NODE_ENV || 'development',
+        strictIsolation: mlArtifactStoreService.isStrictStagingIsolation(),
       })
     );
     process.exit(0);
   }
 
-  console.error(JSON.stringify({ ok: false, reason: 'usage: upload|sync|status' }));
+  console.error(JSON.stringify({ ok: false, reason: 'usage: upload|sync|sync-active|status' }));
   process.exit(1);
 }
 

@@ -111,43 +111,85 @@ export class MlArtifactStoreService {
     return v;
   }
 
+  isStrictStagingIsolation(): boolean {
+    const env = (process.env.REC_ML_ENVIRONMENT || process.env.APP_ENV || '').trim().toLowerCase();
+    return env === 'staging' || process.env.REC_ML_STRICT_STORAGE_ISOLATION === 'true';
+  }
+
+  private resolveStorageConfig(): {
+    provider: string;
+    endpoint: string;
+    accessKeyId: string;
+    secretAccessKey: string;
+    region: string;
+    bucket: string;
+  } | null {
+    const strict = this.isStrictStagingIsolation();
+    const provider = strict
+      ? (process.env.REC_ML_STORAGE_PROVIDER || '').trim().toLowerCase()
+      : (process.env.REC_ML_STORAGE_PROVIDER || config.storage.provider || '').trim().toLowerCase();
+    if (provider !== 's3' && provider !== 'r2') return null;
+
+    const endpoint = strict
+      ? (process.env.REC_ML_S3_ENDPOINT || '').trim()
+      : (process.env.REC_ML_S3_ENDPOINT?.trim() || config.storage.s3.endpoint || '').trim();
+    const accessKeyId = strict
+      ? (process.env.REC_ML_S3_ACCESS_KEY_ID || '').trim()
+      : (process.env.REC_ML_S3_ACCESS_KEY_ID?.trim() || config.storage.s3.accessKeyId || '').trim();
+    const secretAccessKey = strict
+      ? (process.env.REC_ML_S3_SECRET_ACCESS_KEY || '').trim()
+      : (process.env.REC_ML_S3_SECRET_ACCESS_KEY?.trim() || config.storage.s3.secretAccessKey || '').trim();
+    const region = (process.env.REC_ML_S3_REGION?.trim() || config.storage.s3.region || 'auto').trim();
+    const bucket = strict
+      ? (process.env.REC_ML_S3_BUCKET || '').trim()
+      : (process.env.REC_ML_S3_BUCKET?.trim() || config.storage.s3.bucket || '').trim();
+
+    if (!endpoint || !accessKeyId || !secretAccessKey || !bucket) return null;
+    // Block staging from accidentally targeting the hardcoded production media bucket
+    if (strict && bucket.toLowerCase() === 'sogana') return null;
+
+    return { provider, endpoint, accessKeyId, secretAccessKey, region, bucket };
+  }
+
+  getBucketNameOrNull(): string | null {
+    const cfg = this.resolveStorageConfig();
+    return cfg ? cfg.bucket : null;
+  }
+
   getBucketName(): string {
-    return (
-      process.env.REC_ML_S3_BUCKET?.trim() ||
-      config.storage.s3.bucket ||
-      'sogana'
-    );
+    const b = this.getBucketNameOrNull();
+    if (b) return b;
+    if (this.isStrictStagingIsolation()) {
+      throw new Error('REC_ML_S3_BUCKET must be explicitly set to a dedicated non-production bucket in staging');
+    }
+    return process.env.REC_ML_S3_BUCKET?.trim() || config.storage.s3.bucket || '';
   }
 
   isDurableStoreConfigured(): boolean {
     if (this.customAdapter) return true;
-    const provider = (process.env.REC_ML_STORAGE_PROVIDER || config.storage.provider || '').toLowerCase();
-    if (provider !== 's3' && provider !== 'r2') return false;
-    const endpoint = process.env.REC_ML_S3_ENDPOINT?.trim() || config.storage.s3.endpoint;
-    const accessKeyId = process.env.REC_ML_S3_ACCESS_KEY_ID?.trim() || config.storage.s3.accessKeyId;
-    const secretAccessKey = process.env.REC_ML_S3_SECRET_ACCESS_KEY?.trim() || config.storage.s3.secretAccessKey;
-    return Boolean(endpoint && accessKeyId && secretAccessKey && this.getBucketName());
+    return this.resolveStorageConfig() !== null;
   }
 
   private getAdapter(): ObjectStoreAdapter {
     if (this.customAdapter) return this.customAdapter;
-    if (!this.isDurableStoreConfigured()) {
-      throw new Error('Durable ML object store is not configured (requires STORAGE_PROVIDER=s3 and valid R2/S3 credentials)');
+    const cfg = this.resolveStorageConfig();
+    if (!cfg) {
+      throw new Error(
+        this.isStrictStagingIsolation()
+          ? 'Staging ML object store requires explicit REC_ML_STORAGE_PROVIDER, REC_ML_S3_ENDPOINT, REC_ML_S3_BUCKET (non-production), REC_ML_S3_ACCESS_KEY_ID, and REC_ML_S3_SECRET_ACCESS_KEY'
+          : 'Durable ML object store is not configured (requires STORAGE_PROVIDER=s3 and valid R2/S3 credentials)'
+      );
     }
     if (!this.s3Client) {
-      const endpoint = process.env.REC_ML_S3_ENDPOINT?.trim() || config.storage.s3.endpoint;
-      const accessKeyId = process.env.REC_ML_S3_ACCESS_KEY_ID?.trim() || config.storage.s3.accessKeyId;
-      const secretAccessKey = process.env.REC_ML_S3_SECRET_ACCESS_KEY?.trim() || config.storage.s3.secretAccessKey;
-      const region = process.env.REC_ML_S3_REGION?.trim() || config.storage.s3.region || 'auto';
       this.s3Client = new S3Client({
-        region,
-        endpoint,
-        credentials: { accessKeyId, secretAccessKey },
+        region: cfg.region,
+        endpoint: cfg.endpoint,
+        credentials: { accessKeyId: cfg.accessKeyId, secretAccessKey: cfg.secretAccessKey },
         forcePathStyle: true,
       });
     }
     const client = this.s3Client;
-    const bucket = this.getBucketName();
+    const bucket = cfg.bucket;
     return {
       async putObject(key, body, contentType, cacheControl) {
         await client.send(
@@ -225,6 +267,8 @@ export class MlArtifactStoreService {
       sizeBytes: params.modelBuffer.length,
     };
 
+    let manifestCommitted = false;
+    const writtenKeys: string[] = [];
     try {
       // 1. Stage binary under temp key first and verify integrity via read-back
       await adapter.putObject(tmpModelKey, params.modelBuffer, 'application/octet-stream', 'private, no-store');
@@ -235,14 +279,16 @@ export class MlArtifactStoreService {
         return { ok: false, reason: 'upload_checksum_mismatch' };
       }
 
-      // 2. Write final binary, metadata, and evaluation report
+      // 2. Write final binary, metadata, and evaluation report (track for orphan cleanup if manifest not committed)
       await adapter.putObject(modelKey, params.modelBuffer, 'application/octet-stream', 'private, no-store');
+      writtenKeys.push(modelKey);
       await adapter.putObject(
         metadataKey,
         Buffer.from(JSON.stringify(enrichedMeta, null, 2), 'utf8'),
         'application/json',
         'private, no-store'
       );
+      writtenKeys.push(metadataKey);
       if (evalKey && params.evaluationReport) {
         await adapter.putObject(
           evalKey,
@@ -250,12 +296,14 @@ export class MlArtifactStoreService {
           'application/json',
           'private, no-store'
         );
+        writtenKeys.push(evalKey);
       }
 
       // 3. Re-verify final object checksum before publishing manifest
       const finalReadback = await adapter.getObject(modelKey, MAX_MODEL_BYTES);
       if (!timingSafeHexEqual(sha256Hex(finalReadback), expectedSha)) {
         await adapter.deleteObject(tmpModelKey).catch(() => {});
+        await Promise.allSettled(writtenKeys.map((k) => adapter.deleteObject(k)));
         return { ok: false, reason: 'final_readback_checksum_mismatch' };
       }
 
@@ -279,6 +327,7 @@ export class MlArtifactStoreService {
         'application/json',
         'private, no-store'
       );
+      manifestCommitted = true;
       await adapter.deleteObject(tmpModelKey).catch(() => {});
 
       return {
@@ -290,6 +339,9 @@ export class MlArtifactStoreService {
       };
     } catch (err: any) {
       await adapter.deleteObject(tmpModelKey).catch(() => {});
+      if (!manifestCommitted && writtenKeys.length > 0) {
+        await Promise.allSettled(writtenKeys.map((k) => adapter.deleteObject(k)));
+      }
       return {
         ok: false,
         reason: err?.message ? `storage_upload_error:${String(err.message).slice(0, 120)}` : 'storage_upload_error',
@@ -415,6 +467,73 @@ export class MlArtifactStoreService {
       storageUri: this.getArtifactUri(res.manifest.modelKey),
       manifest: res.manifest,
     };
+  }
+
+  /**
+   * Startup retrieval helper for fresh containers:
+   *  1. Reads the active production model row from PostgreSQL.
+   *  2. Verifies its `artifactPath` uses the configured private S3/R2 bucket & version prefix.
+   *  3. Downloads manifest, model binary, metadata, and evaluation report with SHA-256 verification.
+   *  4. Atomically writes files into `targetDir` only after all integrity checks pass.
+   */
+  async syncActiveProductionModelFromDb(
+    targetDir: string,
+    dbLookup?: () => Promise<{ modelVersion: string; artifactPath: string | null; parameters: string | null } | null>
+  ): Promise<ArtifactVerificationResult & { modelVersion?: string }> {
+    if (!this.isDurableStoreConfigured()) {
+      return { ok: false, reason: 'durable_store_not_configured' };
+    }
+
+    let active: { modelVersion: string; artifactPath: string | null; parameters: string | null } | null = null;
+    try {
+      if (dbLookup) {
+        active = await dbLookup();
+      } else {
+        const { prisma } = await import('../../../database/prisma');
+        active = await prisma.recommendationModel.findFirst({
+          where: { isProduction: true, status: 'ACTIVE' },
+          orderBy: { trainedAt: 'desc' },
+          select: { modelVersion: true, artifactPath: true, parameters: true },
+        });
+      }
+    } catch (err: any) {
+      return { ok: false, reason: `db_lookup_failed:${String(err?.message || err).slice(0, 100)}` };
+    }
+
+    if (!active || !active.modelVersion) {
+      return { ok: false, reason: 'no_active_production_model' };
+    }
+
+    let safeVersion: string;
+    try {
+      safeVersion = MlArtifactStoreService.validateModelVersion(active.modelVersion);
+    } catch {
+      return { ok: false, reason: 'invalid_active_model_version' };
+    }
+
+    const uri = (active.artifactPath || '').trim();
+    if (!uri.startsWith('s3://')) {
+      return { ok: false, reason: 'active_model_not_durable_s3_uri', modelVersion: safeVersion };
+    }
+
+    const bucket = this.getBucketName();
+    const expectedPrefix = `s3://${bucket}/${PRIVATE_PREFIX}/${safeVersion}/`;
+    if (!uri.startsWith(expectedPrefix)) {
+      return { ok: false, reason: 'active_model_bucket_or_prefix_mismatch', modelVersion: safeVersion };
+    }
+
+    let expectedSha256: string | undefined;
+    if (active.parameters) {
+      try {
+        const params = JSON.parse(active.parameters);
+        if (typeof params?.sha256 === 'string' && params.sha256.trim().length === 64) {
+          expectedSha256 = params.sha256.trim();
+        }
+      } catch {}
+    }
+
+    const syncRes = await this.syncToLocalDir(safeVersion, targetDir, expectedSha256);
+    return { ...syncRes, modelVersion: safeVersion };
   }
 }
 

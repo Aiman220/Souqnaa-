@@ -45,25 +45,52 @@ const MIME_MAP: Record<string, string> = {
   '.mov': 'video/quicktime',
 };
 
-// Folder prefixes that require an authenticated session before streaming.
-const PRIVATE_FOLDER_PREFIXES = [
-  'chat/',
-  'refunds/',
-  'refund-evidence/',
-  'support/',
-  'disputes/',
-  'documents/',
-  'seller-verification/',
-  'customer-deposits/',
-  'finance_proofs/',
-  'withdrawals/',
-  'reports/',
-];
+// Strict non-public internal prefixes that /api/v1/storage/file/* must NEVER expose
+// (not even via signed links or admin JWTs).
+const NEVER_PUBLIC_STORAGE_PREFIXES = ['private/', 'ml-models/'];
 
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif']);
 
+function normalizeStorageKeyStrict(rawKey: string): string | null {
+  if (!rawKey || typeof rawKey !== 'string') return null;
+  let current = rawKey;
+  // Decode up to 2 passes to catch double-encoded traversal/prefix bypasses
+  for (let i = 0; i < 2; i++) {
+    try {
+      const decoded = decodeURIComponent(current);
+      if (decoded === current) break;
+      current = decoded;
+    } catch {
+      return null;
+    }
+  }
+  const normalized = current.replace(/^\/+/, '');
+  if (
+    !normalized ||
+    normalized.includes('..') ||
+    normalized.includes('\\') ||
+    normalized.startsWith('/') ||
+    /[\x00-\x1f]/.test(normalized)
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+function isNeverPublicKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  return (
+    NEVER_PUBLIC_STORAGE_PREFIXES.some((p) => lower.startsWith(p)) ||
+    lower.includes('/ml-models/')
+  );
+}
+
 async function canReadPrivateObject(key: string, user: { userId: string; role: string }): Promise<boolean> {
-  // 1. Super Admins have full access across all storage prefixes in admin console (§5, §12)
+  // 0. ML model artifacts and internal private objects are NEVER served via media routes
+  //    (not even for ADMIN or SUPER_ADMIN).
+  if (isNeverPublicKey(key)) return false;
+
+  // 1. Super Admins have full access across non-internal storage prefixes in admin console (§5, §12)
   if (user.role === 'SUPER_ADMIN') return true;
   if (user.role === 'ADMIN') {
     const { AdminRbacService } = await import('../admin/admin-rbac.service');
@@ -230,19 +257,19 @@ async function handleFileRequest(req: Request, res: Response, next: NextFunction
       return res.status(400).json({ success: false, message: 'Missing file key' });
     }
 
-    // --- 1. Path traversal guard ---
-    const key = decodeURIComponent(rawKey).replace(/^\/+/, '');
-    if (
-      key.includes('..') ||
-      key.includes('\\') ||
-      key.startsWith('/') ||
-      /[\x00-\x1f]/.test(key)
-    ) {
+    // --- 1. Strict path normalization & traversal guard (including double-encoding) ---
+    const key = normalizeStorageKeyStrict(rawKey);
+    if (!key) {
       return res.status(400).json({ success: false, message: 'Invalid file key' });
     }
 
-    // --- 2. Auth gate for private folders ---
-    const isPrivate = PRIVATE_FOLDER_PREFIXES.some((prefix) => key.startsWith(prefix));
+    // --- 1b. Hard block for internal/ML artifact prefixes (never exposed via media proxy) ---
+    if (isNeverPublicKey(key) || isNeverPublicKey(storageService.cleanKey(key))) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Internal artifact access denied' });
+    }
+
+    // --- 2. Auth gate using centralized privacy classification ---
+    const isPrivate = storageService.isPrivatePrefix(key);
     if (isPrivate) {
       let authorizedUser: { userId: string; role: string } | undefined;
 
@@ -533,10 +560,18 @@ router.get('/signed-url', authenticate, async (req: Request, res: Response, next
       throw new AppError('File key or URL is required', 400);
     }
 
-    const key = (storageService as any).cleanKey ? (storageService as any).cleanKey(rawKey) : rawKey.replace(/^\/+/, '');
+    const normalizedRaw = normalizeStorageKeyStrict(rawKey);
+    if (!normalizedRaw) {
+      throw new AppError('Invalid file key', 400);
+    }
+    const key = storageService.cleanKey(normalizedRaw);
     const user = (req as any).user;
 
-    const isPrivate = PRIVATE_FOLDER_PREFIXES.some((prefix) => key.startsWith(prefix));
+    if (isNeverPublicKey(normalizedRaw) || isNeverPublicKey(key)) {
+      throw new AppError('Forbidden: Internal artifact access denied', 403);
+    }
+
+    const isPrivate = storageService.isPrivatePrefix(key);
     if (isPrivate) {
       if (!user || !(await canReadPrivateObject(key, user))) {
         throw new AppError('Forbidden: You do not have access to this file', 403);

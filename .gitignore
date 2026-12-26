@@ -31,3 +31,9 @@ coverage/
 
 # Disposable local PostgreSQL cluster for guarded integration tests
 .phase2-test-pg/
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]
+*.pyo
+

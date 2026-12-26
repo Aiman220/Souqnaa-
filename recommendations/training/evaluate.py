@@ -295,7 +295,7 @@ def run_evaluation():
     source_path = raw_path if os.path.exists(raw_path) else interactions_path
     df_all = pd.read_csv(source_path)
 
-    has_chronological_ts = 'timestamp' in df_all.columns and df_all['timestamp'].notna().any()
+    has_chronological_ts = bool('timestamp' in df_all.columns and df_all['timestamp'].notna().any())
     unique_users_total = int(df_all['user_id'].astype(str).nunique()) if 'user_id' in df_all.columns else 0
     unique_items_total = int(df_all['product_id'].astype(str).nunique()) if 'product_id' in df_all.columns else 0
     purchase_events = 0
@@ -394,7 +394,7 @@ def run_evaluation():
         [ml_user_ndcg10[u] for u in shared_users],
         [pop_user_ndcg10[u] for u in shared_users],
     )
-    raw_beats_baseline = ml_metrics['NDCG@10'] > pop_metrics['NDCG@10']
+    raw_beats_baseline = bool(ml_metrics['NDCG@10'] > pop_metrics['NDCG@10'])
     sufficiency_passed, sufficiency_reasons = evaluate_sufficiency(
         unique_users=unique_users_total,
         eval_users=eval_users,
@@ -411,10 +411,10 @@ def run_evaluation():
         **ml_metrics,
         'status': 'EVALUATED_HOLDOUT' if sufficiency_passed else 'INSUFFICIENT_DATA',
         'evaluationSufficiencyStatus': 'SUFFICIENT' if sufficiency_passed else 'INSUFFICIENT_DATA',
-        'sufficiencyPassed': sufficiency_passed,
+        'sufficiencyPassed': bool(sufficiency_passed),
         'sufficiencyReasons': sufficiency_reasons,
         'seenItemsMasked': True,
-        'hasChronologicalTimestamps': has_chronological_ts,
+        'hasChronologicalTimestamps': bool(has_chronological_ts),
         'pairOverlapCount': pair_overlap_count,
         'sampleSizes': {
             'uniqueUsers': unique_users_total,

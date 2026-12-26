@@ -9,6 +9,7 @@ Tests:
 - Model Export and Versioning
 - Fallback on missing or corrupt model
 """
+import json
 import unittest
 import numpy as np
 import scipy.sparse as sp
@@ -17,6 +18,7 @@ import tempfile
 import os
 import pickle
 import sys
+from unittest import mock
 
 # Ensure UTF-8 output
 sys.stdout.reconfigure(encoding='utf-8')
@@ -31,6 +33,7 @@ from training.evaluate import (
     average_precision_at_k,
     ndcg_at_k,
     leak_free_split,
+    run_evaluation,
 )
 from training.build_dataset import parse_database_url, is_synthetic_product_list
 from training.build_features import _compute_price_tiers
@@ -223,6 +226,39 @@ class TestMLPipeline(unittest.TestCase):
         self.assertGreater(len(train_pairs), 0)
         self.assertGreater(len(test_pairs), 0)
         self.assertEqual(len(train_pairs & test_pairs), 0)
+
+    def test_run_evaluation_serializes_native_bools(self):
+        """run_evaluation must emit plain JSON-serializable bools even with timestamped pandas data."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_dir = os.path.join(tmp_dir, 'data')
+            models_dir = os.path.join(tmp_dir, 'models')
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(models_dir, exist_ok=True)
+
+            products = [{'id': pid} for pid in self.product_ids]
+            with open(os.path.join(data_dir, 'products.json'), 'w', encoding='utf-8') as f:
+                json.dump(products, f)
+
+            df_ts = self.df_interactions.copy()
+            df_ts['event_type'] = 'PRODUCT_VIEW'
+            df_ts['timestamp'] = pd.date_range('2026-12-01', periods=len(df_ts), freq='h', tz='UTC').astype(str)
+            df_ts.to_csv(os.path.join(data_dir, 'interactions_raw.csv'), index=False)
+
+            with open(os.path.join(models_dir, 'metadata.json'), 'w', encoding='utf-8') as f:
+                json.dump({'modelVersion': 'test_v1'}, f)
+
+            with mock.patch('training.evaluate.DATA_DIR', data_dir), \
+                    mock.patch('training.evaluate.MODELS_DIR', models_dir):
+                report = run_evaluation()
+
+            self.assertIs(type(report['hasChronologicalTimestamps']), bool)
+            self.assertTrue(report['hasChronologicalTimestamps'])
+            self.assertIs(type(report['sufficiencyPassed']), bool)
+            self.assertIs(type(report['rawBeatsPopularityNDCG10']), bool)
+            self.assertIs(type(report['beatsPopularityNDCG10']), bool)
+            with open(os.path.join(models_dir, 'evaluation_metrics.json'), 'r', encoding='utf-8') as f:
+                saved = json.load(f)
+            self.assertTrue(saved['hasChronologicalTimestamps'])
 
 
 if __name__ == '__main__':

@@ -20,8 +20,10 @@ if OUTPUT_DIR not in sys.path:
 
 try:
     from .build_dataset import parse_database_url, is_synthetic_product_list
+    from .promotion_gate import validate_model_eligibility, is_valid_model_version, is_production_env
 except (ImportError, ValueError):
     from build_dataset import parse_database_url, is_synthetic_product_list
+    from promotion_gate import validate_model_eligibility, is_valid_model_version, is_production_env
 
 if hasattr(sys.stdout, 'reconfigure'):
     try:
@@ -58,14 +60,13 @@ def _compute_sha256(file_path: str) -> str:
 def _upload_to_durable_store(models_dir: str) -> dict:
     """
     Uploads model binary + metadata + evaluation report to the private S3/R2 store
-    using the backend's existing Node @aws-sdk/client-s3 helper (no boto3 needed).
+    using the compiled Node.js CLI bridge (`dist/scripts/ml-artifact-cli.js`).
     """
     backend_root = os.path.abspath(os.path.join(OUTPUT_DIR, '../..'))
     cli_js = os.path.join(backend_root, 'dist/scripts/ml-artifact-cli.js')
-    if os.path.exists(cli_js):
-        cmd = ['node', cli_js, 'upload', models_dir]
-    else:
-        cmd = ['npx', 'ts-node', os.path.join(backend_root, 'scripts/ml-artifact-cli.ts'), 'upload', models_dir]
+    if not os.path.exists(cli_js):
+        return {'ok': False, 'reason': 'artifact_cli_not_compiled'}
+    cmd = ['node', cli_js, 'upload', models_dir]
     try:
         proc = subprocess.run(cmd, cwd=backend_root, capture_output=True, text=True, timeout=120)
         stdout = (proc.stdout or '').strip().splitlines()
@@ -77,7 +78,11 @@ def _upload_to_durable_store(models_dir: str) -> dict:
         return {'ok': False, 'reason': f'upload_bridge_error:{str(e)[:120]}'}
 
 
-def export_and_register_model(allow_synthetic: bool = False, require_durable_store: bool | None = None):
+def register_staged_model(allow_synthetic: bool = False, require_durable_store: bool | None = None) -> dict:
+    """
+    Registers a candidate model as STAGED (`isProduction = false`).
+    Does NOT promote to production and refuses to overwrite an existing production version.
+    """
     meta_path = os.path.join(MODELS_DIR, 'metadata.json')
     if not os.path.exists(meta_path):
         raise FileNotFoundError(f"metadata.json not found at {meta_path}. Run train_lightfm.py first.")
@@ -96,11 +101,15 @@ def export_and_register_model(allow_synthetic: bool = False, require_durable_sto
         meta = json.load(f)
 
     eval_path = os.path.join(MODELS_DIR, 'evaluation_metrics.json')
+    eval_report = None
     if os.path.exists(eval_path):
         with open(eval_path, 'r', encoding='utf-8') as f:
-            meta['metrics'] = json.load(f)
+            eval_report = json.load(f)
+            meta['metrics'] = eval_report
 
-    model_version = meta.get('modelVersion', 'model_v1')
+    model_version = str(meta.get('modelVersion', '')).strip()
+    if not is_valid_model_version(model_version):
+        raise ValueError(f"[export_model] Invalid modelVersion: {model_version}")
     algorithm = meta.get('algorithm', 'LIGHTFM_WARP_HYBRID')
     local_artifact_path = os.path.join(MODELS_DIR, f"{model_version}.pkl")
     if not os.path.exists(local_artifact_path):
@@ -117,7 +126,7 @@ def export_and_register_model(allow_synthetic: bool = False, require_durable_sto
 
     storage_provider = os.getenv('REC_ML_STORAGE_PROVIDER', os.getenv('STORAGE_PROVIDER', 'local')).lower()
     durable_configured = storage_provider in ('s3', 'r2') and bool(
-        os.getenv('AWS_ACCESS_KEY_ID') or os.getenv('REC_ML_S3_ACCESS_KEY_ID')
+        os.getenv('REC_ML_S3_ACCESS_KEY_ID') or os.getenv('AWS_ACCESS_KEY_ID')
     )
 
     artifact_path = local_artifact_path
@@ -127,7 +136,7 @@ def export_and_register_model(allow_synthetic: bool = False, require_durable_sto
         if not upload_res.get('ok'):
             reason = upload_res.get('reason', 'unknown')
             raise RuntimeError(
-                f"[export_model] Refusing promotion: durable artifact upload/verification failed ({reason})."
+                f"[export_model] Refusing registration: durable artifact upload/verification failed ({reason})."
             )
         artifact_path = upload_res.get('storageUri') or local_artifact_path
         storage_type = 's3_r2_private'
@@ -135,10 +144,10 @@ def export_and_register_model(allow_synthetic: bool = False, require_durable_sto
         meta['durableUri'] = artifact_path
         with open(meta_path, 'w', encoding='utf-8') as f:
             json.dump(meta, f, indent=2)
-    elif require_durable_store and os.getenv('ENV', os.getenv('NODE_ENV', 'development')).lower() == 'production':
+    elif require_durable_store and is_production_env():
         raise RuntimeError(
-            "[export_model] Refusing production promotion without durable object storage configured "
-            "(set STORAGE_PROVIDER=s3 + R2/S3 credentials, or explicitly override REC_ML_REQUIRE_DURABLE_STORE=false)."
+            "[export_model] Refusing durable registration without object storage configured "
+            "(set REC_ML_STORAGE_PROVIDER=s3 + dedicated bucket credentials)."
         )
 
     params_obj = dict(meta.get('parameters', {}))
@@ -152,43 +161,123 @@ def export_and_register_model(allow_synthetic: bool = False, require_durable_sto
 
     raw_db_url = os.getenv("REC_DATABASE_URL") or os.getenv("DATABASE_URL")
     db_url, schema = parse_database_url(raw_db_url)
-    print(f"[export_model] Registering {model_version} into {schema}.RecommendationModel...")
+    print(f"[export_model] Registering candidate {model_version} as STAGED (isProduction=false) in {schema}.RecommendationModel...")
 
     conn = None
     try:
         conn = psycopg2.connect(db_url)
         cursor = conn.cursor()
 
+        # Protect any existing production model row from overwrite
         cursor.execute(f"""
-            UPDATE "{schema}"."RecommendationModel"
-            SET "isProduction" = false
-            WHERE "isProduction" = true
-        """)
+            SELECT "isProduction" FROM "{schema}"."RecommendationModel"
+            WHERE "modelVersion" = %s
+        """, (model_version,))
+        existing = cursor.fetchone()
+        if existing and existing[0] is True:
+            raise RuntimeError(f"[export_model] Refusing to overwrite existing production model version '{model_version}'.")
 
         cursor.execute(f"""
             INSERT INTO "{schema}"."RecommendationModel"
             ("id", "modelVersion", "algorithm", "status", "artifactPath",
              "parameters", "metrics", "trainingDataRange", "isProduction", "trainedAt")
-            VALUES (gen_random_uuid(), %s, %s, 'ACTIVE', %s, %s, %s, %s, true, NOW())
+            VALUES (gen_random_uuid(), %s, %s, 'STAGED', %s, %s, %s, %s, false, NOW())
             ON CONFLICT ("modelVersion") DO UPDATE
-            SET "status" = 'ACTIVE',
+            SET "status" = 'STAGED',
                 "artifactPath" = EXCLUDED."artifactPath",
                 "parameters" = EXCLUDED."parameters",
                 "metrics" = EXCLUDED."metrics",
                 "trainingDataRange" = EXCLUDED."trainingDataRange",
-                "isProduction" = true,
+                "isProduction" = false,
                 "trainedAt" = NOW()
+            WHERE "{schema}"."RecommendationModel"."isProduction" = false
         """, (model_version, algorithm, artifact_path, parameters, metrics, training_range))
 
         conn.commit()
-        print(f"[export_model] Successfully registered {model_version} as production model in {schema}.RecommendationModel.")
+        print(f"[export_model] Registered {model_version} as STAGED (not promoted).")
+        return {
+            "modelVersion": model_version,
+            "artifactPath": artifact_path,
+            "storageType": storage_type,
+            "sha256": artifact_sha256,
+            "metrics": eval_report,
+            "isProduction": False,
+        }
     finally:
         if conn:
             conn.close()
 
 
+def promote_model(model_version: str, *, require_durable_store: bool = True) -> dict:
+    """
+    Promotes an ALREADY-REGISTERED candidate model to production ONLY after the
+    authoritative promotion_gate passes (valid holdout metrics, sufficiencyPassed=True,
+    zero leakage, verified durable artifact + SHA-256).
+    """
+    if not is_valid_model_version(model_version):
+        raise ValueError(f"[promote_model] Invalid modelVersion: {model_version}")
+
+    raw_db_url = os.getenv("REC_DATABASE_URL") or os.getenv("DATABASE_URL")
+    db_url, schema = parse_database_url(raw_db_url)
+    conn = None
+    try:
+        conn = psycopg2.connect(db_url)
+        cursor = conn.cursor()
+        cursor.execute(f"""
+            SELECT "artifactPath", "parameters", "metrics", "isProduction"
+            FROM "{schema}"."RecommendationModel"
+            WHERE "modelVersion" = %s
+        """, (model_version,))
+        row = cursor.fetchone()
+        if not row:
+            raise RuntimeError(f"[promote_model] Candidate model '{model_version}' is not registered.")
+        artifact_path, params_raw, metrics_raw, already_prod = row
+        if already_prod is True:
+            raise RuntimeError(f"[promote_model] Model '{model_version}' is already production; refusing overwrite.")
+
+        params = json.loads(params_raw) if params_raw else {}
+        metrics = json.loads(metrics_raw) if metrics_raw else None
+        storage_type = params.get("storageType") or ("s3_r2_private" if str(artifact_path or "").startswith("s3://") else "ephemeral_local_disk")
+        sha = params.get("sha256")
+
+        eligible, reason = validate_model_eligibility(
+            metrics,
+            is_production=True,
+            require_durable=require_durable_store,
+            storage_type=storage_type,
+            artifact_sha256=sha,
+        )
+        if not eligible:
+            raise RuntimeError(f"[promote_model] Production promotion rejected by quality gate ({reason}).")
+
+        cursor.execute(f"""
+            UPDATE "{schema}"."RecommendationModel"
+            SET "isProduction" = false
+            WHERE "isProduction" = true
+        """)
+        cursor.execute(f"""
+            UPDATE "{schema}"."RecommendationModel"
+            SET "status" = 'ACTIVE', "isProduction" = true
+            WHERE "modelVersion" = %s
+        """, (model_version,))
+        conn.commit()
+        print(f"[promote_model] Promoted {model_version} to production (verified gate + durable artifact).")
+        return {"promoted": True, "modelVersion": model_version, "storageType": storage_type, "sha256": sha}
+    finally:
+        if conn:
+            conn.close()
+
+
+def export_and_register_model(allow_synthetic: bool = False, require_durable_store: bool | None = None):
+    """Backward-compatible alias that safely registers as STAGED only (never auto-promotes)."""
+    return register_staged_model(allow_synthetic=allow_synthetic, require_durable_store=require_durable_store)
+
+
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Register trained recommendation model in PostgreSQL.')
+    parser = argparse.ArgumentParser(description='Register trained candidate recommendation model as STAGED.')
     parser.add_argument('--allow-synthetic', action='store_true')
+    parser.add_argument('--promote', action='store_true', help='Attempt gated promotion after STAGED registration')
     args = parser.parse_args()
-    export_and_register_model(allow_synthetic=args.allow_synthetic)
+    reg = register_staged_model(allow_synthetic=args.allow_synthetic)
+    if args.promote:
+        promote_model(reg["modelVersion"], require_durable_store=True)

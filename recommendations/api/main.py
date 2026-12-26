@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -39,6 +40,7 @@ if TRAINING_DIR not in sys.path:
     sys.path.insert(0, TRAINING_DIR)
 
 import train_lightfm  # noqa: F401,E402
+from promotion_gate import is_valid_model_version, validate_model_eligibility  # noqa: E402
 
 from schemas import (  # noqa: E402
     UserRecommendationRequest,
@@ -98,7 +100,62 @@ def verify_internal_token(x_internal_token: str | None = Header(default=None)):
 
 
 def _is_valid_version(version: str) -> bool:
-    return bool(version and VERSION_PATTERN.match(version) and ".." not in version)
+    return is_valid_model_version(version)
+
+
+def _generate_candidate_version(prefix: str = "model_cand") -> str:
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    return f"{prefix}_{stamp}_{uuid.uuid4().hex[:6]}"
+
+
+def _maybe_fetch_durable_artifact_via_cli() -> bool:
+    """
+    Retrieves the active production model from private R2/S3 via the compiled
+    Node.js CLI bridge (`dist/scripts/ml-artifact-cli.js sync-active`) so fresh
+    containers recover durable models without adding boto3.
+    No-op unless durable storage and DATABASE_URL are configured.
+    """
+    strict = os.getenv("REC_ML_ENVIRONMENT", os.getenv("APP_ENV", "")).lower() == "staging" or (
+        os.getenv("REC_ML_STRICT_STORAGE_ISOLATION", "").lower() == "true"
+    )
+    provider = (
+        os.getenv("REC_ML_STORAGE_PROVIDER", "")
+        if strict
+        else os.getenv("REC_ML_STORAGE_PROVIDER", os.getenv("STORAGE_PROVIDER", ""))
+    ).lower()
+    if provider not in ("s3", "r2"):
+        return False
+    if not (os.getenv("REC_DATABASE_URL") or os.getenv("DATABASE_URL")):
+        return False
+
+    backend_root = os.path.abspath(os.path.join(ML_ROOT_DIR, ".."))
+    cli_js = os.path.join(backend_root, "dist/scripts/ml-artifact-cli.js")
+    if not os.path.exists(cli_js):
+        model_load_state["lastLoadError"] = "artifact_cli_missing"
+        return False
+
+    try:
+        proc = subprocess.run(
+            ["node", cli_js, "sync-active", MODELS_DIR],
+            cwd=backend_root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        lines = (proc.stdout or "").strip().splitlines()
+        payload = json.loads(lines[-1]) if lines else {"ok": False, "reason": "empty_cli_output"}
+        if proc.returncode == 0 and payload.get("ok") is True:
+            model_load_state["artifactStorageType"] = "s3_r2_private"
+            print(f"[FastAPI] Synced verified durable model artifact: {payload.get('modelVersion')}")
+            return True
+        err_reason = str(payload.get("reason", "durable_sync_failed"))
+        model_load_state["lastLoadError"] = err_reason
+        print(f"[FastAPI] Durable artifact sync skipped ({err_reason}).")
+        return False
+    except Exception as e:
+        model_load_state["lastLoadError"] = f"durable_sync_error:{str(e)[:80]}"
+        print(f"[FastAPI] Durable artifact sync failed ({e}).")
+        return False
 
 
 def _compute_file_sha256(file_path: str) -> str:
@@ -248,10 +305,8 @@ def load_active_model(preserve_last_good: bool = True):
         _keep_or_clear("synthetic_artifact_blocked", loaded_meta)
         return
 
-    # In production, enforce quality gate & optional sufficiency metadata
+    # Enforce shared authoritative quality & sufficiency gate (missing eval fails closed in production!)
     eval_path = os.path.join(MODELS_DIR, 'evaluation_metrics.json')
-    allow_below = os.getenv("REC_ML_ALLOW_BELOW_BASELINE", "").lower() == "true"
-    allow_insufficient = os.getenv("REC_ML_ALLOW_INSUFFICIENT_DATA", "").lower() == "true"
     eval_report = None
     if os.path.exists(eval_path):
         try:
@@ -262,24 +317,19 @@ def load_active_model(preserve_last_good: bool = True):
 
     if eval_report:
         model_load_state["sufficiencyStatus"] = eval_report.get("evaluationSufficiencyStatus") or eval_report.get("status")
-        if _is_production() and not allow_below:
-            status = eval_report.get("status")
-            suff_passed = eval_report.get("sufficiencyPassed")
-            if status == "INSUFFICIENT_DATA" and not allow_insufficient:
-                print("[FastAPI] Model evaluation marked INSUFFICIENT_DATA; blocking load.")
-                _keep_or_clear("insufficient_evaluation_data", loaded_meta)
-                return
-            if suff_passed is False and not allow_insufficient:
-                print("[FastAPI] Model evaluation failed minimum sufficiency thresholds; blocking load.")
-                _keep_or_clear("insufficient_evaluation_data", loaded_meta)
-                return
-            if (
-                status not in ("EVALUATED_HOLDOUT", None)
-                or (status == "EVALUATED_HOLDOUT" and not eval_report.get("beatsPopularityNDCG10", False))
-            ):
-                print("[FastAPI] Model did not beat popularity baseline; keeping safe state.")
-                _keep_or_clear("quality_gate_failed", loaded_meta)
-                return
+    else:
+        model_load_state["sufficiencyStatus"] = "MISSING"
+
+    if _is_production():
+        eligible, reason = validate_model_eligibility(
+            eval_report,
+            is_production=True,
+            require_durable=False,
+        )
+        if not eligible:
+            print(f"[FastAPI] Production model gate rejected load ({reason}).")
+            _keep_or_clear(reason, loaded_meta if not had_good_model else None)
+            return
 
     model_path = os.path.join(MODELS_DIR, f"{version}.pkl")
     if not os.path.exists(model_path):
@@ -335,13 +385,16 @@ def _run_background_retrain():
         return
 
     training_state["running"] = True
+    candidate_version = _generate_candidate_version("model_cand")
     try:
         from train_and_promote import run_pipeline
-        result = run_pipeline(model_version="model_v1", epochs=25, notify_reload=False)
+        result = run_pipeline(model_version=candidate_version, epochs=25, notify_reload=False)
         training_state["lastRunAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         training_state["lastStatus"] = result.get("status", "UNKNOWN")
         training_state["lastPromoted"] = bool(result.get("promoted", False))
-        load_active_model()
+        training_state["lastCandidateVersion"] = candidate_version
+        _maybe_fetch_durable_artifact_via_cli()
+        load_active_model(preserve_last_good=True)
     except Exception as e:
         training_state["lastRunAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         training_state["lastStatus"] = f"ERROR: {str(e)[:120]}"
@@ -371,8 +424,10 @@ def _scheduler_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _stop_scheduler.clear()
-    _maybe_fetch_remote_artifact()
-    load_active_model()
+    synced_durable = _maybe_fetch_durable_artifact_via_cli()
+    if not synced_durable:
+        _maybe_fetch_remote_artifact()
+    load_active_model(preserve_last_good=True)
     if (
         os.getenv("REC_ML_TRAIN_ON_BOOT", "false").lower() == "true"
         or float(os.getenv("REC_ML_RETRAIN_INTERVAL_HOURS", "0") or "0") > 0
@@ -432,7 +487,9 @@ async def health_check():
 
 @app.post("/models/reload", dependencies=[Depends(verify_internal_token)])
 async def reload_model():
-    _maybe_fetch_remote_artifact()
+    synced_durable = _maybe_fetch_durable_artifact_via_cli()
+    if not synced_durable:
+        _maybe_fetch_remote_artifact()
     load_active_model(preserve_last_good=True)
     with model_lock:
         return {

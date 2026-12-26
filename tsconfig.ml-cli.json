@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "./dist",
+    "noEmitOnError": true
+  },
+  "include": [
+    "scripts/ml-artifact-cli.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist"
+  ]
+}

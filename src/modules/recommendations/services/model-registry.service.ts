@@ -30,7 +30,49 @@ export class ModelRegistryService {
   }
 
   /**
-   * Register a newly trained model artifact with metrics.
+   * Authoritative production promotion check (mirrors Python promotion_gate.py).
+   * Fails closed on missing evaluation evidence, INSUFFICIENT_DATA, leakage,
+   * below-baseline performance, or non-durable artifacts.
+   */
+  validatePromotionEligibility(params: {
+    artifactPath?: string | null;
+    parameters?: Record<string, any> | null;
+    metrics?: Record<string, any> | null;
+  }): { eligible: boolean; reason: string } {
+    const m = params.metrics;
+    if (!m || typeof m !== 'object') {
+      return { eligible: false, reason: 'missing_evaluation_metrics' };
+    }
+    if (m.status === 'INSUFFICIENT_DATA' || m.evaluationSufficiencyStatus === 'INSUFFICIENT_DATA') {
+      return { eligible: false, reason: 'insufficient_evaluation_data' };
+    }
+    if (m.sufficiencyPassed !== true) {
+      return { eligible: false, reason: 'insufficient_evaluation_data' };
+    }
+    if (Number(m.pairOverlapCount || 0) > 0) {
+      return { eligible: false, reason: 'train_test_pair_leakage' };
+    }
+    if (m.status !== 'EVALUATED_HOLDOUT') {
+      return { eligible: false, reason: `invalid_eval_status:${String(m.status || 'missing')}` };
+    }
+    if (m.beatsPopularityNDCG10 !== true) {
+      return { eligible: false, reason: 'below_popularity_baseline' };
+    }
+    const uri = String(params.artifactPath || '').trim();
+    if (!uri.startsWith('s3://') && !uri.startsWith('https://')) {
+      return { eligible: false, reason: 'non_durable_artifact_storage' };
+    }
+    const sha = String(params.parameters?.sha256 || '').trim();
+    if (sha.length !== 64) {
+      return { eligible: false, reason: 'missing_or_invalid_artifact_sha256' };
+    }
+    return { eligible: true, reason: 'ok' };
+  }
+
+  /**
+   * Register a newly trained candidate model as STAGED (`isProduction: false`).
+   * Refuses to overwrite an existing production model version or auto-promote
+   * without passing validatePromotionEligibility().
    */
   async registerModel(data: {
     modelVersion: string;
@@ -41,33 +83,84 @@ export class ModelRegistryService {
     trainingDataRange?: string;
     isProduction?: boolean;
   }): Promise<any> {
-    if (data.isProduction) {
-      // Mark all other models as non-production
+    const existing = await prisma.recommendationModel.findUnique({
+      where: { modelVersion: data.modelVersion },
+    });
+    if (existing?.isProduction) {
+      throw new Error(`Refusing to overwrite existing production model version '${data.modelVersion}'.`);
+    }
+
+    const wantPromote = data.isProduction === true;
+    if (wantPromote) {
+      const check = this.validatePromotionEligibility({
+        artifactPath: data.artifactPath,
+        parameters: data.parameters,
+        metrics: data.metrics,
+      });
+      if (!check.eligible) {
+        throw new Error(`Production promotion rejected by quality gate (${check.reason}).`);
+      }
       await prisma.recommendationModel.updateMany({
         where: { isProduction: true },
         data: { isProduction: false },
       });
     }
 
+    const status = wantPromote ? 'ACTIVE' : 'STAGED';
     return await prisma.recommendationModel.upsert({
       where: { modelVersion: data.modelVersion },
       create: {
         modelVersion: data.modelVersion,
         algorithm: data.algorithm,
-        status: 'ACTIVE',
+        status,
         artifactPath: data.artifactPath || null,
         parameters: data.parameters ? JSON.stringify(data.parameters) : null,
         metrics: data.metrics ? JSON.stringify(data.metrics) : null,
         trainingDataRange: data.trainingDataRange || null,
-        isProduction: data.isProduction ?? false,
+        isProduction: wantPromote,
       },
       update: {
-        status: 'ACTIVE',
+        status,
         artifactPath: data.artifactPath || null,
         parameters: data.parameters ? JSON.stringify(data.parameters) : null,
         metrics: data.metrics ? JSON.stringify(data.metrics) : null,
-        isProduction: data.isProduction ?? false,
+        isProduction: wantPromote,
       },
+    });
+  }
+
+  /**
+   * Explicitly promote an already-registered STAGED candidate after full gate verification.
+   */
+  async promoteModel(modelVersion: string): Promise<any> {
+    const target = await prisma.recommendationModel.findUnique({
+      where: { modelVersion },
+    });
+    if (!target) {
+      throw new Error(`Model version '${modelVersion}' not found.`);
+    }
+    if (target.isProduction) {
+      throw new Error(`Model version '${modelVersion}' is already production.`);
+    }
+    const params = target.parameters ? JSON.parse(target.parameters) : null;
+    const metrics = target.metrics ? JSON.parse(target.metrics) : null;
+    const check = this.validatePromotionEligibility({
+      artifactPath: target.artifactPath,
+      parameters: params,
+      metrics,
+    });
+    if (!check.eligible) {
+      throw new Error(`Production promotion rejected by quality gate (${check.reason}).`);
+    }
+
+    await prisma.recommendationModel.updateMany({
+      where: { isProduction: true },
+      data: { isProduction: false },
+    });
+
+    return await prisma.recommendationModel.update({
+      where: { modelVersion },
+      data: { isProduction: true, status: 'ACTIVE' },
     });
   }
 
@@ -81,6 +174,9 @@ export class ModelRegistryService {
 
     if (!target) {
       throw new Error(`Model version ${targetVersion} not found.`);
+    }
+    if (target.status === 'FAILED' || target.status === 'INSUFFICIENT_DATA') {
+      throw new Error(`Cannot rollback to ineligible model version ${targetVersion} (${target.status}).`);
     }
 
     await prisma.recommendationModel.updateMany({

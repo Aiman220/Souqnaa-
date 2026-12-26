@@ -17,11 +17,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY package*.json ./
 COPY tsconfig.json ./
+COPY tsconfig.ml-cli.json ./
 COPY prisma ./prisma/
 
 RUN npm ci && npx prisma generate
 
 COPY src ./src
+COPY scripts/ml-artifact-cli.ts ./scripts/ml-artifact-cli.ts
 RUN npm run build
 
 # --- Stage 2: Production Runner (Node.js + isolated Python ML venv + Supervisor) ---
