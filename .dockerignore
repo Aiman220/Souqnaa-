@@ -26,9 +26,10 @@ recommendations/models/*
 **/__pycache__
 **/*.pyc
 
-# Tests & Scripts
+# Tests & Scripts (keep only the compiled ML artifact CLI bridge)
 tests
-scripts
+scripts/*
+!scripts/ml-artifact-cli.ts
 uploads/*
 !uploads/branding/
 
