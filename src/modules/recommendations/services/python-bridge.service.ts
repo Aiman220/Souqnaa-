@@ -27,6 +27,14 @@ export interface PythonMlHealthSnapshot {
   inFlightRequests: number;
   maxConcurrency: number;
   lastFallbackReason: string;
+  algorithm?: string | null;
+  lastSuccessfulLoadAt?: string | null;
+  lastSuccessfulDownloadAt?: string | null;
+  lastLoadError?: string | null;
+  artifactSha256?: string | null;
+  artifactStorageType?: string | null;
+  checksumStatus?: string | null;
+  sufficiencyStatus?: string | null;
 }
 
 export class PythonBridgeService {
@@ -151,6 +159,18 @@ export class PythonBridgeService {
                 inFlightRequests: this.inFlight,
                 maxConcurrency,
                 lastFallbackReason: modelLoaded ? 'none' : 'no_model_loaded',
+                algorithm: typeof parsed.algorithm === 'string' ? parsed.algorithm : null,
+                lastSuccessfulLoadAt:
+                  typeof parsed.lastSuccessfulLoadAt === 'string' ? parsed.lastSuccessfulLoadAt : null,
+                lastSuccessfulDownloadAt:
+                  typeof parsed.lastSuccessfulDownloadAt === 'string' ? parsed.lastSuccessfulDownloadAt : null,
+                lastLoadError: typeof parsed.lastLoadError === 'string' ? parsed.lastLoadError : null,
+                artifactSha256: typeof parsed.artifactSha256 === 'string' ? parsed.artifactSha256 : null,
+                artifactStorageType:
+                  typeof parsed.artifactStorageType === 'string' ? parsed.artifactStorageType : null,
+                checksumStatus: typeof parsed.checksumStatus === 'string' ? parsed.checksumStatus : null,
+                sufficiencyStatus:
+                  typeof parsed.sufficiencyStatus === 'string' ? parsed.sufficiencyStatus : null,
               });
               return;
             } catch {

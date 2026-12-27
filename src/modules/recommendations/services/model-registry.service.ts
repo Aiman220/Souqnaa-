@@ -1,5 +1,35 @@
 import { prisma } from '../../../database/prisma';
 
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/i;
+
+/**
+ * Safely redacts credentials, signed query strings, and fragments from an artifact URI.
+ */
+export function redactArtifactUri(rawUri?: string | null): string | null {
+  const uri = String(rawUri || '').trim();
+  if (!uri) return null;
+  if (uri.startsWith('s3://')) {
+    const withoutQuery = uri.split('?')[0].split('#')[0];
+    return withoutQuery;
+  }
+  if (uri.startsWith('https://') || uri.startsWith('http://')) {
+    try {
+      const u = new URL(uri);
+      return `${u.protocol}//${u.host}${u.pathname}`;
+    } catch {
+      return uri.split('?')[0].split('#')[0];
+    }
+  }
+  // Local filesystem path: strip absolute directory prefixes to avoid leaking host layout
+  const normalized = uri.replace(/\\/g, '/');
+  const idx = normalized.indexOf('recommendations/models/');
+  if (idx >= 0) {
+    return `ephemeral_local_disk://${normalized.slice(idx)}`;
+  }
+  const base = normalized.split('/').pop() || 'unknown';
+  return `ephemeral_local_disk://${base}`;
+}
+
 export class ModelRegistryService {
   /**
    * Deterministic experiment assignment for A/B testing (§70).
@@ -33,40 +63,58 @@ export class ModelRegistryService {
    * Authoritative production promotion check (mirrors Python promotion_gate.py).
    * Fails closed on missing evaluation evidence, INSUFFICIENT_DATA, leakage,
    * below-baseline performance, or non-durable artifacts.
+   * Collects ALL failing reasons so monitoring dashboards can explain every blocker.
    */
   validatePromotionEligibility(params: {
     artifactPath?: string | null;
     parameters?: Record<string, any> | null;
     metrics?: Record<string, any> | null;
-  }): { eligible: boolean; reason: string } {
+  }): { eligible: boolean; reason: string; reasons: string[] } {
+    const reasons: string[] = [];
     const m = params.metrics;
     if (!m || typeof m !== 'object') {
-      return { eligible: false, reason: 'missing_evaluation_metrics' };
+      reasons.push('missing_evaluation_metrics');
+    } else {
+      const isInsufficient =
+        m.status === 'INSUFFICIENT_DATA' ||
+        m.evaluationSufficiencyStatus === 'INSUFFICIENT_DATA' ||
+        m.sufficiencyPassed !== true;
+      if (isInsufficient) {
+        reasons.push('insufficient_evaluation_data');
+        if (Array.isArray(m.sufficiencyReasons)) {
+          for (const sr of m.sufficiencyReasons) {
+            const text = String(sr || '').trim();
+            if (text && !reasons.includes(text)) {
+              reasons.push(text);
+            }
+          }
+        }
+      }
+      if (Number(m.pairOverlapCount || 0) > 0) {
+        reasons.push('train_test_pair_leakage');
+      }
+      if (m.status !== 'EVALUATED_HOLDOUT' && m.status !== 'INSUFFICIENT_DATA') {
+        reasons.push(`invalid_eval_status:${String(m.status || 'missing')}`);
+      }
+      if (m.beatsPopularityNDCG10 !== true) {
+        reasons.push('below_popularity_baseline');
+      }
     }
-    if (m.status === 'INSUFFICIENT_DATA' || m.evaluationSufficiencyStatus === 'INSUFFICIENT_DATA') {
-      return { eligible: false, reason: 'insufficient_evaluation_data' };
-    }
-    if (m.sufficiencyPassed !== true) {
-      return { eligible: false, reason: 'insufficient_evaluation_data' };
-    }
-    if (Number(m.pairOverlapCount || 0) > 0) {
-      return { eligible: false, reason: 'train_test_pair_leakage' };
-    }
-    if (m.status !== 'EVALUATED_HOLDOUT') {
-      return { eligible: false, reason: `invalid_eval_status:${String(m.status || 'missing')}` };
-    }
-    if (m.beatsPopularityNDCG10 !== true) {
-      return { eligible: false, reason: 'below_popularity_baseline' };
-    }
+
     const uri = String(params.artifactPath || '').trim();
     if (!uri.startsWith('s3://') && !uri.startsWith('https://')) {
-      return { eligible: false, reason: 'non_durable_artifact_storage' };
+      reasons.push('non_durable_artifact_storage');
     }
     const sha = String(params.parameters?.sha256 || '').trim();
-    if (sha.length !== 64) {
-      return { eligible: false, reason: 'missing_or_invalid_artifact_sha256' };
+    if (!SHA256_HEX_PATTERN.test(sha)) {
+      reasons.push('missing_or_invalid_artifact_sha256');
     }
-    return { eligible: true, reason: 'ok' };
+
+    return {
+      eligible: reasons.length === 0,
+      reason: reasons[0] || 'ok',
+      reasons,
+    };
   }
 
   /**

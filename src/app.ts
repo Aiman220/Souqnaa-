@@ -523,6 +523,27 @@ export const createApp = (): Application => {
     );
   }
 
+  // Static Yemeni digital wallet icons (used by web & external surfaces)
+  const walletAssetsCandidates = [
+    path.resolve(process.cwd(), 'assets', 'Yemen wallets icons'),
+    path.resolve(__dirname, '..', 'assets', 'Yemen wallets icons'),
+    path.resolve(process.cwd(), 'backend', 'assets', 'Yemen wallets icons'),
+  ];
+  const walletAssetsDir = walletAssetsCandidates.find((dir) => fs.existsSync(dir));
+  if (walletAssetsDir) {
+    app.use(
+      '/assets/wallets',
+      express.static(walletAssetsDir, {
+        maxAge: '7d',
+        setHeaders: (res) => {
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+          res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=2592000');
+        },
+      })
+    );
+  }
+
   // Static uploads directory fallback for legacy /uploads/... paths
   const uploadDir = path.resolve(process.cwd(), config.storage.uploadDir || './uploads');
   if (fs.existsSync(uploadDir)) {

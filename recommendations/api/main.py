@@ -67,9 +67,11 @@ model_instance = None
 model_metadata = {}
 model_load_state = {
     "lastSuccessfulLoadAt": None,
+    "lastSuccessfulDownloadAt": None,
     "lastLoadError": None,
     "artifactSha256": None,
     "artifactStorageType": "none",
+    "checksumStatus": "missing",
     "sufficiencyStatus": None,
 }
 model_lock = threading.Lock()
@@ -146,6 +148,7 @@ def _maybe_fetch_durable_artifact_via_cli() -> bool:
         payload = json.loads(lines[-1]) if lines else {"ok": False, "reason": "empty_cli_output"}
         if proc.returncode == 0 and payload.get("ok") is True:
             model_load_state["artifactStorageType"] = "s3_r2_private"
+            model_load_state["lastSuccessfulDownloadAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             print(f"[FastAPI] Synced verified durable model artifact: {payload.get('modelVersion')}")
             return True
         err_reason = str(payload.get("reason", "durable_sync_failed"))
@@ -258,6 +261,7 @@ def _maybe_fetch_remote_artifact() -> bool:
 
     os.replace(tmp_meta_dest, os.path.join(MODELS_DIR, "metadata.json"))
     model_load_state["artifactStorageType"] = "persistent_https_object_store"
+    model_load_state["lastSuccessfulDownloadAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return True
 
 
@@ -340,10 +344,16 @@ def load_active_model(preserve_last_good: bool = True):
     # Verify SHA-256 checksum whenever provided by metadata or environment
     actual_sha = _compute_file_sha256(model_path)
     expected_sha = str(os.getenv("REC_ML_ARTIFACT_SHA256", "") or loaded_meta.get("sha256", "")).strip()
-    if expected_sha and not hmac.compare_digest(actual_sha.lower(), expected_sha.lower()):
-        print(f"[FastAPI] Artifact SHA-256 mismatch for {version}; rejecting artifact.")
-        _keep_or_clear("artifact_checksum_mismatch")
-        return
+    if expected_sha:
+        if not hmac.compare_digest(actual_sha.lower(), expected_sha.lower()):
+            print(f"[FastAPI] Artifact SHA-256 mismatch for {version}; rejecting artifact.")
+            with model_lock:
+                model_load_state["checksumStatus"] = "failed"
+            _keep_or_clear("artifact_checksum_mismatch")
+            return
+        checksum_status = "verified"
+    else:
+        checksum_status = "missing"
 
     try:
         class _SafeRecommenderUnpickler(pickle.Unpickler):
@@ -371,6 +381,7 @@ def load_active_model(preserve_last_good: bool = True):
         model_load_state["lastSuccessfulLoadAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         model_load_state["lastLoadError"] = None
         model_load_state["artifactSha256"] = actual_sha
+        model_load_state["checksumStatus"] = checksum_status
         model_load_state["artifactStorageType"] = (
             loaded_meta.get("storageType")
             or ("persistent_https_object_store" if remote_configured else "ephemeral_local_disk")
@@ -476,9 +487,11 @@ async def health_check():
         "algorithm": algo,
         "dataSource": source,
         "lastSuccessfulLoadAt": model_load_state["lastSuccessfulLoadAt"],
+        "lastSuccessfulDownloadAt": model_load_state["lastSuccessfulDownloadAt"],
         "lastLoadError": model_load_state["lastLoadError"],
         "artifactSha256": model_load_state["artifactSha256"][:16] if model_load_state["artifactSha256"] else None,
         "artifactStorageType": model_load_state["artifactStorageType"],
+        "checksumStatus": model_load_state["checksumStatus"],
         "sufficiencyStatus": model_load_state["sufficiencyStatus"],
         "trainingRunning": training_state["running"],
         "lastTrainingStatus": training_state["lastStatus"],

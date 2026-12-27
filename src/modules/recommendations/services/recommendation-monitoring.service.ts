@@ -12,11 +12,423 @@
  *  - Missing metrics are returned as `null`, never fabricated as `0`.
  */
 
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { prisma } from '../../../database/prisma';
-import { pythonBridgeService } from './python-bridge.service';
+import { pythonBridgeService, PythonMlHealthSnapshot } from './python-bridge.service';
+import { modelRegistryService, redactArtifactUri } from './model-registry.service';
 import { adminNotificationRouter } from '../../notifications/services/admin-notification-router.service';
+
+export type ModelStatusFlag =
+  | 'CANDIDATE'
+  | 'REGISTERED'
+  | 'ACTIVE_PRODUCTION'
+  | 'LOADED_IN_MEMORY'
+  | 'ARTIFACT_LOCAL_ONLY'
+  | 'ARTIFACT_DURABLE'
+  | 'ARTIFACT_MISSING'
+  | 'CHECKSUM_VERIFIED'
+  | 'CHECKSUM_FAILED'
+  | 'INSUFFICIENT_DATA';
+
+export type ModelRole = 'ACTIVE_PRODUCTION' | 'REGISTERED' | 'CANDIDATE' | 'NONE';
+export type ArtifactStatus = 'ARTIFACT_DURABLE' | 'ARTIFACT_LOCAL_ONLY' | 'ARTIFACT_MISSING';
+export type ArtifactStorageProvider = 'r2_s3' | 'https_object_store' | 'ephemeral_local_disk' | 'none';
+export type ChecksumStatus = 'CHECKSUM_VERIFIED' | 'CHECKSUM_FAILED' | 'CHECKSUM_MISSING';
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+
+function timingSafeShaEqual(a: string, b: string): boolean {
+  const na = a.trim().toLowerCase();
+  const nb = b.trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(na) || !SHA256_HEX_RE.test(nb)) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(na, 'utf8'), Buffer.from(nb, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+function parseJsonSafe(raw: unknown): Record<string, any> | null {
+  if (!raw) return null;
+  if (typeof raw === 'object') return raw as Record<string, any>;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export interface ModelInfoInput {
+  localMeta: Record<string, any> | null;
+  evalReport: Record<string, any> | null;
+  localArtifactExistsForVersion: (version: string) => boolean;
+  computeLocalSha256ForVersion?: (version: string) => string | null;
+  activeProductionModel: any | null;
+  latestRegisteredModel: any | null;
+  dbUnavailable: boolean;
+  pythonHealth: PythonMlHealthSnapshot;
+  lastModelLoadedAtFallback: string | null;
+  remoteArtifactUrl?: string | null;
+  remoteMetadataUrl?: string | null;
+}
+
+/**
+ * Pure, side-effect-free builder that computes truthful, orthogonal status flags
+ * separating candidate, registered, active production, loaded-in-memory, storage,
+ * checksum verification, and evaluation sufficiency states.
+ */
+export function buildModelInfoSnapshot(input: ModelInfoInput) {
+  const {
+    localMeta,
+    evalReport,
+    localArtifactExistsForVersion,
+    computeLocalSha256ForVersion,
+    activeProductionModel,
+    latestRegisteredModel,
+    dbUnavailable,
+    pythonHealth,
+    lastModelLoadedAtFallback,
+  } = input;
+
+  const isSafeVersion = (v: unknown): v is string =>
+    typeof v === 'string' &&
+    v.trim().length > 0 &&
+    v !== 'none' &&
+    v !== 'unknown' &&
+    !v.includes('/') &&
+    !v.includes('\\') &&
+    !v.includes('..');
+
+  const activeProductionVersion =
+    activeProductionModel &&
+    activeProductionModel.isProduction === true &&
+    activeProductionModel.status === 'ACTIVE' &&
+    isSafeVersion(activeProductionModel.modelVersion)
+      ? activeProductionModel.modelVersion.trim()
+      : null;
+
+  const registeredModelVersion =
+    latestRegisteredModel &&
+    latestRegisteredModel.isProduction !== true &&
+    isSafeVersion(latestRegisteredModel.modelVersion)
+      ? latestRegisteredModel.modelVersion.trim()
+      : null;
+
+  const localVersion = isSafeVersion(localMeta?.modelVersion) ? localMeta!.modelVersion.trim() : null;
+  const candidateModelVersion =
+    localVersion && localVersion !== activeProductionVersion ? localVersion : null;
+
+  const pythonLoadedModelVersion =
+    pythonHealth.modelLoaded && isSafeVersion(pythonHealth.modelVersion)
+      ? pythonHealth.modelVersion.trim()
+      : null;
+
+  // Determine which model record we are inspecting for artifact/evaluation/eligibility.
+  // Active production always takes precedence over candidate/registered records so a
+  // rejected candidate on local disk can NEVER mask or impersonate active production.
+  const modelRole: ModelRole = activeProductionVersion
+    ? 'ACTIVE_PRODUCTION'
+    : registeredModelVersion
+      ? 'REGISTERED'
+      : candidateModelVersion
+        ? 'CANDIDATE'
+        : 'NONE';
+
+  const inspectedVersion =
+    activeProductionVersion ||
+    registeredModelVersion ||
+    candidateModelVersion ||
+    pythonLoadedModelVersion ||
+    null;
+
+  const inspectedDbModel =
+    modelRole === 'ACTIVE_PRODUCTION'
+      ? activeProductionModel
+      : modelRole === 'REGISTERED'
+        ? latestRegisteredModel
+        : null;
+
+  const inspectedDbParams = parseJsonSafe(inspectedDbModel?.parameters);
+  const inspectedDbMetrics = parseJsonSafe(inspectedDbModel?.metrics);
+  const localMatchesInspected = Boolean(localVersion && inspectedVersion && localVersion === inspectedVersion);
+  const pythonMatchesInspected = Boolean(
+    pythonLoadedModelVersion && inspectedVersion && pythonLoadedModelVersion === inspectedVersion
+  );
+
+  // Version mismatch detection: loaded model vs active production registry
+  const loadedVersionMatchesRegistry =
+    pythonLoadedModelVersion && activeProductionVersion
+      ? pythonLoadedModelVersion === activeProductionVersion
+      : null;
+  const versionMismatchDetected = loadedVersionMatchesRegistry === false;
+
+  // Local artifact presence strictly for the inspected version
+  const localArtifactExists = inspectedVersion ? localArtifactExistsForVersion(inspectedVersion) : false;
+
+  // Durable URI strictly for the inspected version (never mix candidate localMeta with prod DB row)
+  const dbUriRaw = typeof inspectedDbModel?.artifactPath === 'string' ? inspectedDbModel.artifactPath.trim() : '';
+  const dbDurableUri =
+    dbUriRaw.startsWith('s3://') || dbUriRaw.startsWith('https://') ? dbUriRaw : null;
+
+  const localDurableRaw =
+    localMatchesInspected && typeof localMeta?.durableUri === 'string'
+      ? localMeta.durableUri.trim()
+      : '';
+  const localDurableUri =
+    localDurableRaw.startsWith('s3://') || localDurableRaw.startsWith('https://')
+      ? localDurableRaw
+      : null;
+
+  const remoteUrlRaw = (input.remoteArtifactUrl || '').trim();
+  const remoteMetaRaw = (input.remoteMetadataUrl || '').trim();
+  const envRemoteDurableUri =
+    remoteUrlRaw.startsWith('https://') && remoteMetaRaw.startsWith('https://') && !dbDurableUri && localMatchesInspected
+      ? remoteUrlRaw
+      : null;
+
+  const effectiveDurableUri = dbDurableUri || localDurableUri || envRemoteDurableUri;
+
+  let artifactStatus: ArtifactStatus;
+  let artifactStorageProvider: ArtifactStorageProvider;
+  let artifactStorageType: 's3_r2_private' | 'persistent_https_object_store' | 'ephemeral_local_disk' | 'none';
+  let artifactIsTemporary = false;
+  let artifactUri: string | null = null;
+
+  if (effectiveDurableUri) {
+    artifactStatus = 'ARTIFACT_DURABLE';
+    if (effectiveDurableUri.startsWith('s3://')) {
+      artifactStorageProvider = 'r2_s3';
+      artifactStorageType = 's3_r2_private';
+    } else {
+      artifactStorageProvider = 'https_object_store';
+      artifactStorageType = 'persistent_https_object_store';
+    }
+    artifactIsTemporary = false;
+    artifactUri = redactArtifactUri(effectiveDurableUri);
+  } else if (localArtifactExists && inspectedVersion) {
+    artifactStatus = 'ARTIFACT_LOCAL_ONLY';
+    artifactStorageProvider = 'ephemeral_local_disk';
+    artifactStorageType = 'ephemeral_local_disk';
+    artifactIsTemporary = true;
+    artifactUri = redactArtifactUri(`recommendations/models/${inspectedVersion}.pkl`);
+  } else {
+    artifactStatus = 'ARTIFACT_MISSING';
+    artifactStorageProvider = 'none';
+    artifactStorageType = 'none';
+    artifactIsTemporary = false;
+    artifactUri = null;
+  }
+
+  const durableArtifactConfigured = artifactStatus === 'ARTIFACT_DURABLE';
+
+  // SHA-256 checksum & verification strictly for the inspected version
+  const rawExpectedSha =
+    (typeof inspectedDbParams?.sha256 === 'string' ? inspectedDbParams.sha256.trim() : '') ||
+    (localMatchesInspected && typeof localMeta?.sha256 === 'string' ? localMeta.sha256.trim() : '');
+  const hasExpectedSha = rawExpectedSha.length > 0;
+  const expectedShaValidFormat = SHA256_HEX_RE.test(rawExpectedSha);
+
+  const computedLocalSha =
+    localArtifactExists && inspectedVersion && computeLocalSha256ForVersion
+      ? computeLocalSha256ForVersion(inspectedVersion)
+      : null;
+
+  const pythonReportedChecksum = pythonHealth.checksumStatus || null;
+  const pythonReportedChecksumMismatch =
+    (pythonMatchesInspected && pythonReportedChecksum === 'failed') ||
+    (!pythonHealth.modelLoaded &&
+      pythonHealth.lastLoadError === 'artifact_checksum_mismatch' &&
+      (localMatchesInspected || modelRole === 'CANDIDATE'));
+
+  let checksumStatus: ChecksumStatus;
+  if (pythonReportedChecksumMismatch) {
+    checksumStatus = 'CHECKSUM_FAILED';
+  } else if (hasExpectedSha && !expectedShaValidFormat) {
+    checksumStatus = 'CHECKSUM_FAILED';
+  } else if (expectedShaValidFormat) {
+    if (computedLocalSha) {
+      checksumStatus = timingSafeShaEqual(computedLocalSha, rawExpectedSha)
+        ? 'CHECKSUM_VERIFIED'
+        : 'CHECKSUM_FAILED';
+    } else if (pythonMatchesInspected && pythonReportedChecksum === 'verified') {
+      checksumStatus = 'CHECKSUM_VERIFIED';
+    } else {
+      checksumStatus = 'CHECKSUM_MISSING';
+    }
+  } else {
+    checksumStatus = 'CHECKSUM_MISSING';
+  }
+
+  const displaySha256 = expectedShaValidFormat
+    ? rawExpectedSha.toLowerCase()
+    : computedLocalSha && SHA256_HEX_RE.test(computedLocalSha)
+      ? computedLocalSha.toLowerCase()
+      : null;
+
+  // Evaluation report strictly aligned with the inspected version
+  const effectiveEval =
+    (localMatchesInspected ? evalReport : null) ||
+    inspectedDbMetrics ||
+    (modelRole === 'CANDIDATE' ? evalReport : null) ||
+    null;
+
+  const ndcg10 = typeof effectiveEval?.['NDCG@10'] === 'number' ? effectiveEval['NDCG@10'] : null;
+  const baselineNdcg10 =
+    typeof effectiveEval?.popularityBaseline?.['NDCG@10'] === 'number'
+      ? effectiveEval.popularityBaseline['NDCG@10']
+      : null;
+  const beatsBaseline =
+    typeof effectiveEval?.beatsPopularityNDCG10 === 'boolean'
+      ? effectiveEval.beatsPopularityNDCG10
+      : null;
+
+  const evalSampleSizes =
+    effectiveEval?.sampleSizes ||
+    (effectiveEval
+      ? {
+          uniqueUsers: null,
+          evalUsers: null,
+          trainPairs: typeof effectiveEval.trainPairs === 'number' ? effectiveEval.trainPairs : null,
+          testPairs: typeof effectiveEval.testPairs === 'number' ? effectiveEval.testPairs : null,
+          uniqueItems: null,
+          catalogSize: null,
+          purchaseEvents: null,
+          candidateAvailabilityPct: null,
+        }
+      : null);
+
+  const evaluationSufficiencyStatus =
+    typeof effectiveEval?.evaluationSufficiencyStatus === 'string'
+      ? effectiveEval.evaluationSufficiencyStatus
+      : typeof effectiveEval?.sufficiencyPassed === 'boolean'
+        ? effectiveEval.sufficiencyPassed
+          ? 'SUFFICIENT'
+          : 'INSUFFICIENT_DATA'
+        : effectiveEval?.status === 'INSUFFICIENT_DATA'
+          ? 'INSUFFICIENT_DATA'
+          : effectiveEval
+            ? 'UNVERIFIED_LEGACY'
+            : 'MISSING';
+
+  const sufficiencyReasons = Array.isArray(effectiveEval?.sufficiencyReasons)
+    ? effectiveEval.sufficiencyReasons.map((r: any) => String(r))
+    : [];
+  const ndcg10DeltaCi95 = effectiveEval?.ndcg10DeltaCi95 || null;
+
+  // Authoritative fail-closed promotion eligibility check (never bypassed by NDCG@10 == 1)
+  const gateParams: Record<string, any> = {
+    ...(inspectedDbParams || {}),
+    ...(expectedShaValidFormat ? { sha256: rawExpectedSha } : {}),
+  };
+  const eligibilityCheck = modelRegistryService.validatePromotionEligibility({
+    artifactPath: effectiveDurableUri || (localArtifactExists ? artifactUri : null),
+    parameters: gateParams,
+    metrics: effectiveEval,
+  });
+  const promotionEligibilityReasons = [...eligibilityCheck.reasons];
+  if (checksumStatus === 'CHECKSUM_FAILED' && !promotionEligibilityReasons.includes('artifact_checksum_mismatch')) {
+    promotionEligibilityReasons.push('artifact_checksum_mismatch');
+  }
+  const promotionEligible = eligibilityCheck.eligible && checksumStatus !== 'CHECKSUM_FAILED';
+
+  // Orthogonal status flags — strictly independent facts, never misleading combined labels
+  const statusFlags: ModelStatusFlag[] = [];
+  if (candidateModelVersion) statusFlags.push('CANDIDATE');
+  if (registeredModelVersion) statusFlags.push('REGISTERED');
+  if (activeProductionVersion) statusFlags.push('ACTIVE_PRODUCTION');
+  if (pythonHealth.modelLoaded) statusFlags.push('LOADED_IN_MEMORY');
+  statusFlags.push(artifactStatus);
+  if (checksumStatus === 'CHECKSUM_VERIFIED') statusFlags.push('CHECKSUM_VERIFIED');
+  if (checksumStatus === 'CHECKSUM_FAILED') statusFlags.push('CHECKSUM_FAILED');
+  if (evaluationSufficiencyStatus === 'INSUFFICIENT_DATA') statusFlags.push('INSUFFICIENT_DATA');
+
+  const promotionStatus = activeProductionVersion
+    ? 'ACTIVE_PRODUCTION'
+    : evaluationSufficiencyStatus === 'INSUFFICIENT_DATA'
+      ? 'BLOCKED_INSUFFICIENT_DATA'
+      : beatsBaseline === false
+        ? 'BLOCKED_BELOW_BASELINE'
+        : promotionEligible
+          ? 'ELIGIBLE_NOT_PROMOTED'
+          : !durableArtifactConfigured && inspectedVersion
+            ? 'BLOCKED_NON_DURABLE_ARTIFACT'
+            : registeredModelVersion
+              ? 'STAGED_NOT_PROMOTED'
+              : candidateModelVersion
+                ? 'CANDIDATE_NOT_PROMOTED'
+                : 'NO_MODEL';
+
+  const lastSuccessfulDownloadAt = pythonHealth.lastSuccessfulDownloadAt || null;
+  const lastSuccessfulModelLoadAt = pythonHealth.lastSuccessfulLoadAt || lastModelLoadedAtFallback || null;
+  const inferenceOperational =
+    pythonHealth.modelLoaded &&
+    pythonHealth.status === 'healthy' &&
+    loadedVersionMatchesRegistry !== false;
+
+  return {
+    modelName:
+      (localMatchesInspected ? localMeta?.algorithm : null) ||
+      inspectedDbModel?.algorithm ||
+      (pythonMatchesInspected ? pythonHealth.algorithm : null) ||
+      localMeta?.algorithm ||
+      'LIGHTFM_WARP_HYBRID',
+    modelVersion: inspectedVersion,
+    modelRole,
+    candidateModelVersion,
+    registeredModelVersion,
+    activeProductionVersion,
+    pythonLoadedModelVersion,
+    loadedVersionMatchesRegistry,
+    versionMismatchDetected,
+    inferenceOperational,
+    modelLoaded: pythonHealth.modelLoaded,
+    pythonLoadError: pythonHealth.lastLoadError || null,
+    dataSource:
+      (pythonMatchesInspected && pythonHealth.dataSource !== 'unknown' && pythonHealth.dataSource !== 'none'
+        ? pythonHealth.dataSource
+        : null) ||
+      (localMatchesInspected ? localMeta?.dataSource : null) ||
+      inspectedDbModel?.trainingDataRange ||
+      null,
+    statusFlags,
+    artifactAvailable: artifactStatus !== 'ARTIFACT_MISSING',
+    artifactStatus,
+    artifactStorageProvider,
+    artifactStorageType,
+    artifactIsTemporary,
+    artifactUri,
+    durableArtifactConfigured,
+    artifactSha256: displaySha256,
+    artifactSha256Prefix: displaySha256 ? displaySha256.slice(0, 16) : null,
+    checksumStatus,
+    lastSuccessfulDownloadAt,
+    lastSuccessfulModelLoadAt,
+    lastEvaluationAt:
+      (localMatchesInspected ? localMeta?.trainedAt : null) ||
+      (inspectedDbModel?.trainedAt ? new Date(inspectedDbModel.trainedAt).toISOString() : null),
+    ndcg10,
+    popularityBaselineNdcg10: baselineNdcg10,
+    ndcg10DeltaCi95,
+    evalSampleSizes,
+    evaluationSufficiencyStatus,
+    sufficiencyReasons,
+    qualityGatePassed: beatsBaseline,
+    qualityGateStatus:
+      effectiveEval?.status ||
+      (beatsBaseline === null ? 'NOT_EVALUATED' : beatsBaseline ? 'PASSED' : 'FAILED'),
+    promotionEligible,
+    promotionEligibilityReasons,
+    promotionStatus,
+    dbUnavailable,
+    readOnlyNotice: 'Model activation, retraining, and promotion are intentionally disabled on this monitoring view.',
+  };
+}
 
 export type MonitoringRange = '15m' | '1h' | '24h' | '7d' | '30d';
 
@@ -453,7 +865,6 @@ class RecommendationMonitoringService {
 
     let localMeta: Record<string, any> | null = null;
     let evalReport: Record<string, any> | null = null;
-    let localArtifactExists = false;
 
     try {
       if (fs.existsSync(metaPath)) {
@@ -466,12 +877,20 @@ class RecommendationMonitoringService {
       }
     } catch (_) {}
 
-    let dbModel: any = null;
+    let activeProductionModel: any = null;
+    let latestRegisteredModel: any = null;
     let dbUnavailable = false;
     try {
-      dbModel = await prisma.recommendationModel.findFirst({
-        orderBy: [{ isProduction: 'desc' }, { trainedAt: 'desc' }],
-      });
+      [activeProductionModel, latestRegisteredModel] = await Promise.all([
+        prisma.recommendationModel.findFirst({
+          where: { isProduction: true, status: 'ACTIVE' },
+          orderBy: { trainedAt: 'desc' },
+        }),
+        prisma.recommendationModel.findFirst({
+          where: { isProduction: false },
+          orderBy: { trainedAt: 'desc' },
+        }),
+      ]);
     } catch (_) {
       dbUnavailable = true;
     }
@@ -482,113 +901,33 @@ class RecommendationMonitoringService {
     }
     this.lastKnownModelLoaded = pythonHealth.modelLoaded;
 
-    const modelVersion =
-      (pythonHealth.modelLoaded && pythonHealth.modelVersion !== 'none' ? pythonHealth.modelVersion : null) ||
-      localMeta?.modelVersion ||
-      dbModel?.modelVersion ||
-      null;
-
-    if (modelVersion && !modelVersion.includes('/') && !modelVersion.includes('\\') && !modelVersion.includes('..')) {
-      try {
-        localArtifactExists = fs.existsSync(path.join(modelsDir, `${modelVersion}.pkl`));
-      } catch (_) {}
-    }
-
-    let dbMetrics: Record<string, any> | null = null;
-    if (dbModel?.metrics) {
-      try {
-        dbMetrics = typeof dbModel.metrics === 'string' ? JSON.parse(dbModel.metrics) : dbModel.metrics;
-      } catch (_) {}
-    }
-    const effectiveEval = evalReport || dbMetrics || null;
-    const ndcg10 = typeof effectiveEval?.['NDCG@10'] === 'number' ? effectiveEval['NDCG@10'] : null;
-    const baselineNdcg10 =
-      typeof effectiveEval?.popularityBaseline?.['NDCG@10'] === 'number'
-        ? effectiveEval.popularityBaseline['NDCG@10']
-        : null;
-    const beatsBaseline =
-      typeof effectiveEval?.beatsPopularityNDCG10 === 'boolean'
-        ? effectiveEval.beatsPopularityNDCG10
-        : null;
-
-    const remoteArtifactConfigured = Boolean(
-      (process.env.REC_ML_ARTIFACT_URL || '').trim() &&
-        (process.env.REC_ML_METADATA_URL || '').trim()
-    );
-    const dbArtifactIsDurable =
-      typeof dbModel?.artifactPath === 'string' &&
-      (dbModel.artifactPath.startsWith('s3://') || dbModel.artifactPath.startsWith('https://'));
-    const artifactStorageType =
-      localMeta?.storageType === 's3_r2_private' || dbArtifactIsDurable
-        ? 's3_r2_private'
-        : remoteArtifactConfigured
-          ? 'persistent_https_object_store'
-          : localArtifactExists
-            ? 'ephemeral_local_disk'
-            : 'none';
-    const durableArtifactConfigured =
-      artifactStorageType === 's3_r2_private' ||
-      artifactStorageType === 'persistent_https_object_store';
-
-    const evalSampleSizes = effectiveEval?.sampleSizes || (effectiveEval
-      ? {
-          uniqueUsers: null,
-          evalUsers: null,
-          trainPairs: typeof effectiveEval.trainPairs === 'number' ? effectiveEval.trainPairs : null,
-          testPairs: typeof effectiveEval.testPairs === 'number' ? effectiveEval.testPairs : null,
-          uniqueItems: null,
-          catalogSize: null,
-          purchaseEvents: null,
-          candidateAvailabilityPct: null,
+    return buildModelInfoSnapshot({
+      localMeta,
+      evalReport,
+      localArtifactExistsForVersion: (version: string) => {
+        try {
+          return fs.existsSync(path.join(modelsDir, `${version}.pkl`));
+        } catch {
+          return false;
         }
-      : null);
-    const evaluationSufficiencyStatus =
-      typeof effectiveEval?.evaluationSufficiencyStatus === 'string'
-        ? effectiveEval.evaluationSufficiencyStatus
-        : typeof effectiveEval?.sufficiencyPassed === 'boolean'
-          ? (effectiveEval.sufficiencyPassed ? 'SUFFICIENT' : 'INSUFFICIENT_DATA')
-          : effectiveEval?.status === 'INSUFFICIENT_DATA'
-            ? 'INSUFFICIENT_DATA'
-            : 'UNVERIFIED_LEGACY';
-    const sufficiencyReasons = Array.isArray(effectiveEval?.sufficiencyReasons)
-      ? effectiveEval.sufficiencyReasons
-      : [];
-    const ndcg10DeltaCi95 = effectiveEval?.ndcg10DeltaCi95 || null;
-
-    return {
-      modelName: localMeta?.algorithm || dbModel?.algorithm || 'LIGHTFM_WARP_HYBRID',
-      modelVersion,
-      modelLoaded: pythonHealth.modelLoaded,
-      dataSource:
-        pythonHealth.dataSource !== 'unknown' && pythonHealth.dataSource !== 'none'
-          ? pythonHealth.dataSource
-          : localMeta?.dataSource || dbModel?.trainingDataRange || null,
-      artifactAvailable: localArtifactExists || durableArtifactConfigured,
-      artifactStorageType,
-      durableArtifactConfigured,
-      artifactSha256: typeof localMeta?.sha256 === 'string' ? localMeta.sha256.slice(0, 16) : null,
-      lastSuccessfulModelLoadAt: this.lastModelLoadedAt,
-      lastEvaluationAt: localMeta?.trainedAt || (dbModel?.trainedAt ? new Date(dbModel.trainedAt).toISOString() : null),
-      ndcg10,
-      popularityBaselineNdcg10: baselineNdcg10,
-      ndcg10DeltaCi95,
-      evalSampleSizes,
-      evaluationSufficiencyStatus,
-      sufficiencyReasons,
-      qualityGatePassed: beatsBaseline,
-      qualityGateStatus: effectiveEval?.status || (beatsBaseline === null ? 'NOT_EVALUATED' : beatsBaseline ? 'PASSED' : 'FAILED'),
-      promotionStatus: dbModel?.isProduction
-        ? 'PROMOTED_IN_DB'
-        : evaluationSufficiencyStatus === 'INSUFFICIENT_DATA'
-          ? 'BLOCKED_INSUFFICIENT_DATA'
-          : beatsBaseline === false
-            ? 'BLOCKED_BELOW_BASELINE'
-            : modelVersion
-              ? 'STAGED_NOT_PROMOTED'
-              : 'NO_MODEL',
+      },
+      computeLocalSha256ForVersion: (version: string) => {
+        try {
+          const p = path.join(modelsDir, `${version}.pkl`);
+          if (!fs.existsSync(p)) return null;
+          return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+        } catch {
+          return null;
+        }
+      },
+      activeProductionModel,
+      latestRegisteredModel,
       dbUnavailable,
-      readOnlyNotice: 'Model activation, retraining, and promotion are intentionally disabled on this monitoring view.',
-    };
+      pythonHealth,
+      lastModelLoadedAtFallback: this.lastModelLoadedAt,
+      remoteArtifactUrl: process.env.REC_ML_ARTIFACT_URL || null,
+      remoteMetadataUrl: process.env.REC_ML_METADATA_URL || null,
+    });
   }
 
   /**
@@ -642,6 +981,32 @@ class RecommendationMonitoringService {
         messageAr: 'يتم حالياً تقديم التوصيات عبر محرك القواعد والشعبية حتى ترقية نموذج يجتاز بوابة الجودة.',
         metricValue: overview.modelInfo.modelVersion || 'none',
         threshold: 'loaded',
+      });
+    }
+
+    if (overview.modelInfo.versionMismatchDetected) {
+      candidates.push({
+        code: 'MODEL_VERSION_MISMATCH',
+        severity: 'warning',
+        titleEn: 'Loaded Model Version Mismatch',
+        titleAr: 'عدم تطابق إصدار النموذج المحمّل',
+        messageEn: `Python loaded '${overview.modelInfo.pythonLoadedModelVersion}' while active production registry expects '${overview.modelInfo.activeProductionVersion}'.`,
+        messageAr: `النموذج المحمّل في Python هو '${overview.modelInfo.pythonLoadedModelVersion}' بينما السجل الإنتاجي يعتمد '${overview.modelInfo.activeProductionVersion}'.`,
+        metricValue: overview.modelInfo.pythonLoadedModelVersion,
+        threshold: overview.modelInfo.activeProductionVersion,
+      });
+    }
+
+    if (overview.modelInfo.checksumStatus === 'CHECKSUM_FAILED') {
+      candidates.push({
+        code: 'ARTIFACT_CHECKSUM_FAILED',
+        severity: 'critical',
+        titleEn: 'Model Artifact Checksum Verification Failed',
+        titleAr: 'فشل التحقق من بصمة ملف النموذج',
+        messageEn: 'SHA-256 verification failed for the model artifact. Do not serve or promote this artifact.',
+        messageAr: 'فشل التحقق من بصمة SHA-256 لملف النموذج. لا يُسمح بتشغيله أو ترقيته.',
+        metricValue: 'CHECKSUM_FAILED',
+        threshold: 'CHECKSUM_VERIFIED',
       });
     }
 
@@ -812,11 +1177,13 @@ class RecommendationMonitoringService {
     const overallStatus =
       nodeServiceStatus === 'degraded'
         ? 'degraded'
-        : pythonHealth.status === 'healthy'
-          ? 'healthy'
-          : pythonHealth.status === 'degraded' || pythonHealth.status === 'disabled'
-            ? 'degraded_fallback'
-            : 'fallback_active';
+        : modelInfo.versionMismatchDetected || modelInfo.checksumStatus === 'CHECKSUM_FAILED'
+          ? 'degraded'
+          : pythonHealth.status === 'healthy'
+            ? 'healthy'
+            : pythonHealth.status === 'degraded' || pythonHealth.status === 'disabled'
+              ? 'degraded_fallback'
+              : 'fallback_active';
 
     const alerts = await this.evaluateAlerts({ pythonHealth, agg, modelInfo, nodeRssMb });
 
