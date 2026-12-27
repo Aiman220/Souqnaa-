@@ -124,10 +124,24 @@ def register_staged_model(allow_synthetic: bool = False, require_durable_store: 
     if require_durable_store is None:
         require_durable_store = os.getenv('REC_ML_REQUIRE_DURABLE_STORE', 'true').lower() == 'true'
 
-    storage_provider = os.getenv('REC_ML_STORAGE_PROVIDER', os.getenv('STORAGE_PROVIDER', 'local')).lower()
-    durable_configured = storage_provider in ('s3', 'r2') and bool(
-        os.getenv('REC_ML_S3_ACCESS_KEY_ID') or os.getenv('AWS_ACCESS_KEY_ID')
+    strict_isolation = (
+        os.getenv('REC_ML_ENVIRONMENT', os.getenv('APP_ENV', '')).strip().lower() == 'staging'
+        or os.getenv('REC_ML_STRICT_STORAGE_ISOLATION', '').strip().lower() == 'true'
     )
+    if strict_isolation:
+        storage_provider = os.getenv('REC_ML_STORAGE_PROVIDER', '').strip().lower()
+        durable_configured = (
+            storage_provider in ('s3', 'r2')
+            and bool(os.getenv('REC_ML_S3_ACCESS_KEY_ID', '').strip())
+            and bool(os.getenv('REC_ML_S3_SECRET_ACCESS_KEY', '').strip())
+            and bool(os.getenv('REC_ML_S3_ENDPOINT', '').strip())
+            and bool(os.getenv('REC_ML_S3_BUCKET', '').strip())
+        )
+    else:
+        storage_provider = os.getenv('REC_ML_STORAGE_PROVIDER', os.getenv('STORAGE_PROVIDER', 'local')).strip().lower()
+        durable_configured = storage_provider in ('s3', 'r2') and bool(
+            os.getenv('REC_ML_S3_ACCESS_KEY_ID') or os.getenv('AWS_ACCESS_KEY_ID')
+        )
 
     artifact_path = local_artifact_path
     storage_type = 'ephemeral_local_disk'

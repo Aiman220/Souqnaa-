@@ -27,20 +27,31 @@ import {
 import { config } from '../../../config';
 
 const VERSION_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/i;
 const PRIVATE_PREFIX = 'private/ml-models';
 const MAX_MODEL_BYTES = 50 * 1024 * 1024; // 50 MB hard cap
 const MAX_JSON_BYTES = 2 * 1024 * 1024;   // 2 MB hard cap
+const MANIFEST_SCHEMA_VERSION = '2.0';
+const CANONICAL_MODEL_FILENAME = 'model.pkl';
+
+export type MlEnvironment = 'production' | 'staging' | 'development';
 
 export interface ArtifactManifest {
+  schemaVersion?: string;
   modelVersion: string;
   algorithm: string;
+  modelFilename?: string;
   sha256: string;
   sizeBytes: number;
   storageType: 's3_r2_private';
+  environment?: MlEnvironment;
   bucket: string;
   modelKey: string;
   metadataKey: string;
   evalKey?: string;
+  trainingMetadata?: Record<string, any>;
+  evaluationMetadata?: Record<string, any>;
+  createdAt?: string;
   uploadedAt: string;
 }
 
@@ -111,9 +122,47 @@ export class MlArtifactStoreService {
     return v;
   }
 
+  getEnvironmentName(): MlEnvironment {
+    const raw = (
+      process.env.REC_ML_ENVIRONMENT ||
+      process.env.APP_ENV ||
+      process.env.NODE_ENV ||
+      'development'
+    )
+      .trim()
+      .toLowerCase();
+    if (raw === 'staging') return 'staging';
+    if (raw === 'production') return 'production';
+    return 'development';
+  }
+
   isStrictStagingIsolation(): boolean {
     const env = (process.env.REC_ML_ENVIRONMENT || process.env.APP_ENV || '').trim().toLowerCase();
     return env === 'staging' || process.env.REC_ML_STRICT_STORAGE_ISOLATION === 'true';
+  }
+
+  /**
+   * Validates that a target bucket never violates environment or public-media isolation.
+   */
+  private isBucketAllowedForEnvironment(bucket: string, env: MlEnvironment, strict: boolean): boolean {
+    const b = bucket.trim().toLowerCase();
+    if (!b) return false;
+    // Never store private ML artifacts in the public media bucket when strict isolation is active
+    if (strict && b === 'sogana') return false;
+    if (env === 'staging') {
+      if (b === 'sogana' || b === 'souqnaa-ml-production' || /-(production|prod)$/i.test(b)) {
+        return false;
+      }
+    }
+    if (env === 'production') {
+      if (b === 'souqnaa-ml-staging' || /-staging$/i.test(b)) {
+        return false;
+      }
+      if (strict && b === 'sogana') {
+        return false;
+      }
+    }
+    return true;
   }
 
   private resolveStorageConfig(): {
@@ -124,7 +173,8 @@ export class MlArtifactStoreService {
     region: string;
     bucket: string;
   } | null {
-    const strict = this.isStrictStagingIsolation();
+    const env = this.getEnvironmentName();
+    const strict = this.isStrictStagingIsolation() || env === 'staging';
     const provider = strict
       ? (process.env.REC_ML_STORAGE_PROVIDER || '').trim().toLowerCase()
       : (process.env.REC_ML_STORAGE_PROVIDER || config.storage.provider || '').trim().toLowerCase();
@@ -145,8 +195,7 @@ export class MlArtifactStoreService {
       : (process.env.REC_ML_S3_BUCKET?.trim() || config.storage.s3.bucket || '').trim();
 
     if (!endpoint || !accessKeyId || !secretAccessKey || !bucket) return null;
-    // Block staging from accidentally targeting the hardcoded production media bucket
-    if (strict && bucket.toLowerCase() === 'sogana') return null;
+    if (!this.isBucketAllowedForEnvironment(bucket, env, strict)) return null;
 
     return { provider, endpoint, accessKeyId, secretAccessKey, region, bucket };
   }
@@ -160,7 +209,10 @@ export class MlArtifactStoreService {
     const b = this.getBucketNameOrNull();
     if (b) return b;
     if (this.isStrictStagingIsolation()) {
-      throw new Error('REC_ML_S3_BUCKET must be explicitly set to a dedicated non-production bucket in staging');
+      const env = this.getEnvironmentName();
+      throw new Error(
+        `Strict ML storage isolation requires explicit REC_ML_STORAGE_PROVIDER, REC_ML_S3_ENDPOINT, REC_ML_S3_BUCKET (dedicated for ${env}), REC_ML_S3_ACCESS_KEY_ID, and REC_ML_S3_SECRET_ACCESS_KEY`
+      );
     }
     return process.env.REC_ML_S3_BUCKET?.trim() || config.storage.s3.bucket || '';
   }
@@ -253,16 +305,20 @@ export class MlArtifactStoreService {
     const expectedSha = sha256Hex(params.modelBuffer);
     const nonce = crypto.randomBytes(6).toString('hex');
 
-    const modelKey = `${prefix}/${safeVersion}.pkl`;
+    const modelKey = `${prefix}/${CANONICAL_MODEL_FILENAME}`;
     const tmpModelKey = `${prefix}/.${safeVersion}.${nonce}.tmp`;
     const metadataKey = `${prefix}/metadata.json`;
     const evalKey = params.evaluationReport ? `${prefix}/evaluation_metrics.json` : undefined;
     const manifestKey = `${prefix}/manifest.json`;
+    const envName = this.getEnvironmentName();
+    const nowIso = new Date().toISOString();
 
     const enrichedMeta = {
       ...params.metadata,
       modelVersion: safeVersion,
       algorithm: params.algorithm,
+      modelFilename: CANONICAL_MODEL_FILENAME,
+      environment: envName,
       sha256: expectedSha,
       sizeBytes: params.modelBuffer.length,
     };
@@ -308,16 +364,38 @@ export class MlArtifactStoreService {
       }
 
       const manifest: ArtifactManifest = {
+        schemaVersion: MANIFEST_SCHEMA_VERSION,
         modelVersion: safeVersion,
         algorithm: params.algorithm,
+        modelFilename: CANONICAL_MODEL_FILENAME,
         sha256: expectedSha,
         sizeBytes: params.modelBuffer.length,
         storageType: 's3_r2_private',
+        environment: envName,
         bucket: this.getBucketName(),
         modelKey,
         metadataKey,
         evalKey,
-        uploadedAt: new Date().toISOString(),
+        trainingMetadata: {
+          dataSource: params.metadata?.dataSource ?? null,
+          trainedAt: params.metadata?.trainedAt ?? null,
+          num_users: params.metadata?.num_users ?? null,
+          num_items: params.metadata?.num_items ?? null,
+          parameters: params.metadata?.parameters ?? null,
+        },
+        evaluationMetadata: params.evaluationReport
+          ? {
+              status: params.evaluationReport.status ?? null,
+              evaluationSufficiencyStatus: params.evaluationReport.evaluationSufficiencyStatus ?? null,
+              sufficiencyPassed: params.evaluationReport.sufficiencyPassed ?? null,
+              beatsPopularityNDCG10: params.evaluationReport.beatsPopularityNDCG10 ?? null,
+              ndcg10: params.evaluationReport['NDCG@10'] ?? null,
+              popularityBaselineNdcg10: params.evaluationReport.popularityBaseline?.['NDCG@10'] ?? null,
+              sampleSizes: params.evaluationReport.sampleSizes ?? null,
+            }
+          : undefined,
+        createdAt: nowIso,
+        uploadedAt: nowIso,
       };
 
       // 4. Commit manifest last (atomic visibility marker)
@@ -382,11 +460,39 @@ export class MlArtifactStoreService {
 
       const manifestBuf = await adapter.getObject(manifestKey, MAX_JSON_BYTES);
       const manifest = JSON.parse(manifestBuf.toString('utf8')) as ArtifactManifest;
-      if (!manifest || manifest.modelVersion !== safeVersion || !manifest.sha256 || !manifest.modelKey) {
+      if (
+        !manifest ||
+        manifest.modelVersion !== safeVersion ||
+        !manifest.sha256 ||
+        !SHA256_HEX_PATTERN.test(manifest.sha256) ||
+        !manifest.modelKey ||
+        !manifest.metadataKey
+      ) {
         return { ok: false, reason: 'invalid_manifest' };
       }
-      if (!manifest.modelKey.startsWith(`${PRIVATE_PREFIX}/${safeVersion}/`)) {
+      if (
+        !manifest.modelKey.startsWith(`${PRIVATE_PREFIX}/${safeVersion}/`) ||
+        manifest.modelKey.includes('..') ||
+        !manifest.metadataKey.startsWith(`${PRIVATE_PREFIX}/${safeVersion}/`) ||
+        manifest.metadataKey.includes('..')
+      ) {
         return { ok: false, reason: 'manifest_key_scope_violation' };
+      }
+      if (
+        typeof manifest.sizeBytes !== 'number' ||
+        !Number.isFinite(manifest.sizeBytes) ||
+        manifest.sizeBytes <= 0 ||
+        manifest.sizeBytes > MAX_MODEL_BYTES
+      ) {
+        return { ok: false, reason: 'invalid_manifest_size' };
+      }
+      const currentEnv = this.getEnvironmentName();
+      if (
+        manifest.environment &&
+        (currentEnv === 'production' || currentEnv === 'staging') &&
+        manifest.environment !== currentEnv
+      ) {
+        return { ok: false, reason: 'manifest_environment_mismatch' };
       }
 
       if (expectedSha256 && !timingSafeHexEqual(manifest.sha256, expectedSha256)) {
@@ -394,6 +500,9 @@ export class MlArtifactStoreService {
       }
 
       const modelBuffer = await adapter.getObject(manifest.modelKey, MAX_MODEL_BYTES);
+      if (modelBuffer.length !== manifest.sizeBytes) {
+        return { ok: false, reason: 'artifact_size_mismatch' };
+      }
       const actualSha = sha256Hex(modelBuffer);
       if (!timingSafeHexEqual(actualSha, manifest.sha256)) {
         return { ok: false, reason: 'artifact_checksum_mismatch' };
@@ -453,6 +562,15 @@ export class MlArtifactStoreService {
       fs.writeFileSync(tmp, content);
       fs.renameSync(tmp, dest);
     };
+
+    // Safely clean abandoned *.tmp staging files only (never remove active or rollback artifacts)
+    try {
+      for (const entry of fs.readdirSync(targetDir)) {
+        if (entry.endsWith('.tmp')) {
+          fs.rmSync(path.join(targetDir, entry), { force: true });
+        }
+      }
+    } catch {}
 
     writeAtomic(`${safeVersion}.pkl`, res.modelBuffer);
     writeAtomic('metadata.json', Buffer.from(JSON.stringify(res.metadata, null, 2), 'utf8'));

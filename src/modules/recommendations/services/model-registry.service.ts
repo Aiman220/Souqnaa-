@@ -150,7 +150,7 @@ export class ModelRegistryService {
       }
       await prisma.recommendationModel.updateMany({
         where: { isProduction: true },
-        data: { isProduction: false },
+        data: { isProduction: false, status: 'ARCHIVED' },
       });
     }
 
@@ -203,7 +203,7 @@ export class ModelRegistryService {
 
     await prisma.recommendationModel.updateMany({
       where: { isProduction: true },
-      data: { isProduction: false },
+      data: { isProduction: false, status: 'ARCHIVED' },
     });
 
     return await prisma.recommendationModel.update({
@@ -213,7 +213,8 @@ export class ModelRegistryService {
   }
 
   /**
-   * Rollback active model to a previous version (§21, §66).
+   * Rollback active model to a previous verified version (§21, §66).
+   * Fails closed if target lacks durable storage, valid SHA-256, or passing evaluation evidence.
    */
   async rollbackModel(targetVersion: string): Promise<any> {
     const target = await prisma.recommendationModel.findUnique({
@@ -227,9 +228,22 @@ export class ModelRegistryService {
       throw new Error(`Cannot rollback to ineligible model version ${targetVersion} (${target.status}).`);
     }
 
+    const params = target.parameters ? JSON.parse(target.parameters) : null;
+    const metrics = target.metrics ? JSON.parse(target.metrics) : null;
+    const check = this.validatePromotionEligibility({
+      artifactPath: target.artifactPath,
+      parameters: params,
+      metrics,
+    });
+    if (!check.eligible) {
+      throw new Error(
+        `Cannot rollback to unverified model version ${targetVersion} (${check.reasons.join(', ')}).`
+      );
+    }
+
     await prisma.recommendationModel.updateMany({
       where: { isProduction: true },
-      data: { isProduction: false },
+      data: { isProduction: false, status: 'ARCHIVED' },
     });
 
     return await prisma.recommendationModel.update({

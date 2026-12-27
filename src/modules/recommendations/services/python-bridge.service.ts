@@ -40,9 +40,11 @@ export interface PythonMlHealthSnapshot {
 export class PythonBridgeService {
   private static readonly CIRCUIT_OPEN_MS = 30_000;
   private static readonly MAX_RETRIES = 1;
+  private static readonly ACTIVE_VERSION_CACHE_MS = 30_000;
   private circuitOpenUntil = 0;
   private inFlight = 0;
   private lastFallbackReason = 'none';
+  private cachedActiveVersion: { version: string | null; fetchedAt: number } | null = null;
 
   getLastFallbackReason(): string {
     return this.lastFallbackReason;
@@ -244,10 +246,34 @@ export class PythonBridgeService {
     return snap.enabled && snap.status === 'healthy' && snap.modelLoaded;
   }
 
+  private async resolveExpectedActiveVersion(override?: string | null): Promise<string | null> {
+    if (override !== undefined) return override;
+    if (process.env.REC_ML_REQUIRE_VERSION_MATCH !== 'true') return null;
+    if (
+      this.cachedActiveVersion &&
+      Date.now() - this.cachedActiveVersion.fetchedAt < PythonBridgeService.ACTIVE_VERSION_CACHE_MS
+    ) {
+      return this.cachedActiveVersion.version;
+    }
+    try {
+      const { modelRegistryService } = await import('./model-registry.service');
+      const active = await modelRegistryService.getActiveProductionModel();
+      const version =
+        active && active.isProduction === true && active.status === 'ACTIVE' && typeof active.modelVersion === 'string'
+          ? active.modelVersion
+          : null;
+      this.cachedActiveVersion = { version, fetchedAt: Date.now() };
+      return version;
+    } catch {
+      return this.cachedActiveVersion?.version ?? null;
+    }
+  }
+
   private postRecommendationsOnce(
     userId: string,
     limit: number,
-    timeoutMs: number
+    timeoutMs: number,
+    requestId?: string
   ): Promise<{
     ok: boolean;
     retryable: boolean;
@@ -265,6 +291,9 @@ export class PythonBridgeService {
     };
     if (internalToken) {
       headers['X-Internal-Token'] = internalToken;
+    }
+    if (requestId) {
+      headers['X-Request-Id'] = String(requestId).slice(0, 64);
     }
 
     return new Promise((resolve) => {
@@ -369,7 +398,7 @@ export class PythonBridgeService {
   async getPythonRecommendationsDetailed(
     userId: string,
     limit = 20,
-    options?: { timeoutMs?: number }
+    options?: { timeoutMs?: number; requestId?: string; expectedModelVersion?: string | null }
   ): Promise<{
     recs: Array<{ productId: string; score: number }>;
     attempted: boolean;
@@ -395,26 +424,55 @@ export class PythonBridgeService {
       return { recs: [], attempted: true, succeeded: false, modelVersion: null, fallbackReason: 'concurrency_limit' };
     }
 
+    const expectedVersion = await this.resolveExpectedActiveVersion(options?.expectedModelVersion);
     const { timeoutMs } = this.getServiceEndpoint(options?.timeoutMs);
     this.inFlight++;
     const mlStart = Date.now();
     try {
       for (let attempt = 0; attempt <= PythonBridgeService.MAX_RETRIES; attempt++) {
-        const res = await this.postRecommendationsOnce(userId, safeLimit, timeoutMs);
+        const res = await this.postRecommendationsOnce(userId, safeLimit, timeoutMs, options?.requestId);
         if (res.ok) {
           this.resetCircuit();
           const mlLatency = Date.now() - mlStart;
+          if (expectedVersion && res.modelVersion !== expectedVersion) {
+            const fb = 'model_version_mismatch';
+            this.recordFallback(fb);
+            void import('./recommendation-monitoring.service')
+              .then((m) =>
+                m.recommendationMonitoringService.recordMlInference({
+                  succeeded: false,
+                  returnedCandidates: false,
+                  latencyMs: mlLatency,
+                  reason: fb,
+                })
+              )
+              .catch(() => {});
+            return { recs: [], attempted: true, succeeded: false, modelVersion: res.modelVersion, fallbackReason: fb };
+          }
           if (res.recs.length === 0) {
             const fb = res.reason || 'empty_ml_response';
             this.recordFallback(fb);
             void import('./recommendation-monitoring.service')
-              .then((m) => m.recommendationMonitoringService.recordMlInference({ succeeded: false, latencyMs: mlLatency, reason: fb }))
+              .then((m) =>
+                m.recommendationMonitoringService.recordMlInference({
+                  succeeded: false,
+                  returnedCandidates: false,
+                  latencyMs: mlLatency,
+                  reason: fb,
+                })
+              )
               .catch(() => {});
             return { recs: [], attempted: true, succeeded: false, modelVersion: res.modelVersion, fallbackReason: fb };
           }
           this.lastFallbackReason = 'none';
           void import('./recommendation-monitoring.service')
-            .then((m) => m.recommendationMonitoringService.recordMlInference({ succeeded: true, latencyMs: mlLatency }))
+            .then((m) =>
+              m.recommendationMonitoringService.recordMlInference({
+                succeeded: true,
+                returnedCandidates: true,
+                latencyMs: mlLatency,
+              })
+            )
             .catch(() => {});
           return { recs: res.recs, attempted: true, succeeded: true, modelVersion: res.modelVersion, fallbackReason: null };
         }
@@ -424,7 +482,14 @@ export class PythonBridgeService {
           this.openCircuit();
           this.recordFallback(fb);
           void import('./recommendation-monitoring.service')
-            .then((m) => m.recommendationMonitoringService.recordMlInference({ succeeded: false, latencyMs: mlLatency, reason: fb }))
+            .then((m) =>
+              m.recommendationMonitoringService.recordMlInference({
+                succeeded: false,
+                returnedCandidates: false,
+                latencyMs: mlLatency,
+                reason: fb,
+              })
+            )
             .catch(() => {});
           return { recs: [], attempted: true, succeeded: false, modelVersion: null, fallbackReason: fb };
         }

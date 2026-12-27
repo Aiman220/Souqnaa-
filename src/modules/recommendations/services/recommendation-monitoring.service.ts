@@ -16,6 +16,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { prisma } from '../../../database/prisma';
+import { redis } from '../../../database/redis';
 import { pythonBridgeService, PythonMlHealthSnapshot } from './python-bridge.service';
 import { modelRegistryService, redactArtifactUri } from './model-registry.service';
 import { adminNotificationRouter } from '../../notifications/services/admin-notification-router.service';
@@ -484,6 +485,7 @@ interface MinuteBucket {
   mlAttempts: number;
   mlSuccesses: number;
   mlFailures: number;
+  mlReturnedCandidateResponses: number;
   mlContributedResponses: number;
   mlContributedItems: number;
   fallbacks: number;
@@ -556,6 +558,8 @@ export function normalizeFallbackReason(raw?: string | null): FallbackReasonCode
       return 'empty_ml_response';
     case 'ml_candidates_filtered_or_ineligible':
       return 'ml_candidates_filtered_or_ineligible';
+    case 'model_version_mismatch':
+      return 'model_not_loaded';
     case 'cold_start':
       return 'cold_start';
     case 'rule_based_fallback':
@@ -631,6 +635,7 @@ class RecommendationMonitoringService {
         mlAttempts: 0,
         mlSuccesses: 0,
         mlFailures: 0,
+        mlReturnedCandidateResponses: 0,
         mlContributedResponses: 0,
         mlContributedItems: 0,
         fallbacks: 0,
@@ -656,6 +661,7 @@ class RecommendationMonitoringService {
    */
   recordMlInference(params: {
     succeeded: boolean;
+    returnedCandidates?: boolean;
     latencyMs: number;
     reason?: string | null;
   }): void {
@@ -668,6 +674,9 @@ class RecommendationMonitoringService {
         this.lastMlInferenceAt = new Date(now).toISOString();
       } else {
         b.mlFailures++;
+      }
+      if (params.returnedCandidates) {
+        b.mlReturnedCandidateResponses++;
       }
       if (Number.isFinite(params.latencyMs) && params.latencyMs >= 0) {
         this.lastPythonLatencyMs = Math.round(params.latencyMs * 100) / 100;
@@ -774,6 +783,7 @@ class RecommendationMonitoringService {
     let mlAttempts = 0;
     let mlSuccesses = 0;
     let mlFailures = 0;
+    let mlReturnedCandidateResponses = 0;
     let mlContributedResponses = 0;
     let mlContributedItems = 0;
     let fallbacks = 0;
@@ -790,6 +800,7 @@ class RecommendationMonitoringService {
       mlAttempts += b.mlAttempts;
       mlSuccesses += b.mlSuccesses;
       mlFailures += b.mlFailures;
+      mlReturnedCandidateResponses += b.mlReturnedCandidateResponses;
       mlContributedResponses += b.mlContributedResponses;
       mlContributedItems += b.mlContributedItems;
       fallbacks += b.fallbacks;
@@ -825,8 +836,10 @@ class RecommendationMonitoringService {
       mlAttempts,
       mlSuccesses,
       mlFailures,
+      mlReturnedCandidateResponses,
       mlContributedResponses,
       mlContributedItems,
+      guestRequests: Math.max(0, requests - authenticatedRequests),
       fallbacks,
       coldStartFallbacks,
       ruleBasedFallbacks,
@@ -1157,10 +1170,24 @@ class RecommendationMonitoringService {
 
   async getOverview(rawRange: unknown) {
     const range = parseMonitoringRange(rawRange);
-    const [pythonHealth, modelInfo] = await Promise.all([
+    const [pythonHealth, modelInfo, dbHealth, redisHealth] = await Promise.all([
       pythonBridgeService.probeHealth(),
       this.getModelInfo(),
+      (async () => {
+        try {
+          await prisma.$queryRaw`SELECT 1`;
+          return { status: 'healthy' as const };
+        } catch {
+          return { status: 'unhealthy' as const };
+        }
+      })(),
+      redis.ping().catch(() => ({ ok: false, enabled: false, mode: 'error', configured: false, connected: false, fallbackActive: true, latencyMs: null })),
     ]);
+    const cacheStatus = !redisHealth.enabled
+      ? 'disabled'
+      : redisHealth.ok
+        ? 'healthy'
+        : 'degraded';
     const agg = this.aggregateWindow(range);
     const mem = process.memoryUsage();
     const nodeRssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10;
@@ -1193,10 +1220,24 @@ class RecommendationMonitoringService {
       overallStatus,
       nodeServiceStatus,
       pythonService: pythonHealth,
+      dependencies: {
+        database: { status: dbHealth.status },
+        cache: {
+          status: cacheStatus,
+          enabled: Boolean(redisHealth.enabled),
+          mode: redisHealth.mode || 'unknown',
+          fallbackActive: Boolean(redisHealth.fallbackActive),
+          latencyMs: typeof redisHealth.latencyMs === 'number' ? redisHealth.latencyMs : null,
+        },
+      },
       currentServingEngine,
+      lastSuccessfulInferenceAt: this.lastMlInferenceAt,
       telemetrySource: agg.requests > 0 ? 'live_in_memory' : 'no_traffic_in_window',
+      telemetryPersistenceNote:
+        '15m/1h/24h request, latency, fallback, and ML funnel counters are bounded in-memory buffers and reset on process restart; 7d/30d history reads persisted PostgreSQL RecommendationMetric rows.',
       metrics: {
         totalRequests: agg.requests,
+        guestRequests: agg.guestRequests,
         authenticatedRequests: agg.authenticatedRequests,
         successfulResponses: agg.successes,
         failedRequests: agg.failures,
@@ -1204,6 +1245,7 @@ class RecommendationMonitoringService {
         mlAttempts: agg.mlAttempts,
         mlSuccesses: agg.mlSuccesses,
         mlFailures: agg.mlFailures,
+        mlReturnedCandidateResponses: agg.mlReturnedCandidateResponses,
         mlSuccessRatePct: agg.mlSuccessRatePct,
         mlContributedResponses: agg.mlContributedResponses,
         mlContributedItems: agg.mlContributedItems,
