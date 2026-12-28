@@ -2677,6 +2677,11 @@ const handleVerifyWalletPayment = async (req: Request, res: Response, next: Next
           socketSvc.emitToUser(seller.userId, 'order:created', { orderId: order.id, orderNumber: order.orderNumber });
           socketSvc.emitToUser(seller.userId, 'order:status', orderPayload);
           socketSvc.emitToUser(seller.userId, 'seller:orders_updated', { orderId: order.id, orderNumber: order.orderNumber });
+          socketSvc.emitToUser(seller.userId, 'seller:finance_updated', {
+            source: 'WALLET_PAYMENT_VERIFIED',
+            orderId: order.id,
+            status: PaymentStatus.PAID,
+          });
         }
         void socketSvc.emitToAdminsWithPermission('finance:payments', 'payment:verified', paymentPayload);
         void socketSvc.emitToAdminsWithPermission('orders:view', 'order:status', orderPayload);
@@ -2747,6 +2752,18 @@ const handleRejectWalletPayment = async (req: Request, res: Response, next: Next
       });
 
       for (const so of sellerOrders) {
+        const soStatusStr = String(so.status);
+        const isAlreadyTerminal =
+          soStatusStr.startsWith('CANCELLED_') ||
+          soStatusStr === 'REJECTED_BY_SELLER' ||
+          soStatusStr === 'DELIVERED' ||
+          soStatusStr === 'RETURNED' ||
+          soStatusStr === 'REFUNDED';
+        if (isAlreadyTerminal) {
+          // Idempotency & integrity guard: never re-cancel or double-decrement pendingBalance
+          continue;
+        }
+
         await tx.sellerOrder.update({
           where: { id: so.id },
           data: { status: SellerOrderStatus.CANCELLED_BY_ADMIN },
@@ -2765,31 +2782,35 @@ const handleRejectWalletPayment = async (req: Request, res: Response, next: Next
           if (item.productId && item.fulfillmentType !== 'DIGITAL') {
             const inv = await tx.inventory.findUnique({ where: { productId: item.productId } });
             if (inv) {
-              if (so.status === 'DELIVERED') {
-                await tx.inventory.update({
-                  where: { productId: item.productId },
-                  data: {
-                    quantity: { increment: item.quantity },
-                    reserved: Math.max(0, inv.reserved),
-                  },
-                });
-              } else {
-                await tx.inventory.update({
-                  where: { productId: item.productId },
-                  data: {
-                    reserved: Math.max(0, inv.reserved - item.quantity),
-                  },
-                });
-              }
+              await tx.inventory.update({
+                where: { productId: item.productId },
+                data: {
+                  reserved: Math.max(0, inv.reserved - item.quantity),
+                },
+              });
             }
           }
         }
 
-        // Revert seller pending balance
-        await tx.sellerBalance.updateMany({
-          where: { sellerId: so.sellerId },
-          data: { pendingBalance: { decrement: so.sellerPayout } },
-        });
+        // Revert seller pending balance safely under FOR UPDATE lock with non-negative floor
+        const payoutDec = TaxMath.toDecimal(so.sellerPayout ?? 0);
+        if (payoutDec.gt(0)) {
+          const lockedRows = await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT "id" FROM "SellerBalance" WHERE "sellerId" = ${so.sellerId} FOR UPDATE
+          `;
+          if (lockedRows && lockedRows.length > 0) {
+            const bal = await tx.sellerBalance.findUnique({ where: { id: lockedRows[0].id } });
+            if (bal) {
+              const nextPending = TaxMath.nonNegativeExact(
+                TaxMath.subtractExact(TaxMath.nonNegativeExact(bal.pendingBalance), payoutDec)
+              );
+              await tx.sellerBalance.update({
+                where: { id: bal.id },
+                data: { pendingBalance: nextPending },
+              });
+            }
+          }
+        }
       }
 
       // 4. Create OrderStatusHistory
@@ -2855,6 +2876,11 @@ const handleRejectWalletPayment = async (req: Request, res: Response, next: Next
           socketSvc.emitToUser(seller.userId, 'order:cancelled', orderPayload);
           socketSvc.emitToUser(seller.userId, 'order:status', orderPayload);
           socketSvc.emitToUser(seller.userId, 'seller:orders_updated', { orderId: order.id, orderNumber: order.orderNumber });
+          socketSvc.emitToUser(seller.userId, 'seller:finance_updated', {
+            source: 'WALLET_PAYMENT_REJECTED',
+            orderId: order.id,
+            status: OrderStatus.CANCELLED_BY_ADMIN,
+          });
         }
         void socketSvc.emitToAdminsWithPermission('finance:payments', 'payment:rejected', paymentPayload);
         void socketSvc.emitToAdminsWithPermission('orders:view', 'order:status', orderPayload);

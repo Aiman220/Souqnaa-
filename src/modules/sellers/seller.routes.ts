@@ -1479,6 +1479,7 @@ router.get('/dashboard', async (req: Request, res: Response, next: NextFunction)
       availableBalance: balance?.availableBalance || 0,
       pendingBalance: TaxMath.nonNegative(balance?.pendingBalance),
       withdrawnBalance: balance?.withdrawnBalance || 0,
+      totalReservedBalance: standing.totalReservedBalance,
       outstandingCommission: standing.outstandingCommission,
       outstandingCod: standing.outstandingCod,
       outstandingRefundLiabilities: standing.outstandingRefundLiabilities,

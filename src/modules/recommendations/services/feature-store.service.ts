@@ -69,7 +69,8 @@ export class FeatureStoreService {
       (!sessionId ||
         sessionId === 'guest' ||
         sessionId === 'anonymous_session' ||
-        sessionId === 'customer_session');
+        sessionId === 'customer_session' ||
+        sessionId.startsWith('user_'));
     if (isGenericGuest) return null;
 
     const cacheKey = userId
@@ -85,7 +86,10 @@ export class FeatureStoreService {
     if (userId) {
       whereClause.userId = userId;
     } else if (sessionId) {
+      // Security: guest session lookups MUST strictly restrict to anonymous events
+      // so a spoofed sessionId can never read an authenticated user's history.
       whereClause.sessionId = sessionId;
+      whereClause.userId = null;
     }
 
     // Retrieve last 50 recent weighted events for fast aggregation

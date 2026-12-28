@@ -98,6 +98,20 @@ export class RecommendationJobs {
     }, 10_000);
     bootTimer.unref?.();
     this.timers.push(bootTimer);
+
+    // Ensure FBT associations are refreshed on boot as well (lease-guarded),
+    // preventing empty ProductAssociation tables when containers restart within 24h.
+    const bootFbtTimer = setTimeout(async () => {
+      try {
+        const lease = await QueueService.acquireSchedulerLease('rec:boot-fbt', 3600);
+        if (!lease.acquired) return;
+        await RecommendationJobs.dispatchJob('recompute-fbt');
+      } catch (e) {
+        console.warn('[RecommendationJobs] Initial FBT sync error:', e);
+      }
+    }, 30_000);
+    bootFbtTimer.unref?.();
+    this.timers.push(bootFbtTimer);
   }
 
   static stop(): void {

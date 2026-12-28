@@ -92,6 +92,14 @@ export class SellerReconciliationService {
         },
         riskProfile: true,
         codObligations: true,
+        sellerOrders: {
+          select: {
+            id: true,
+            status: true,
+            sellerPayout: true,
+            order: { select: { payment: { select: { method: true } } } },
+          },
+        },
         settlements: {
           include: {
             items: {
@@ -183,9 +191,38 @@ export class SellerReconciliationService {
 
       // 4. Invariant: Independent double-entry ledger verification
       if (seller.balance?.transactions && seller.balance.transactions.length > 0) {
+        // Legacy informational prepaid COMMISSION rows were recorded even though prepaid
+        // sellerOrder.sellerPayout was already net of commission (availableBalance was NOT
+        // decremented for them). Identify them strictly without mutating history.
+        const prepaidOrderIds = new Set(
+          (seller.sellerOrders || [])
+            .filter((so: any) => so.order?.payment?.method && so.order.payment.method !== 'CASH_ON_DELIVERY')
+            .map((so: any) => so.id)
+        );
+        const codOrderIdsForSeller = new Set(
+          (seller.codObligations || [])
+            .map((c: any) => c.sellerOrderId)
+            .filter(Boolean)
+        );
+        const orderCreditRefIds = new Set(
+          seller.balance.transactions
+            .filter((tx: any) => tx.type === 'CREDIT' && tx.referenceId)
+            .map((tx: any) => tx.referenceId)
+        );
+
         const ledgerNetDec = seller.balance.transactions.reduce((sum: Prisma.Decimal, tx: any) => {
           // SellerTransaction.amount is signed. OUTSTANDING_PAYMENT records
           // liability movements and do not change availableBalance.
+          if (tx.type === 'COMMISSION') {
+            const isLegacyPrepaidInformational =
+              Boolean(tx.referenceId) &&
+              prepaidOrderIds.has(tx.referenceId) &&
+              !codOrderIdsForSeller.has(tx.referenceId) &&
+              orderCreditRefIds.has(tx.referenceId);
+            if (isLegacyPrepaidInformational) {
+              return sum;
+            }
+          }
           if (['CREDIT', 'REFUND', 'WITHDRAWAL', 'DEBIT', 'COMMISSION'].includes(tx.type)) {
             return TaxMath.addExact(sum, tx.amount);
           }
@@ -207,6 +244,49 @@ export class SellerReconciliationService {
             description: `انحراف بين رصيد المحفظة المسجل (${available} ر.ي) وصافي حركة قيود الأستاذ العام (${ledgerNetDec.toFixed(2)} ر.ي)`,
           });
         }
+      }
+
+      // 4b. Invariant: Pending balance vs sum of active undelivered seller orders
+      const activeUndeliveredOrdersDec = (seller.sellerOrders || [])
+        .filter((so: any) =>
+          ['PENDING', 'CONFIRMED', 'PROCESSING', 'READY_TO_SHIP', 'SHIPPED', 'CANCELLATION_REQUESTED'].includes(so.status)
+        )
+        .reduce((sum: Prisma.Decimal, so: any) => TaxMath.addExact(sum, so.sellerPayout || 0), new Prisma.Decimal(0));
+      const pendingBalanceDec = TaxMath.toDecimal(seller.balance?.pendingBalance ?? 0);
+      const pendingDriftDec = TaxMath.subtractExact(pendingBalanceDec, activeUndeliveredOrdersDec);
+      if (pendingDriftDec.abs().gt(0.05)) {
+        exceptions.push({
+          sellerId: seller.id,
+          entityType: 'PENDING_BALANCE',
+          entityId: seller.balance?.id,
+          severity: pendingDriftDec.abs().gt(1000) ? 'HIGH' : 'MEDIUM',
+          expectedAmount: TaxMath.toNumber(activeUndeliveredOrdersDec),
+          actualAmount: TaxMath.toNumber(pendingBalanceDec),
+          discrepancy: TaxMath.toNumber(pendingDriftDec),
+          description: `عدم تطابق الرصيد قيد التسوية (${TaxMath.toNumber(pendingBalanceDec)} ر.ي) مع مجموع الطلبات النشطة غير المسلمة (${TaxMath.toNumber(activeUndeliveredOrdersDec)} ر.ي)`,
+        });
+      }
+
+      // 4c. Overdue mature reserves detection (informational for finance ops)
+      const nowForReserves = new Date();
+      const overdueReserves = seller.reserveAllocations.filter(
+        (r) => ['RESERVED', 'EXTENDED', 'DISPUTED'].includes(r.status) && r.releaseEligibleAt <= nowForReserves
+      );
+      if (overdueReserves.length > 0) {
+        const overdueTotalDec = overdueReserves.reduce(
+          (sum: Prisma.Decimal, r: any) => TaxMath.addExact(sum, r.amount || 0),
+          new Prisma.Decimal(0)
+        );
+        exceptions.push({
+          sellerId: seller.id,
+          entityType: 'OVERDUE_RESERVE',
+          entityId: seller.id,
+          severity: 'MEDIUM',
+          expectedAmount: 0,
+          actualAmount: TaxMath.toNumber(overdueTotalDec),
+          discrepancy: TaxMath.toNumber(overdueTotalDec),
+          description: `توجد ${overdueReserves.length} مخصصات احتياطي منتهية فترة الحجز ولم يُفرج عنها بعد بإجمالي ${TaxMath.toNumber(overdueTotalDec)} ر.ي`,
+        });
       }
 
       // 5. Settlement line, debt-recovery, and actual payout reconciliation.

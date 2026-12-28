@@ -103,6 +103,44 @@ export const ALLOWED_TRANSITIONS: Record<string, string[]> = {
 
 export class OrderStateMachine {
   /**
+   * Acquires a PostgreSQL row-level lock on `SellerBalance` for `sellerId` inside
+   * a transaction, preventing concurrent lost-update races on `pendingBalance`
+   * and `availableBalance`. Creates the balance row if missing.
+   */
+  private static async lockAndReadSellerBalance(tx: any, sellerId: string) {
+    let lockedRows: Array<{ id: string }> = [];
+    if (typeof tx.$queryRaw === 'function') {
+      lockedRows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "SellerBalance" WHERE "sellerId" = ${sellerId} FOR UPDATE
+      `;
+    }
+    if (lockedRows && lockedRows.length > 0) {
+      return tx.sellerBalance.findUnique({ where: { id: lockedRows[0].id } });
+    }
+    const existing = await tx.sellerBalance.findUnique({ where: { sellerId } });
+    if (existing) {
+      return existing;
+    }
+    const created = await tx.sellerBalance.upsert({
+      where: { sellerId },
+      update: {},
+      create: {
+        sellerId,
+        pendingBalance: 0,
+        availableBalance: 0,
+        withdrawnBalance: 0,
+      },
+    });
+    if (typeof tx.$queryRaw === 'function') {
+      await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "SellerBalance" WHERE "id" = ${created.id} FOR UPDATE
+      `;
+      return tx.sellerBalance.findUnique({ where: { id: created.id } });
+    }
+    return created;
+  }
+
+  /**
    * Validate if a transition from `currentStatus` to `targetStatus` is permitted.
    */
   static isValidTransition(currentStatus: string, targetStatus: string): boolean {
@@ -381,23 +419,17 @@ export class OrderStateMachine {
           }
         }
 
-        // Revert seller pending balance atomically without race conditions
+        // Revert seller pending balance atomically under row-level FOR UPDATE lock
         const payout = TaxMath.toDecimal(sellerOrder.sellerPayout ?? 0);
-        if (payout.greaterThan(0)) {
-          const currentBal = await tx.sellerBalance.findUnique({ where: { sellerId: sellerOrder.sellerId } });
+        if (payout.greaterThan(0) && currentStatus !== 'DELIVERED') {
+          const currentBal = await this.lockAndReadSellerBalance(tx, sellerOrder.sellerId);
           const currentPending = TaxMath.nonNegativeExact(currentBal?.pendingBalance ?? 0);
           const newPending = TaxMath.nonNegativeExact(TaxMath.subtractExact(currentPending, payout));
 
-          await tx.sellerBalance.upsert({
-            where: { sellerId: sellerOrder.sellerId },
-            update: {
+          await tx.sellerBalance.update({
+            where: { id: currentBal.id },
+            data: {
               pendingBalance: newPending,
-            },
-            create: {
-              sellerId: sellerOrder.sellerId,
-              pendingBalance: 0,
-              availableBalance: 0,
-              withdrawnBalance: 0,
             },
           });
         }
@@ -568,70 +600,66 @@ export class OrderStateMachine {
         const isCodOrder = sellerOrder.order.payment?.method === 'CASH_ON_DELIVERY';
         const payout = TaxMath.toDecimal(sellerOrder.sellerPayout ?? 0);
 
-        const currentBal = await tx.sellerBalance.findUnique({ where: { sellerId: sellerOrder.sellerId } });
-        const currentPending = TaxMath.nonNegativeExact(currentBal?.pendingBalance ?? 0);
-        const newPending = TaxMath.nonNegativeExact(TaxMath.subtractExact(currentPending, payout));
+        if (!wasDelivered) {
+          // Lock SellerBalance row first to eliminate lost-update races across concurrent deliveries
+          const currentBal = await this.lockAndReadSellerBalance(tx, sellerOrder.sellerId);
+          const currentPending = TaxMath.nonNegativeExact(currentBal?.pendingBalance ?? 0);
+          const newPending = TaxMath.nonNegativeExact(TaxMath.subtractExact(currentPending, payout));
 
-        if (isCodOrder) {
-          // COD: Cash is collected in person by seller/courier upon delivery.
-          // Marketplace does NOT credit availableBalance to prevent double payout.
-          await tx.sellerBalance.upsert({
-            where: { sellerId: sellerOrder.sellerId },
-            update: {
-              pendingBalance: newPending,
-            },
-            create: {
-              sellerId: sellerOrder.sellerId,
-              pendingBalance: 0,
-              availableBalance: 0,
-              withdrawnBalance: 0,
-            },
-          });
-        } else {
-          // Prepaid: Platform holds customer funds, holds 10% reserve for 30 days, moves 90% payout atomically to availableBalance
-          const reservePercentage = 0.10;
-          const holdingDays = 30;
-          const reserveAmount = payout.greaterThan(0) ? TaxMath.multiply(payout, reservePercentage) : 0;
-          const liquidPayout = TaxMath.subtract(payout, reserveAmount);
-
-          const bal = await tx.sellerBalance.upsert({
-            where: { sellerId: sellerOrder.sellerId },
-            update: {
-              pendingBalance: newPending,
-              availableBalance: { increment: liquidPayout },
-            },
-            create: {
-              sellerId: sellerOrder.sellerId,
-              pendingBalance: 0,
-              availableBalance: liquidPayout,
-              withdrawnBalance: 0,
-            },
-          });
-
-          if (reserveAmount > 0) {
-            await SellerReserveService.allocateReserveFromDeliveredOrder(tx, {
-              sellerId: sellerOrder.sellerId,
-              sellerOrderId: sellerOrder.id,
-              orderNumber: sellerOrder.order.orderNumber,
-              payoutAmount: TaxMath.toNumber(payout),
-              reserveAmount,
-              reservePercentage,
-              holdingDays,
-            });
-          }
-
-          // Record credit transaction
-          if (liquidPayout > 0) {
-            await tx.sellerTransaction.create({
+          if (isCodOrder) {
+            // COD: Cash is collected in person by seller/courier upon delivery.
+            // Marketplace does NOT credit availableBalance to prevent double payout.
+            await tx.sellerBalance.update({
+              where: { id: currentBal.id },
               data: {
-                sellerBalanceId: bal.id,
-                amount: liquidPayout,
-                type: TransactionType.CREDIT,
-                referenceId: sellerOrder.id,
-                idempotencyKey: `seller-order:payout:${sellerOrder.id}`,
-                description: `أرباح الطلب #${sellerOrder.order.orderNumber}${reserveAmount > 0 ? ' (صافي بعد حجز 10% احتياطي 30 يوماً)' : ''}`,
+                pendingBalance: newPending,
               },
             });
+          } else {
+            // Prepaid: Use unified authoritative reserve policy (feature-flag consistent with SettlementEngine).
+            const reservePolicy = await SellerReserveService.resolveEffectiveReservePolicy(tx, sellerOrder.sellerId);
+            const reservePercentage = reservePolicy.reservePercentage;
+            const holdingDays = reservePolicy.holdingDays;
+            const reserveAmount =
+              reservePolicy.enabled && payout.greaterThan(0) && reservePercentage > 0
+                ? TaxMath.multiply(payout, reservePercentage)
+                : 0;
+            const liquidPayout = TaxMath.subtract(payout, reserveAmount);
+
+            const bal = await tx.sellerBalance.update({
+              where: { id: currentBal.id },
+              data: {
+                pendingBalance: newPending,
+                availableBalance: { increment: liquidPayout },
+              },
+            });
+
+            if (reserveAmount > 0) {
+              await SellerReserveService.allocateReserveFromDeliveredOrder(tx, {
+                sellerId: sellerOrder.sellerId,
+                sellerOrderId: sellerOrder.id,
+                orderNumber: sellerOrder.order.orderNumber,
+                payoutAmount: TaxMath.toNumber(payout),
+                reserveAmount,
+                reservePercentage,
+                holdingDays,
+              });
+            }
+
+            // Record credit transaction (idempotent per sellerOrderId)
+            if (liquidPayout > 0) {
+              const reservePctLabel = Math.round(reservePercentage * 100);
+              await tx.sellerTransaction.create({
+                data: {
+                  sellerBalanceId: bal.id,
+                  amount: liquidPayout,
+                  type: TransactionType.CREDIT,
+                  referenceId: sellerOrder.id,
+                  idempotencyKey: `seller-order:payout:${sellerOrder.id}`,
+                  description: `أرباح الطلب #${sellerOrder.order.orderNumber}${reserveAmount > 0 ? ` (صافي بعد حجز ${reservePctLabel}% احتياطي ${holdingDays} يوماً)` : ''}`,
+                },
+              });
+            }
           }
         }
 
@@ -1041,7 +1069,6 @@ export class OrderStateMachine {
             });
           }
         }
-
         // Invalidate Redis caches for updated products and store
         if (result.soldCountUpdates && result.soldCountUpdates.length > 0) {
           try {
@@ -1106,6 +1133,16 @@ export class OrderStateMachine {
       }
 
       // If customer confirmed receipt of this seller order -> Dispatch Push + In-App Notification to the Seller
+      if (
+        (targetStatusStr === 'DELIVERED' || isCancellationOrRejection || targetStatusStr === 'RETURN_APPROVED' || targetStatusStr === 'REFUNDED') &&
+        sellerOrder.seller?.userId
+      ) {
+        SocketService.get()?.emitToUser(sellerOrder.seller.userId, 'seller:finance_updated', {
+          source: 'ORDER_STATUS',
+          sellerOrderId: sellerOrder.id,
+          status: targetStatusStr,
+        });
+      }
       if (targetStatusStr === 'DELIVERED' && changedByRole === 'CUSTOMER') {
         const sellerUserId = sellerOrder.seller?.userId;
         if (sellerUserId) {
@@ -1199,6 +1236,36 @@ export class OrderStateMachine {
           eventType: 'ORDER_COMPLETED',
           entityId: sellerOrder.id,
         }).catch(() => {});
+
+        // Record idempotent customer ORDER_COMPLETED recommendation events for
+        // seller/admin/courier deliveries (non-blocking, zero financial impact).
+        const buyerUserId = sellerOrder.order?.userId;
+        const deliveredProductIds = Array.from(
+          new Set((sellerOrder.items || []).map((it: any) => it.productId).filter(Boolean))
+        ) as string[];
+        if (buyerUserId && deliveredProductIds.length > 0) {
+          import('../recommendations/services/event-collector.service')
+            .then(async (m) => {
+              const { RecommendationEventType } = await import('../recommendations/types/recommendation.types');
+              return m.eventCollectorService.ingestBatch(
+                deliveredProductIds.map((pid) => ({
+                  userId: buyerUserId,
+                  sessionId: `user_${buyerUserId}`,
+                  eventType: RecommendationEventType.ORDER_COMPLETED,
+                  productId: pid,
+                  orderId: sellerOrder.orderId,
+                  metadata: {
+                    eventId: `order_completed:${sellerOrder.id}:${pid}`,
+                    source: 'state_machine_delivery',
+                    sellerOrderId: sellerOrder.id,
+                  },
+                }))
+              );
+            })
+            .catch((err) => {
+              console.warn('[Recommendation] State-machine ORDER_COMPLETED ingestion skipped:', err?.message || err);
+            });
+        }
       } else if (targetStatusStr === 'CANCELLED_BY_SELLER' || targetStatusStr === 'REJECTED_BY_SELLER') {
         SellerPerformanceEventService.recordEvent({
           sellerId: sellerOrder.sellerId,
@@ -1407,19 +1474,16 @@ export class OrderStateMachine {
             }
           }
 
-          // Revert pending balance atomically without race conditions
+          // Revert pending balance atomically under FOR UPDATE lock with non-negative floor
           const payout = TaxMath.toDecimal(so.sellerPayout ?? 0);
-          if (payout.greaterThan(0)) {
-            await tx.sellerBalance.upsert({
-              where: { sellerId: so.sellerId },
-              update: {
-                pendingBalance: { decrement: payout },
-              },
-              create: {
-                sellerId: so.sellerId,
-                pendingBalance: 0,
-                availableBalance: 0,
-                withdrawnBalance: 0,
+          if (payout.greaterThan(0) && !soWasDelivered) {
+            const currentBal = await this.lockAndReadSellerBalance(tx, so.sellerId);
+            const currentPending = TaxMath.nonNegativeExact(currentBal?.pendingBalance ?? 0);
+            const newPending = TaxMath.nonNegativeExact(TaxMath.subtractExact(currentPending, payout));
+            await tx.sellerBalance.update({
+              where: { id: currentBal.id },
+              data: {
+                pendingBalance: newPending,
               },
             });
           }
@@ -1473,69 +1537,65 @@ export class OrderStateMachine {
           const isCodOrder = order.payment?.method === 'CASH_ON_DELIVERY';
           const payout = TaxMath.toDecimal(so.sellerPayout ?? 0);
 
-          const currentBal = await tx.sellerBalance.findUnique({ where: { sellerId: so.sellerId } });
-          const currentPending = TaxMath.nonNegativeExact(currentBal?.pendingBalance ?? 0);
-          const newPending = TaxMath.nonNegativeExact(TaxMath.subtractExact(currentPending, payout));
+          if (!soWasDelivered) {
+            // Lock SellerBalance row first to eliminate lost-update races across concurrent deliveries
+            const currentBal = await this.lockAndReadSellerBalance(tx, so.sellerId);
+            const currentPending = TaxMath.nonNegativeExact(currentBal?.pendingBalance ?? 0);
+            const newPending = TaxMath.nonNegativeExact(TaxMath.subtractExact(currentPending, payout));
 
-          if (isCodOrder) {
-            // COD: Cash is collected directly in-person by seller/courier.
-            // Platform does not credit availableBalance to avoid double payout.
-            await tx.sellerBalance.upsert({
-              where: { sellerId: so.sellerId },
-              update: {
-                pendingBalance: newPending,
-              },
-              create: {
-                sellerId: so.sellerId,
-                pendingBalance: 0,
-                availableBalance: 0,
-                withdrawnBalance: 0,
-              },
-            });
-          } else {
-            // Prepaid: Platform holds customer funds, holds 10% reserve for 30 days, move 90% payout atomically to availableBalance
-            const reservePercentage = 0.10;
-            const holdingDays = 30;
-            const reserveAmount = payout.greaterThan(0) ? TaxMath.multiply(payout, reservePercentage) : 0;
-            const liquidPayout = TaxMath.subtract(payout, reserveAmount);
-
-            const bal = await tx.sellerBalance.upsert({
-              where: { sellerId: so.sellerId },
-              update: {
-                pendingBalance: newPending,
-                availableBalance: { increment: liquidPayout },
-              },
-              create: {
-                sellerId: so.sellerId,
-                pendingBalance: 0,
-                availableBalance: liquidPayout,
-                withdrawnBalance: 0,
-              },
-            });
-
-            if (reserveAmount > 0) {
-              await SellerReserveService.allocateReserveFromDeliveredOrder(tx, {
-                sellerId: so.sellerId,
-                sellerOrderId: so.id,
-                orderNumber: order.orderNumber,
-                payoutAmount: TaxMath.toNumber(payout),
-                reserveAmount,
-                reservePercentage,
-                holdingDays,
-              });
-            }
-
-            if (liquidPayout > 0) {
-              await tx.sellerTransaction.create({
+            if (isCodOrder) {
+              // COD: Cash is collected directly in-person by seller/courier.
+              // Platform does not credit availableBalance to avoid double payout.
+              await tx.sellerBalance.update({
+                where: { id: currentBal.id },
                 data: {
-                  sellerBalanceId: bal.id,
-                  amount: liquidPayout,
-                  type: TransactionType.CREDIT,
-                  referenceId: so.id,
-                  idempotencyKey: `seller-order:payout:${so.id}`,
-                  description: `أرباح الطلب #${order.orderNumber}${reserveAmount > 0 ? ' (صافي بعد حجز 10% احتياطي 30 يوماً)' : ''}`,
+                  pendingBalance: newPending,
                 },
               });
+            } else {
+              // Prepaid: Use unified authoritative reserve policy (feature-flag consistent with SettlementEngine).
+              const reservePolicy = await SellerReserveService.resolveEffectiveReservePolicy(tx, so.sellerId);
+              const reservePercentage = reservePolicy.reservePercentage;
+              const holdingDays = reservePolicy.holdingDays;
+              const reserveAmount =
+                reservePolicy.enabled && payout.greaterThan(0) && reservePercentage > 0
+                  ? TaxMath.multiply(payout, reservePercentage)
+                  : 0;
+              const liquidPayout = TaxMath.subtract(payout, reserveAmount);
+
+              const bal = await tx.sellerBalance.update({
+                where: { id: currentBal.id },
+                data: {
+                  pendingBalance: newPending,
+                  availableBalance: { increment: liquidPayout },
+                },
+              });
+
+              if (reserveAmount > 0) {
+                await SellerReserveService.allocateReserveFromDeliveredOrder(tx, {
+                  sellerId: so.sellerId,
+                  sellerOrderId: so.id,
+                  orderNumber: order.orderNumber,
+                  payoutAmount: TaxMath.toNumber(payout),
+                  reserveAmount,
+                  reservePercentage,
+                  holdingDays,
+                });
+              }
+
+              if (liquidPayout > 0) {
+                const reservePctLabel = Math.round(reservePercentage * 100);
+                await tx.sellerTransaction.create({
+                  data: {
+                    sellerBalanceId: bal.id,
+                    amount: liquidPayout,
+                    type: TransactionType.CREDIT,
+                    referenceId: so.id,
+                    idempotencyKey: `seller-order:payout:${so.id}`,
+                    description: `أرباح الطلب #${order.orderNumber}${reserveAmount > 0 ? ` (صافي بعد حجز ${reservePctLabel}% احتياطي ${holdingDays} يوماً)` : ''}`,
+                  },
+                });
+              }
             }
           }
 
@@ -1711,6 +1771,16 @@ export class OrderStateMachine {
               soldCount: upd.soldCount,
               delta: upd.delta,
               timestamp: new Date().toISOString(),
+            });
+          }
+        }
+        // Real-time finance refresh for all affected sellers on delivery/cancellation
+        if (targetStatusStr === 'DELIVERED' || isCancellationOrRejection) {
+          for (const sUserId of sellerUserIds) {
+            socket.emitToUser(sUserId, 'seller:finance_updated', {
+              source: 'ORDER_STATUS',
+              orderId: order.id,
+              status: targetStatusStr,
             });
           }
         }

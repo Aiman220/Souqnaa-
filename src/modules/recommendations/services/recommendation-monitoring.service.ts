@@ -460,11 +460,17 @@ export interface RecommendationEventRecord {
   timestamp: string;
   surface: 'home' | 'product' | 'user';
   engineSource: EngineSourceCode;
+  primarySource?: string | null;
   isAuthenticated: boolean;
+  userRole?: string | null;
   mlAttempted: boolean;
   mlSucceeded: boolean;
   mlContributed: boolean;
   mlContributedCount: number;
+  personalizedCount?: number;
+  trendingCount?: number;
+  popularityFallbackCount?: number;
+  candidateCount?: number;
   modelVersion: string | null;
   fallbackUsed: boolean;
   fallbackReason: FallbackReasonCode | null;
@@ -482,6 +488,11 @@ interface MinuteBucket {
   successes: number;
   failures: number;
   emptyResponses: number;
+  personalizedCount: number;
+  trendingCount: number;
+  popularityFallbackCount: number;
+  totalCandidatesGenerated: number;
+  candidateSampleCount: number;
   mlAttempts: number;
   mlSuccesses: number;
   mlFailures: number;
@@ -632,6 +643,11 @@ class RecommendationMonitoringService {
         successes: 0,
         failures: 0,
         emptyResponses: 0,
+        personalizedCount: 0,
+        trendingCount: 0,
+        popularityFallbackCount: 0,
+        totalCandidatesGenerated: 0,
+        candidateSampleCount: 0,
         mlAttempts: 0,
         mlSuccesses: 0,
         mlFailures: 0,
@@ -692,11 +708,17 @@ class RecommendationMonitoringService {
   recordRecommendationResponse(params: {
     surface: 'home' | 'product' | 'user';
     engineSource: EngineSourceCode;
+    primarySource?: string | null;
     isAuthenticated?: boolean;
+    userRole?: string | null;
     mlAttempted: boolean;
     mlSucceeded: boolean;
     mlContributed?: boolean;
     mlContributedCount?: number;
+    personalizedCount?: number;
+    trendingCount?: number;
+    popularityFallbackCount?: number;
+    candidateCounts?: Record<string, number> | null;
     modelVersion?: string | null;
     fallbackUsed: boolean;
     fallbackReason?: string | null;
@@ -711,8 +733,23 @@ class RecommendationMonitoringService {
       const isAuth = Boolean(params.isAuthenticated);
       const mlContributed = Boolean(params.mlContributed);
       const mlContributedCount = Math.max(0, Math.floor(params.mlContributedCount || 0));
+      const personalizedCount = Math.max(0, Math.floor(params.personalizedCount || 0));
+      const trendingCount = Math.max(0, Math.floor(params.trendingCount || 0));
+      const popularityFallbackCount = Math.max(0, Math.floor(params.popularityFallbackCount || 0));
+      const candidateTotal = params.candidateCounts
+        ? Object.entries(params.candidateCounts)
+            .filter(([k, v]) => k !== 'sections' && k !== 'hydrated' && typeof v === 'number' && Number.isFinite(v))
+            .reduce((sum, [, v]) => sum + Math.max(0, Math.floor(v)), 0)
+        : 0;
       b.requests++;
       if (isAuth) b.authenticatedRequests++;
+      b.personalizedCount += personalizedCount;
+      b.trendingCount += trendingCount;
+      b.popularityFallbackCount += popularityFallbackCount;
+      if (params.candidateCounts) {
+        b.totalCandidatesGenerated += candidateTotal;
+        b.candidateSampleCount++;
+      }
       if (params.isError) {
         b.failures++;
         this.lastNodeErrorAt = new Date(now).toISOString();
@@ -742,11 +779,17 @@ class RecommendationMonitoringService {
         timestamp: new Date(now).toISOString(),
         surface: params.surface,
         engineSource: params.engineSource,
+        primarySource: params.primarySource || null,
         isAuthenticated: isAuth,
+        userRole: params.userRole || (isAuth ? 'CUSTOMER' : 'GUEST'),
         mlAttempted: params.mlAttempted,
         mlSucceeded: params.mlSucceeded,
         mlContributed,
         mlContributedCount,
+        personalizedCount,
+        trendingCount,
+        popularityFallbackCount,
+        candidateCount: params.candidateCounts ? candidateTotal : undefined,
         modelVersion: params.modelVersion || null,
         fallbackUsed: params.fallbackUsed,
         fallbackReason: normalizedReason,
@@ -780,6 +823,11 @@ class RecommendationMonitoringService {
     let successes = 0;
     let failures = 0;
     let emptyResponses = 0;
+    let personalizedCount = 0;
+    let trendingCount = 0;
+    let popularityFallbackCount = 0;
+    let totalCandidatesGenerated = 0;
+    let candidateSampleCount = 0;
     let mlAttempts = 0;
     let mlSuccesses = 0;
     let mlFailures = 0;
@@ -797,6 +845,11 @@ class RecommendationMonitoringService {
       successes += b.successes;
       failures += b.failures;
       emptyResponses += b.emptyResponses;
+      personalizedCount += b.personalizedCount;
+      trendingCount += b.trendingCount;
+      popularityFallbackCount += b.popularityFallbackCount;
+      totalCandidatesGenerated += b.totalCandidatesGenerated;
+      candidateSampleCount += b.candidateSampleCount;
       mlAttempts += b.mlAttempts;
       mlSuccesses += b.mlSuccesses;
       mlFailures += b.mlFailures;
@@ -812,11 +865,14 @@ class RecommendationMonitoringService {
 
     const cutoffMs = Date.now() - RANGE_MS[range];
     const engineDistribution: Record<string, number> = {};
+    const roleDistribution: Record<string, number> = {};
     const fallbackReasons: Record<string, number> = {};
     let timeoutCount = 0;
     for (const e of this.recentEvents) {
       if (new Date(e.timestamp).getTime() < cutoffMs) continue;
       engineDistribution[e.engineSource] = (engineDistribution[e.engineSource] || 0) + 1;
+      const roleKey = e.userRole || (e.isAuthenticated ? 'CUSTOMER' : 'GUEST');
+      roleDistribution[roleKey] = (roleDistribution[roleKey] || 0) + 1;
       if (e.fallbackReason) {
         fallbackReasons[e.fallbackReason] = (fallbackReasons[e.fallbackReason] || 0) + 1;
         if (e.fallbackReason === 'inference_timeout') timeoutCount++;
@@ -833,6 +889,14 @@ class RecommendationMonitoringService {
       successes,
       failures,
       emptyResponses,
+      personalizedCount,
+      trendingCount,
+      popularityFallbackCount,
+      totalCandidatesGenerated,
+      avgCandidateCount:
+        candidateSampleCount > 0
+          ? Math.round((totalCandidatesGenerated / candidateSampleCount) * 100) / 100
+          : null,
       mlAttempts,
       mlSuccesses,
       mlFailures,
@@ -845,6 +909,7 @@ class RecommendationMonitoringService {
       ruleBasedFallbacks,
       timeoutCount,
       engineDistribution,
+      roleDistribution,
       fallbackReasons,
       mlSuccessRatePct: mlAttempts > 0 ? Math.round((mlSuccesses / mlAttempts) * 10000) / 100 : null,
       mlContributionRatePct:
@@ -1242,6 +1307,11 @@ class RecommendationMonitoringService {
         successfulResponses: agg.successes,
         failedRequests: agg.failures,
         emptyResponses: agg.emptyResponses,
+        personalizedCount: agg.personalizedCount,
+        trendingCount: agg.trendingCount,
+        popularityFallbackCount: agg.popularityFallbackCount,
+        totalCandidatesGenerated: agg.totalCandidatesGenerated,
+        avgCandidateCount: agg.avgCandidateCount,
         mlAttempts: agg.mlAttempts,
         mlSuccesses: agg.mlSuccesses,
         mlFailures: agg.mlFailures,
@@ -1272,6 +1342,7 @@ class RecommendationMonitoringService {
         cpuLoadAvailable: false,
       },
       engineDistribution: agg.engineDistribution,
+      roleDistribution: agg.roleDistribution,
       fallbackReasons: agg.fallbackReasons,
       model: modelInfo,
       alertsCount: alerts.length,

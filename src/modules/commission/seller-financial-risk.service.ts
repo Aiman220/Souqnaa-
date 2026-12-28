@@ -1644,15 +1644,11 @@ export class SellerFinancialRiskService {
     let outstandingAmount = 0;
 
     if (!isCod) {
-      await tx.sellerTransaction.create({
-        data: {
-          sellerBalanceId: balance.id,
-          amount: -commissionAmount,
-          type: 'COMMISSION',
-          referenceId: sellerOrderId,
-          description: `خصم عمولة المنصة للطلب المدفوع إلكترونياً #${orderNumber}`,
-        },
-      });
+      // For prepaid orders, `sellerOrder.sellerPayout` is ALREADY net of platform commission,
+      // so `availableBalance` was NOT decremented separately. Posting a negative `COMMISSION`
+      // entry into `SellerTransaction` breaks the double-entry balance invariant
+      // (sum(CREDIT, REFUND, WITHDRAWAL, DEBIT, COMMISSION) === availableBalance).
+      // The authoritative platform commission is immutably recorded in the `Commission` table above.
       return {
         collectedAmount: commissionAmount,
         outstandingAmount: 0,

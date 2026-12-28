@@ -1,11 +1,20 @@
-export function buildActiveProductWhere(serviceableStoreIds?: string[]): Record<string, any> {
+export function buildActiveProductWhere(
+  serviceableStoreIds?: string[],
+  excludeStoreIds?: string[]
+): Record<string, any> {
+  const storeFilter: Record<string, any> = { isActive: true };
+  if (serviceableStoreIds) {
+    storeFilter.id = { in: serviceableStoreIds };
+  }
+  if (excludeStoreIds && excludeStoreIds.length > 0) {
+    storeFilter.id = storeFilter.id
+      ? { ...storeFilter.id, notIn: excludeStoreIds }
+      : { notIn: excludeStoreIds };
+  }
   return {
     isActive: true,
     isSuspended: false,
-    store: {
-      isActive: true,
-      ...(serviceableStoreIds ? { id: { in: serviceableStoreIds } } : {}),
-    },
+    store: storeFilter,
     OR: [
       { inventory: { quantity: { gt: 0 } } },
       { variants: { some: { stockQuantity: { gt: 0 } } } },
@@ -31,11 +40,18 @@ export function getAvailableProductStock(p: any): number {
   return 0;
 }
 
-export function isProductAvailable(p: any, allowedStoreIds?: Set<string> | null): boolean {
+export function isProductAvailable(
+  p: any,
+  allowedStoreIds?: Set<string> | null,
+  excludedStoreIds?: Set<string> | null
+): boolean {
   if (!p || !p.isActive || p.isSuspended) return false;
   if (p.store && p.store.isActive === false) return false;
+  const sId = p.storeId || p.store?.id;
+  if (excludedStoreIds && excludedStoreIds.size > 0 && sId && excludedStoreIds.has(sId)) {
+    return false;
+  }
   if (allowedStoreIds) {
-    const sId = p.storeId || p.store?.id;
     if (!sId || !allowedStoreIds.has(sId)) return false;
   }
   return getAvailableProductStock(p) > 0;

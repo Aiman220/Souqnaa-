@@ -1,11 +1,53 @@
+import { Request, Response } from 'express';
+import { prisma } from '../../../database/prisma';
 import { RemoteConfigService } from '../../remote-config/remote-config.service';
 import { deliveryServiceabilityService } from '../../../services/delivery/delivery-serviceability.service';
-import { Request, Response } from 'express';
 import { recommendationService } from '../services/recommendation.service';
 import { eventCollectorService } from '../services/event-collector.service';
 import { RecommendationContext, EventIngestionDto } from '../types/recommendation.types';
 import { backendTelemetry } from '../../../services/telemetry/backend-telemetry.service';
 import { recommendationMonitoringService } from '../services/recommendation-monitoring.service';
+
+const ALLOWED_ROLES = new Set(['CUSTOMER', 'SELLER', 'ADMIN']);
+
+function parseIdListParam(raw: unknown, maxItems = 20): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  let items: unknown[] = [];
+  try {
+    const parsed = JSON.parse(raw);
+    items = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    items = raw.split(',');
+  }
+  return Array.from(
+    new Set(
+      items
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= 128)
+        .map((v) => v.trim())
+    )
+  ).slice(0, maxItems);
+}
+
+function sanitizeSessionId(raw: unknown, isAuthenticated: boolean, fallback: string): string {
+  const s = typeof raw === 'string' ? raw.trim().slice(0, 128) : '';
+  if (!s) return fallback;
+  // Prevent unauthenticated callers from impersonating server-generated `user_<id>` sessions
+  if (!isAuthenticated && s.startsWith('user_')) return fallback;
+  return s;
+}
+
+async function resolveOwnStoreIds(userId?: string, userRole?: string): Promise<string[] | undefined> {
+  if (!userId || userRole !== 'SELLER') return undefined;
+  try {
+    const stores = await prisma.store.findMany({
+      where: { seller: { userId } },
+      select: { id: true },
+    });
+    return stores.length > 0 ? stores.map((s) => s.id) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export class RecommendationController {
   /**
@@ -14,15 +56,18 @@ export class RecommendationController {
   async getHomeRecommendations(req: Request, res: Response): Promise<void> {
     const startMs = Date.now();
     try {
-      // Derive userId exclusively from verified auth context (never trust query params).
+      // Derive userId and authoritative role exclusively from verified auth context (never trust query params).
       const userId =
         (req as any).user?.userId ||
         (req as any).user?.id ||
         undefined;
-      const sessionId =
-        (req.headers['x-session-id'] as string) ||
-        (req.query.sessionId as string) ||
-        'anonymous_session';
+      const rawRole = userId ? String((req as any).user?.role || '').toUpperCase() : undefined;
+      const userRole = rawRole && ALLOWED_ROLES.has(rawRole) ? rawRole : userId ? 'CUSTOMER' : 'GUEST';
+      const sessionId = sanitizeSessionId(
+        req.headers['x-session-id'] || req.query.sessionId,
+        Boolean(userId),
+        'anonymous_session'
+      );
 
       const parsedLimit = parseInt((req.query.limit as string) || '10', 10);
       const limit = Number.isFinite(parsedLimit)
@@ -33,27 +78,15 @@ export class RecommendationController {
         req.query.forceRefresh === 'true' ||
         req.query.nocache === 'true';
 
-      let recentViewedIds: string[] = [];
-      if (req.query.recentViewedIds) {
-        try {
-          recentViewedIds = JSON.parse(req.query.recentViewedIds as string);
-        } catch (_) {
-          recentViewedIds = (req.query.recentViewedIds as string).split(',');
-        }
-      }
+      const recentViewedIds = parseIdListParam(req.query.recentViewedIds, 20);
+      const cartProductIds = parseIdListParam(req.query.cartProductIds, 20);
 
-      let cartProductIds: string[] = [];
-      if (req.query.cartProductIds) {
-        try {
-          cartProductIds = JSON.parse(req.query.cartProductIds as string);
-        } catch (_) {
-          cartProductIds = (req.query.cartProductIds as string).split(',');
-        }
-      }
-
-      const isCityDiscoveryActive = await RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery', {
-        userId,
-      });
+      const [isCityDiscoveryActive, excludeStoreIds] = await Promise.all([
+        RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery', {
+          userId,
+        }),
+        resolveOwnStoreIds(userId, userRole),
+      ]);
       const destination = isCityDiscoveryActive ? await deliveryServiceabilityService.resolveCustomerDestination(req) : null;
       let serviceableStoreIds: string[] | undefined;
       if (isCityDiscoveryActive && destination) {
@@ -67,6 +100,7 @@ export class RecommendationController {
 
       const context: RecommendationContext = {
         userId,
+        userRole,
         sessionId,
         recentViewedIds,
         cartProductIds,
@@ -74,6 +108,7 @@ export class RecommendationController {
         cursor,
         cityId: destination?.canonicalCityId || destination?.cityId,
         serviceableStoreIds,
+        excludeStoreIds,
         platform: (req.headers['x-platform'] as string) || 'flutter_customer',
         appVersion: (req.headers['x-app-version'] as string) || '1.0.0',
         forceRefresh,
@@ -98,14 +133,28 @@ export class RecommendationController {
         isEmpty: sections.length === 0,
         fallbackReason: meta.fallbackReason || undefined,
       });
+      const personalizedItemsCount = sections
+        .filter((s) => s.id === 'rec_sec_for_you' && s.algorithm !== 'cold_start_curation')
+        .reduce((sum, s) => sum + (s.products?.length || 0), 0);
+      const trendingItemsCount = sections
+        .filter((s) => s.type === 'TRENDING')
+        .reduce((sum, s) => sum + (s.products?.length || 0), 0);
+      const popularityFallbackCount =
+        meta.primarySource === 'COLD_START' || meta.primarySource === 'POPULARITY' ? 1 : 0;
       recommendationMonitoringService.recordRecommendationResponse({
         surface: 'home',
         engineSource: monitoringSource,
+        primarySource: meta.primarySource,
         isAuthenticated: meta.isAuthenticated,
+        userRole,
         mlAttempted: meta.mlAttempted,
         mlSucceeded: meta.mlSucceeded,
         mlContributed: meta.mlContributed,
         mlContributedCount: meta.mlContributedCount,
+        personalizedCount: personalizedItemsCount,
+        trendingCount: trendingItemsCount,
+        popularityFallbackCount,
+        candidateCounts: meta.candidateCounts || null,
         modelVersion: meta.modelVersion,
         fallbackUsed: meta.fallbackUsed,
         fallbackReason: meta.fallbackReason,
@@ -162,8 +211,12 @@ export class RecommendationController {
         return;
       }
 
+      const userId = (req as any).user?.userId || (req as any).user?.id || undefined;
+      const rawRole = userId ? String((req as any).user?.role || '').toUpperCase() : undefined;
+      const userRole = rawRole && ALLOWED_ROLES.has(rawRole) ? rawRole : userId ? 'CUSTOMER' : 'GUEST';
+
       const isCityDiscoveryActive = await RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery', {
-        userId: (req as any).user?.userId || (req as any).user?.id,
+        userId,
       });
       const destination = isCityDiscoveryActive ? await deliveryServiceabilityService.resolveCustomerDestination(req) : null;
       let serviceableStoreIds: string[] | undefined;
@@ -188,7 +241,8 @@ export class RecommendationController {
         id,
         serviceableStoreIds,
         cityId,
-        forceRefresh
+        forceRefresh,
+        userId
       );
       const isEmpty =
         (!recommendations.similar || recommendations.similar.length === 0) &&
@@ -204,6 +258,8 @@ export class RecommendationController {
       recommendationMonitoringService.recordRecommendationResponse({
         surface: 'product',
         engineSource: 'rule_based',
+        isAuthenticated: Boolean(userId),
+        userRole,
         mlAttempted: false,
         mlSucceeded: false,
         fallbackUsed: false,
@@ -255,12 +311,27 @@ export class RecommendationController {
         res.status(401).json({ success: false, message: 'Authentication required' });
         return;
       }
+      const userRole = String((req as any).user?.role || '').toUpperCase();
+      if (!ALLOWED_ROLES.has(userRole)) {
+        res.status(403).json({ success: false, message: 'Forbidden: Invalid or missing account role' });
+        return;
+      }
 
-      const sessionId = (req.headers['x-session-id'] as string) || 'authenticated_session';
+      const sessionId = sanitizeSessionId(
+        req.headers['x-session-id'],
+        true,
+        'authenticated_session'
+      );
+      const forceRefresh =
+        req.query.forceRefresh === 'true' ||
+        req.query.nocache === 'true';
 
-      const isCityDiscoveryActive = await RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery', {
-        userId,
-      });
+      const [isCityDiscoveryActive, excludeStoreIds] = await Promise.all([
+        RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery', {
+          userId,
+        }),
+        resolveOwnStoreIds(userId, userRole),
+      ]);
       const destination = isCityDiscoveryActive ? await deliveryServiceabilityService.resolveCustomerDestination(req) : null;
       let serviceableStoreIds: string[] | undefined;
       if (isCityDiscoveryActive && destination) {
@@ -279,9 +350,12 @@ export class RecommendationController {
       const cityId = destination?.canonicalCityId || destination?.cityId;
       const context: RecommendationContext = {
         userId,
+        userRole,
         sessionId,
         cityId,
         serviceableStoreIds,
+        excludeStoreIds,
+        forceRefresh,
       };
 
       const { data: recommendations, meta } = await recommendationService.getUserRecommendationsWithMeta(userId, context);
@@ -301,11 +375,17 @@ export class RecommendationController {
       recommendationMonitoringService.recordRecommendationResponse({
         surface: 'user',
         engineSource: meta.mlContributed ? 'mixed_hybrid' : 'rule_based',
+        primarySource: meta.primarySource,
         isAuthenticated: true,
+        userRole,
         mlAttempted: meta.mlAttempted,
         mlSucceeded: meta.mlSucceeded,
         mlContributed: meta.mlContributed,
         mlContributedCount: meta.mlContributedCount,
+        personalizedCount: recommendations.personalized?.length || 0,
+        trendingCount: 0,
+        popularityFallbackCount: meta.primarySource === 'POPULARITY' ? 1 : 0,
+        candidateCounts: meta.candidateCounts || null,
         modelVersion: meta.modelVersion,
         fallbackUsed: meta.fallbackUsed,
         fallbackReason: meta.fallbackReason,
@@ -364,11 +444,12 @@ export class RecommendationController {
         events = [body];
       }
 
-      // Always bind events to verified authenticated userId; prevent spoofing another user.
+      // Always bind events to verified authenticated userId; prevent spoofing another user or user_* session.
       const userId = (req as any).user?.userId || (req as any).user?.id || undefined;
       events = events.map((e) => ({
         ...e,
         userId,
+        sessionId: sanitizeSessionId(e?.sessionId, Boolean(userId), 'anonymous_session'),
       }));
 
       const result = await eventCollectorService.ingestBatch(events, clientIp);
@@ -394,10 +475,11 @@ export class RecommendationController {
     try {
       const userId = (req as any).user?.userId || (req as any).user?.id || undefined;
       const body = req.body || {};
-      const sessionId =
-        (req.headers['x-session-id'] as string) ||
-        (typeof body.sessionId === 'string' ? body.sessionId : '') ||
-        (userId ? `user_${userId}` : 'anonymous_session');
+      const sessionId = sanitizeSessionId(
+        req.headers['x-session-id'] || (typeof body.sessionId === 'string' ? body.sessionId : ''),
+        Boolean(userId),
+        userId ? `user_${userId}` : 'anonymous_session'
+      );
       const productIds = Array.isArray(body.productIds) ? body.productIds : [];
 
       const result = await eventCollectorService.recordImpressions({

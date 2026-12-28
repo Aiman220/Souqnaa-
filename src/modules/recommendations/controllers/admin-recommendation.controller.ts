@@ -47,11 +47,13 @@ export class AdminRecommendationController {
       const purchasesCount = topEvents.find((t) => t.eventType === 'PURCHASE' || t.eventType === 'ORDER_COMPLETED')?._count.id || 0;
 
       // Only compute CTR against real RECOMMENDATION_IMPRESSION rows (never conflate PRODUCT_VIEW with impressions).
-      const ctr = latestMetric?.ctr ?? (totalImpressions > 0 ? Number(((clicksCount / totalImpressions) * 100).toFixed(2)) : 0.0);
-      const conversionRate = latestMetric?.conversionRate ?? (clicksCount > 0 ? Number(((purchasesCount / clicksCount) * 100).toFixed(2)) : 0.0);
-      const coverage = latestMetric?.coverage ?? 100.0;
-      const coldStartPercentage = latestMetric?.coldStartPercentage ?? (totalProfiles > 0 ? 0.0 : 100.0);
-      const fallbackPercentage = latestMetric?.fallbackPercentage ?? 0.0;
+      // Never fabricate unmeasured daily metric percentages (return null when unavailable).
+      const hasDailyMetrics = Boolean(latestMetric);
+      const ctr = latestMetric?.ctr ?? (totalImpressions > 0 ? Number(((clicksCount / totalImpressions) * 100).toFixed(2)) : null);
+      const conversionRate = latestMetric?.conversionRate ?? (clicksCount > 0 ? Number(((purchasesCount / clicksCount) * 100).toFixed(2)) : null);
+      const coverage = latestMetric?.coverage ?? null;
+      const coldStartPercentage = latestMetric?.coldStartPercentage ?? null;
+      const fallbackPercentage = latestMetric?.fallbackPercentage ?? null;
 
       res.json({
         success: true,
@@ -59,9 +61,9 @@ export class AdminRecommendationController {
           totalEvents,
           totalImpressions,
           totalProfiles,
-          activeModelVersion: activeModel?.modelVersion || 'hybrid_ranker_v2',
-          lastTrainedAt: activeModel?.trainedAt || new Date(),
-          algorithm: activeModel?.algorithm || 'LIGHTFM_WARP_HYBRID',
+          activeModelVersion: activeModel?.modelVersion || null,
+          lastTrainedAt: activeModel?.trainedAt || null,
+          algorithm: activeModel?.algorithm || null,
           topEventTypes: topEvents.map((t) => ({ eventType: t.eventType, count: t._count.id })),
           recentMetrics,
           coldStartPercentage,
@@ -69,6 +71,14 @@ export class AdminRecommendationController {
           ctr,
           conversionRate,
           coverage,
+          metricsAvailability: {
+            hasDailyMetrics,
+            coverage: latestMetric?.coverage != null ? 'measured' : 'unavailable',
+            coldStartPercentage: latestMetric?.coldStartPercentage != null ? 'measured' : 'unavailable',
+            fallbackPercentage: latestMetric?.fallbackPercentage != null ? 'measured' : 'unavailable',
+            ctr: latestMetric?.ctr != null ? 'daily_metric' : totalImpressions > 0 ? 'event_derived' : 'unavailable',
+            conversionRate: latestMetric?.conversionRate != null ? 'daily_metric' : clicksCount > 0 ? 'event_derived' : 'unavailable',
+          },
         },
       });
     } catch (err: any) {

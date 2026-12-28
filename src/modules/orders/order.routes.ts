@@ -2217,11 +2217,13 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
             eventType: RecommendationEventType.PURCHASE,
             productId: it.productId,
             orderId: newOrder.id,
-            metadata: { source: 'order_create' },
+            metadata: { eventId: `purchase:${newOrder.id}:${it.productId}`, source: 'order_create' },
           }))
         );
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('[Recommendation] PURCHASE event ingestion failed:', err?.message || err);
+      });
 
     // Auto-fulfill digital items if order is already paid (e.g. SOUQNApay instant debit)
     const isWalletPayment = mappedPaymentMethod === PaymentMethodType.WALLET;
@@ -4134,26 +4136,8 @@ router.post(['/:id/confirm-delivery', '/:id/confirm-received', '/:id/received'],
         changedByRole: 'CUSTOMER',
         note: 'تم تأكيد استلام الشحنة من قبل العميل بنجاح',
       });
-
-      const deliveredItems = Array.from(
-        new Set(targetSellerOrder.items.map((it) => it.productId).filter(Boolean))
-      );
-      if (deliveredItems.length > 0) {
-        const sessionId =
-          (req.headers['x-session-id'] as string) || `user_${req.user!.userId}`;
-        eventCollectorService
-          .ingestBatch(
-            deliveredItems.map((pid) => ({
-              userId: req.user!.userId,
-              sessionId,
-              eventType: RecommendationEventType.ORDER_COMPLETED,
-              productId: pid,
-              orderId: targetSellerOrder.orderId,
-              metadata: { source: 'confirm_delivery', sellerOrderId: targetSellerOrder.id },
-            }))
-          )
-          .catch(() => {});
-      }
+      // ORDER_COMPLETED recommendation events are emitted post-commit by
+      // OrderStateMachine.transitionSellerOrder (single authoritative producer).
 
       const fullOrder = await prisma.order.findUnique({
         where: { id: targetSellerOrder.orderId },
@@ -4231,26 +4215,8 @@ router.post(['/:id/confirm-delivery', '/:id/confirm-received', '/:id/received'],
         note: 'تم تأكيد استلام الشحنة من قبل العميل بنجاح',
       });
     }
-
-    const completedProductIds = Array.from(
-      new Set(shippedSubOrders.flatMap((so) => so.items.map((it) => it.productId)).filter(Boolean))
-    );
-    if (completedProductIds.length > 0) {
-      const sessionId =
-        (req.headers['x-session-id'] as string) || `user_${req.user!.userId}`;
-      eventCollectorService
-        .ingestBatch(
-          completedProductIds.map((pid) => ({
-            userId: req.user!.userId,
-            sessionId,
-            eventType: RecommendationEventType.ORDER_COMPLETED,
-            productId: pid,
-            orderId: order.id,
-            metadata: { source: 'confirm_delivery' },
-          }))
-        )
-        .catch(() => {});
-    }
+    // ORDER_COMPLETED recommendation events are emitted post-commit per sellerOrder
+    // by OrderStateMachine.transitionSellerOrder (single authoritative producer).
 
     const fullUpdatedOrder = await prisma.order.findUnique({
       where: { id: order.id },

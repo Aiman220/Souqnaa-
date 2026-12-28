@@ -7,6 +7,7 @@ import { deliveryQuoteService } from '../../services/delivery/delivery-quote.ser
 import { supportedAreasService } from '../locations/supported-areas.service';
 import { TaxMath } from '../tax/tax.math';
 import { campaignPricingService } from '../promotions/services/campaign-pricing.service';
+import { eventCollectorService, hashLockKey } from '../recommendations/services/event-collector.service';
 import {
   GuestSessionInfo,
   GuestCartValidationRequest,
@@ -21,10 +22,31 @@ import {
   GuestMergeResponse,
 } from './guest.types';
 
-// In-memory set of merged session IDs to prevent replay attacks
+// Bounded L1 hint only — PostgreSQL (AnalyticsEvent + pg_advisory_xact_lock) is authoritative.
 const mergedSessions = new Set<string>();
+const UUID_SESSION_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const RESERVED_GUEST_SESSIONS = new Set([
+  'anonymous_session',
+  'guest',
+  'customer_session',
+  'anonymous_search',
+  'authenticated_session',
+  'unknown_session',
+]);
+
+function guestMergeLockKey(sessionId: string): bigint {
+  return hashLockKey('guest_merge', sessionId);
+}
 
 export class GuestService {
+  static isValidGuestSessionId(raw: unknown): raw is string {
+    if (typeof raw !== 'string') return false;
+    const s = raw.trim();
+    if (!s || s.length > 128) return false;
+    const lower = s.toLowerCase();
+    if (RESERVED_GUEST_SESSIONS.has(lower) || lower.startsWith('user_')) return false;
+    return UUID_SESSION_REGEX.test(s);
+  }
   /**
    * 1. Create or restore a secure guest session identifier.
    * Identifier is unique, random UUID v4, and has a 30-day expiration policy.
@@ -593,136 +615,275 @@ export class GuestService {
     userId: string,
     request: GuestMergeRequest
   ): Promise<GuestMergeResponse> {
-    const { guestSessionId, cartItems = [], wishlistItems = [] } = request;
-
-    if (mergedSessions.has(guestSessionId)) {
-      // Prevent duplicate merge replay
-      const existingCart = await prisma.cart.findUnique({
-        where: { userId },
-        include: { items: { include: { product: { include: { store: true } }, variant: true } } },
-      });
-      return {
-        success: true,
-        mergedCartItemCount: 0,
-        mergedWishlistItemCount: 0,
-        adjustments: ['الجلسة مدمجة مسبقاً.'],
-        cart: existingCart,
-      };
+    const rawSessionId = request?.guestSessionId;
+    if (!GuestService.isValidGuestSessionId(rawSessionId)) {
+      throw new AppError('معرف جلسة الزائر غير صالح أو محجوز', 400, 'INVALID_GUEST_SESSION');
     }
+    const guestSessionId = rawSessionId.trim();
+    const { cartItems = [], wishlistItems = [] } = request;
 
-    const adjustments: string[] = [];
-    let mergedCartCount = 0;
-    let mergedWishlistCount = 0;
+    // Single atomic PostgreSQL transaction covering:
+    // 1. Advisory locks (fixed order: guest_merge -> guest_rec_merge)
+    // 2. Durable completion marker & cross-user ownership check
+    // 3. Cart merge (skipped when cartItems is empty — never creates empty Cart rows)
+    // 4. Wishlist merge (skipped when wishlistItems is empty — never creates empty Wishlist rows)
+    // 5. Recommendation event merge (only where userId IS NULL) + rec merge marker
+    // 6. Final GUEST_SESSION_MERGED completion marker committed LAST
+    //
+    // If ANY step fails, PostgreSQL rolls back the entire transaction so there are
+    // zero partial writes and the legitimate owner can safely retry.
+    const mergeLockKey = guestMergeLockKey(guestSessionId);
+    const recMergeLockKey = hashLockKey('guest_rec_merge', guestSessionId);
 
-    // 1. Cart Merge
-    let userCart = await prisma.cart.findUnique({ where: { userId } });
-    if (!userCart) {
-      userCart = await prisma.cart.create({ data: { userId } });
-    }
+    const txResult = await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${mergeLockKey})`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${recMergeLockKey})`;
 
-    for (const item of cartItems) {
-      if (!item.productId) continue;
-
-      const product = await prisma.product.findUnique({
-        where: { id: item.productId },
-        include: { variants: true, inventory: true },
-      });
-
-      if (!product) continue;
-
-      const variant = item.variantId ? product.variants.find(v => v.id === item.variantId) : null;
-      const availableStock = variant
-        ? variant.stockQuantity
-        : (product.inventory ? Math.max(0, product.inventory.quantity - (product.inventory.reserved || 0)) : 0);
-
-      if (availableStock <= 0) {
-        adjustments.push(`المنتج "${product.nameAr || product.nameEn}" نفد من المخزون ولم تتم إضافته إلى السلة.`);
-        continue;
-      }
-
-      // Check if user already has this product + variant in DB cart
-      const existingDbItem = await prisma.cartItem.findFirst({
-        where: {
-          cartId: userCart.id,
-          productId: product.id,
-          variantId: variant?.id || null,
-        },
-      });
-
-      const requestedQty = Math.max(1, item.quantity);
-
-      if (existingDbItem) {
-        const combinedQty = existingDbItem.quantity + requestedQty;
-        const finalQty = Math.min(combinedQty, availableStock);
-        if (finalQty < combinedQty) {
-          adjustments.push(`تم تقليص كمية "${product.nameAr || product.nameEn}" إلى ${finalQty} المتوفرة في المخزون.`);
-        }
-        await prisma.cartItem.update({
-          where: { id: existingDbItem.id },
-          data: { quantity: finalQty },
+        const existingSessionMarker = await tx.analyticsEvent.findFirst({
+          where: {
+            eventType: 'GUEST_SESSION_MERGED',
+            sessionId: guestSessionId,
+          },
+          select: { id: true, customerId: true },
         });
-        mergedCartCount++;
-      } else {
-        const finalQty = Math.min(requestedQty, availableStock);
-        if (finalQty < requestedQty) {
-          adjustments.push(`تم تقليص كمية "${product.nameAr || product.nameEn}" إلى ${finalQty} المتوفرة في المخزون.`);
+        if (existingSessionMarker) {
+          if (existingSessionMarker.customerId && existingSessionMarker.customerId !== userId) {
+            throw new AppError(
+              'لا يمكن دمج جلسة زائر مرتبطة بحساب آخر',
+              409,
+              'GUEST_SESSION_ALREADY_MERGED'
+            );
+          }
+          return {
+            alreadyMerged: true,
+            mergedCartCount: 0,
+            mergedWishlistCount: 0,
+            mergedRecEventsCount: 0,
+            adjustments: ['الجلسة مدمجة مسبقاً.'],
+          };
         }
-        await prisma.cartItem.create({
+
+        const existingRecMarker = await tx.analyticsEvent.findFirst({
+          where: {
+            eventType: 'GUEST_REC_SESSION_MERGED',
+            sessionId: guestSessionId,
+          },
+          select: { id: true, customerId: true },
+        });
+        if (existingRecMarker && existingRecMarker.customerId && existingRecMarker.customerId !== userId) {
+          throw new AppError(
+            'لا يمكن دمج جلسة زائر مرتبطة بحساب آخر',
+            409,
+            'GUEST_SESSION_ALREADY_MERGED'
+          );
+        }
+
+        const adjustments: string[] = [];
+        let mergedCartCount = 0;
+        let mergedWishlistCount = 0;
+
+        // Batch-load referenced products once inside the transaction (avoids N+1 queries)
+        const referencedProductIds = Array.from(
+          new Set(
+            [...cartItems, ...wishlistItems]
+              .map((item) => item?.productId)
+              .filter((id): id is string => typeof id === 'string' && id.length > 0)
+          )
+        );
+        const productMap = new Map<string, any>();
+        if (referencedProductIds.length > 0) {
+          const products = await tx.product.findMany({
+            where: { id: { in: referencedProductIds } },
+            include: { variants: true, inventory: true },
+          });
+          for (const product of products) {
+            productMap.set(product.id, product);
+          }
+        }
+
+        // 1. Cart Merge (avoid creating empty Cart rows for browsing-only guest merges)
+        if (cartItems.length > 0) {
+          let userCart = await tx.cart.findUnique({ where: { userId } });
+          if (!userCart) {
+            userCart = await tx.cart.create({ data: { userId } });
+          }
+
+          for (const item of cartItems) {
+            if (!item.productId) continue;
+
+            const product = productMap.get(item.productId);
+            if (!product) continue;
+
+            const variant = item.variantId
+              ? product.variants.find((v: any) => v.id === item.variantId)
+              : null;
+            const availableStock = variant
+              ? variant.stockQuantity
+              : product.inventory
+                ? Math.max(0, product.inventory.quantity - (product.inventory.reserved || 0))
+                : 0;
+
+            if (availableStock <= 0) {
+              adjustments.push(
+                `المنتج "${product.nameAr || product.nameEn}" نفد من المخزون ولم تتم إضافته إلى السلة.`
+              );
+              continue;
+            }
+
+            // Check if user already has this product + variant in DB cart
+            const existingDbItem = await tx.cartItem.findFirst({
+              where: {
+                cartId: userCart.id,
+                productId: product.id,
+                variantId: variant?.id || null,
+              },
+            });
+
+            const requestedQty = Math.max(1, item.quantity);
+
+            if (existingDbItem) {
+              const combinedQty = existingDbItem.quantity + requestedQty;
+              const finalQty = Math.min(combinedQty, availableStock);
+              if (finalQty < combinedQty) {
+                adjustments.push(
+                  `تم تقليص كمية "${product.nameAr || product.nameEn}" إلى ${finalQty} المتوفرة في المخزون.`
+                );
+              }
+              await tx.cartItem.update({
+                where: { id: existingDbItem.id },
+                data: { quantity: finalQty },
+              });
+              mergedCartCount++;
+            } else {
+              const finalQty = Math.min(requestedQty, availableStock);
+              if (finalQty < requestedQty) {
+                adjustments.push(
+                  `تم تقليص كمية "${product.nameAr || product.nameEn}" إلى ${finalQty} المتوفرة في المخزون.`
+                );
+              }
+              await tx.cartItem.create({
+                data: {
+                  cartId: userCart.id,
+                  productId: product.id,
+                  variantId: variant?.id || null,
+                  quantity: finalQty,
+                },
+              });
+              mergedCartCount++;
+            }
+          }
+        }
+
+        // 2. Wishlist Merge (Deduplicated — avoid creating empty Wishlist rows for browsing-only merges)
+        if (wishlistItems.length > 0) {
+          let userWishlist = await tx.wishlist.findUnique({ where: { userId } });
+          if (!userWishlist) {
+            userWishlist = await tx.wishlist.create({ data: { userId } });
+          }
+
+          for (const wItem of wishlistItems) {
+            if (!wItem.productId) continue;
+
+            const product = productMap.get(wItem.productId);
+            if (!product) continue;
+
+            const variant = wItem.variantId
+              ? product.variants.find((v: any) => v.id === wItem.variantId)
+              : null;
+
+            const existingWishlistItem = await tx.wishlistItem.findFirst({
+              where: {
+                wishlistId: userWishlist.id,
+                productId: product.id,
+                variantId: variant?.id || null,
+              },
+            });
+
+            if (!existingWishlistItem) {
+              const currentPrice = variant ? variant.price : product.price;
+              await tx.wishlistItem.create({
+                data: {
+                  wishlistId: userWishlist.id,
+                  productId: product.id,
+                  variantId: variant?.id || null,
+                  addedPrice:
+                    wItem.addedPrice && Number.isFinite(Number(wItem.addedPrice))
+                      ? TaxMath.toDecimal(wItem.addedPrice)
+                      : currentPrice,
+                  currentPrice,
+                  priceCurrency: config.marketplace.currency,
+                },
+              });
+              mergedWishlistCount++;
+            }
+          }
+        }
+
+        // 3. Recommendation event merge (only attach genuinely anonymous events)
+        let mergedRecEventsCount = 0;
+        if (!existingRecMarker) {
+          const updatedEvents = await tx.recommendationEvent.updateMany({
+            where: {
+              sessionId: guestSessionId,
+              userId: null,
+            },
+            data: {
+              userId,
+            },
+          });
+          mergedRecEventsCount = updatedEvents.count;
+
+          await tx.analyticsEvent.create({
+            data: {
+              eventType: 'GUEST_REC_SESSION_MERGED',
+              customerId: userId,
+              sessionId: guestSessionId,
+              metadata: JSON.stringify({
+                status: 'COMPLETED',
+                mergedEventsCount: mergedRecEventsCount,
+              }),
+            },
+          });
+        }
+
+        // 4. Commit durable completion marker LAST — only after all DB operations succeeded
+        await tx.analyticsEvent.create({
           data: {
-            cartId: userCart.id,
-            productId: product.id,
-            variantId: variant?.id || null,
-            quantity: finalQty,
+            eventType: 'GUEST_SESSION_MERGED',
+            customerId: userId,
+            sessionId: guestSessionId,
+            metadata: JSON.stringify({
+              status: 'COMPLETED',
+              cartItemsCount: cartItems.length,
+              mergedCartItemCount: mergedCartCount,
+              wishlistItemsCount: wishlistItems.length,
+              mergedWishlistItemCount: mergedWishlistCount,
+              mergedRecEventsCount,
+            }),
           },
         });
-        mergedCartCount++;
-      }
-    }
 
-    // 2. Wishlist Merge (Deduplicated)
-    let userWishlist = await prisma.wishlist.findUnique({ where: { userId } });
-    if (!userWishlist) {
-      userWishlist = await prisma.wishlist.create({ data: { userId } });
-    }
+        return {
+          alreadyMerged: false,
+          mergedCartCount,
+          mergedWishlistCount,
+          mergedRecEventsCount,
+          adjustments,
+        };
+      },
+      { maxWait: 10000, timeout: 20000 }
+    );
 
-    for (const wItem of wishlistItems) {
-      if (!wItem.productId) continue;
-
-      const product = await prisma.product.findUnique({
-        where: { id: wItem.productId },
-        include: { variants: true },
-      });
-
-      if (!product) continue;
-
-      const variant = wItem.variantId ? product.variants.find(v => v.id === wItem.variantId) : null;
-
-      const existingWishlistItem = await prisma.wishlistItem.findFirst({
-        where: {
-          wishlistId: userWishlist.id,
-          productId: product.id,
-          variantId: variant?.id || null,
-        },
-      });
-
-      if (!existingWishlistItem) {
-        const currentPrice = variant ? variant.price : product.price;
-        await prisma.wishlistItem.create({
-          data: {
-            wishlistId: userWishlist.id,
-            productId: product.id,
-            variantId: variant?.id || null,
-            addedPrice: wItem.addedPrice && Number.isFinite(Number(wItem.addedPrice)) ? TaxMath.toDecimal(wItem.addedPrice) : currentPrice,
-            currentPrice,
-            priceCurrency: config.marketplace.currency,
-          },
-        });
-        mergedWishlistCount++;
-      }
-    }
-
-    // Mark guest session as merged to prevent replay
+    // Non-authoritative local L1 hint (PostgreSQL transaction above is the sole source of truth)
     mergedSessions.add(guestSessionId);
+
+    // Post-commit best-effort cache invalidation (never rolls back a committed merge)
+    if (!txResult.alreadyMerged) {
+      await eventCollectorService
+        .invalidateUserPersonalizationCache(userId, guestSessionId)
+        .catch(() => {});
+    }
 
     // Fetch full updated user cart
     const finalCart = await prisma.cart.findUnique({
@@ -744,9 +905,9 @@ export class GuestService {
 
     return {
       success: true,
-      mergedCartItemCount: mergedCartCount,
-      mergedWishlistItemCount: mergedWishlistCount,
-      adjustments,
+      mergedCartItemCount: txResult.mergedCartCount,
+      mergedWishlistItemCount: txResult.mergedWishlistCount,
+      adjustments: txResult.adjustments,
       cart: finalCart,
     };
   }

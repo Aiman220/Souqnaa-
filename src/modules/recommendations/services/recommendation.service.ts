@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { prisma } from '../../../database/prisma';
 import { redisService } from '../../../database/redis';
 import {
@@ -46,9 +47,19 @@ export class RecommendationService {
     sections: RecommendationSectionDto[];
     meta: RecommendationExecutionMeta;
   }> {
+    const pipelineStartMs = Date.now();
+    const stageTimingsMs: Record<string, number> = {};
     const isAuthenticated = Boolean(context.userId);
+    const normalizedRole = isAuthenticated
+      ? String(context.userRole || 'CUSTOMER').toUpperCase()
+      : 'GUEST';
+    const excludedStoreIdSet =
+      context.excludeStoreIds && context.excludeStoreIds.length > 0
+        ? new Set(context.excludeStoreIds)
+        : null;
     const makeEmptyMeta = (fallbackReason: string | null = null): RecommendationExecutionMeta => ({
       isAuthenticated,
+      userRole: normalizedRole,
       mlAttempted: false,
       mlSucceeded: false,
       mlContributed: false,
@@ -58,6 +69,7 @@ export class RecommendationService {
       fallbackReason,
       primarySource: isAuthenticated ? 'RULE_BASED' : 'COLD_START',
       sectionSources: {},
+      stageTimingsMs,
     });
 
     // Immediate empty guard when destination has zero serviceable stores
@@ -65,10 +77,12 @@ export class RecommendationService {
       return { sections: [], meta: makeEmptyMeta('no_serviceable_stores') };
     }
 
+    const flagsStart = Date.now();
     const remoteSettings = await recommendationConfigManager.getRemoteSettings({
       userId: context.userId,
       forceRefresh: context.forceRefresh,
     });
+    stageTimingsMs.featureFlags = Date.now() - flagsStart;
     if (!remoteSettings.recommendations_enabled) {
       return { sections: [], meta: makeEmptyMeta('recommendations_disabled') };
     }
@@ -80,14 +94,23 @@ export class RecommendationService {
       (!context.sessionId ||
         context.sessionId === 'guest' ||
         context.sessionId === 'anonymous_session' ||
-        context.sessionId === 'customer_session');
+        context.sessionId === 'customer_session' ||
+        context.sessionId.startsWith('user_'));
 
     const recVer = await redisService.getCacheVersion('recommendations');
     let cacheKey: string;
     const citySuffix = context.cityId ? `:city:${context.cityId}` : '';
+    const excludeSuffix =
+      context.excludeStoreIds && context.excludeStoreIds.length > 0
+        ? `:xs:${crypto
+            .createHash('sha1')
+            .update([...context.excludeStoreIds].sort().join(','))
+            .digest('hex')
+            .slice(0, 8)}`
+        : '';
     if (context.userId) {
       const userVer = await redisService.getCacheVersion(`rec:u:${context.userId}`);
-      cacheKey = `recommendations:home:v${recVer}:user:${context.userId}:uv${userVer}${citySuffix}`;
+      cacheKey = `recommendations:home:v${recVer}:user:${context.userId}:r:${normalizedRole}:uv${userVer}${citySuffix}${excludeSuffix}`;
     } else if (!isGenericGuest) {
       const sessionVer = await redisService.getCacheVersion(`rec:s:${context.sessionId}`);
       cacheKey = `recommendations:home:v${recVer}:session:${context.sessionId}:sv${sessionVer}${citySuffix}`;
@@ -131,16 +154,19 @@ export class RecommendationService {
       });
     };
 
-    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds);
+    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds, context.excludeStoreIds);
 
     // 1. Pre-fetch user profile ONCE per request
+    const profileStart = Date.now();
     const userProfile = await featureStoreService.buildUserProfile(
       context.userId,
       context.sessionId,
       { forceRefresh: context.forceRefresh }
     );
+    stageTimingsMs.userProfile = Date.now() - profileStart;
     const enrichedContext: RecommendationContext = {
       ...context,
+      userRole: normalizedRole,
       userProfile,
     };
 
@@ -200,6 +226,7 @@ export class RecommendationService {
       candidateCount: 0,
       fallbackReason: null,
     };
+    const candGenStart = Date.now();
     const [
       newArrivalsAll,
       forYouCandidates,
@@ -246,6 +273,7 @@ export class RecommendationService {
           )
         : Promise.resolve([]),
     ]);
+    stageTimingsMs.candidateGeneration = Date.now() - candGenStart;
 
     const newArrivalsRaw = newArrivalsAll.slice(0, 14);
     const trendingCands = allTrendingCands.slice(0, 50);
@@ -254,7 +282,7 @@ export class RecommendationService {
     // 3. Seed prefetchedMap from already-hydrated newArrivalsAll, and batch-hydrate ONLY missing candidate IDs
     const prefetchedMap = new Map<string, any>();
     for (const p of newArrivalsAll) {
-      if (isProductAvailable(p, storeIdSet)) {
+      if (isProductAvailable(p, storeIdSet, excludedStoreIdSet)) {
         prefetchedMap.set(p.id, p);
       }
     }
@@ -283,18 +311,20 @@ export class RecommendationService {
         : [];
 
     for (const p of extraHydratedProducts) {
-      if (isProductAvailable(p, storeIdSet)) {
+      if (isProductAvailable(p, storeIdSet, excludedStoreIdSet)) {
         prefetchedMap.set(p.id, p);
       }
     }
     const hydratedProducts = Array.from(prefetchedMap.values());
 
     // 4. Rank all candidate sets concurrently in CPU memory (zero extra DB calls)
+    const rankStart = Date.now();
     const [rankedForYou, rankedTrending, rankedPopular] = await Promise.all([
       recommendationRankerV2.rankCandidates(forYouCandidates, enrichedContext, prefetchedMap),
       recommendationRankerV2.rankCandidates(trendingCands, enrichedContext, prefetchedMap),
       recommendationRankerV2.rankCandidates(popularCands, enrichedContext, prefetchedMap),
     ]);
+    stageTimingsMs.ranking = Date.now() - rankStart;
 
     const sections: RecommendationSectionDto[] = [];
     const cartSet = new Set(context.cartProductIds || []);
@@ -305,7 +335,7 @@ export class RecommendationService {
 
     // ── Section 1: NEW ARRIVALS (Always freshest active inventory first) ──────
     const newArrivals = uniqueById(
-      newArrivalsRaw.filter((p) => !cartSet.has(p.id) && isProductAvailable(p, storeIdSet))
+      newArrivalsRaw.filter((p) => !cartSet.has(p.id) && isProductAvailable(p, storeIdSet, excludedStoreIdSet))
     ).slice(0, 10);
     if (newArrivals.length > 0) {
       newArrivals.forEach((p) => seenHomeIds.add(p.id));
@@ -340,7 +370,7 @@ export class RecommendationService {
           (p: any) =>
             p.id !== refProductId &&
             !cartSet.has(p.id) &&
-            isProductAvailable(p, storeIdSet) &&
+            isProductAvailable(p, storeIdSet, excludedStoreIdSet) &&
             p.categoryId === sourceViewedProduct.categoryId
         )
       );
@@ -383,7 +413,7 @@ export class RecommendationService {
       const mergedCartRecs = uniqueById(
         cartFbtBatches
           .flat()
-          .filter((p: any) => !cartSet.has(p.id) && isProductAvailable(p, storeIdSet))
+          .filter((p: any) => !cartSet.has(p.id) && isProductAvailable(p, storeIdSet, excludedStoreIdSet))
       );
       const dedupedCartRecs = mergedCartRecs.filter((p) => !seenHomeIds.has(p.id));
       const finalCartRecs = dedupedCartRecs.slice(0, 10);
@@ -680,7 +710,7 @@ export class RecommendationService {
           (p: any) =>
             p.id !== similarAnchorId &&
             !cartSet.has(p.id) &&
-            isProductAvailable(p, storeIdSet) &&
+            isProductAvailable(p, storeIdSet, excludedStoreIdSet) &&
             (p.categoryId === similarAnchorProd.categoryId ||
               (similarAnchorProd.category?.parentId &&
                 p.category?.parentId === similarAnchorProd.category.parentId) ||
@@ -696,20 +726,26 @@ export class RecommendationService {
         ]);
         const catBackfill = await prisma.product.findMany({
           where: {
-            ...activeWhere,
-            id: { notIn: Array.from(excludeIds) },
-            OR: [
-              { categoryId: similarAnchorProd.categoryId },
-              ...(similarAnchorProd.category?.parentId
-                ? [{ category: { parentId: similarAnchorProd.category.parentId } }]
-                : []),
+            AND: [
+              activeWhere,
+              { id: { notIn: Array.from(excludeIds) } },
+              {
+                OR: [
+                  { categoryId: similarAnchorProd.categoryId },
+                  ...(similarAnchorProd.category?.parentId
+                    ? [{ category: { parentId: similarAnchorProd.category.parentId } }]
+                    : []),
+                ],
+              },
             ],
           },
           include: RECOMMENDATION_PRODUCT_INCLUDE,
           orderBy: [{ rating: 'desc' }, { soldCount: 'desc' }],
           take: 10 - matchingSimilar.length,
         });
-        matchingSimilar.push(...catBackfill.filter((p) => isProductAvailable(p, storeIdSet)));
+        matchingSimilar.push(
+          ...catBackfill.filter((p) => isProductAvailable(p, storeIdSet, excludedStoreIdSet))
+        );
       }
 
       const unseenSimilar = matchingSimilar.filter((p) => !seenHomeIds.has(p.id));
@@ -752,7 +788,7 @@ export class RecommendationService {
           (p: any) =>
             p.id !== fbtAnchorId &&
             !cartSet.has(p.id) &&
-            isProductAvailable(p, storeIdSet)
+            isProductAvailable(p, storeIdSet, excludedStoreIdSet)
         )
       );
 
@@ -799,8 +835,8 @@ export class RecommendationService {
       }
     }
 
-    // Safety fallback ONLY when zero sections built and active products exist
-    if (sections.length === 0) {
+    // Safety fallback ONLY when zero sections built, fallback is enabled, and active products exist
+    if (sections.length === 0 && remoteSettings.recommendation_fallback_enabled) {
       const fallbackProducts = await prisma.product.findMany({
         where: activeWhere,
         include: RECOMMENDATION_PRODUCT_INCLUDE,
@@ -808,7 +844,7 @@ export class RecommendationService {
         take: 12,
       });
       const validFallback = fallbackProducts.filter(
-        (p) => !cartSet.has(p.id) && isProductAvailable(p, storeIdSet)
+        (p) => !cartSet.has(p.id) && isProductAvailable(p, storeIdSet, excludedStoreIdSet)
       );
       if (validFallback.length > 0) {
         sections.push({
@@ -863,8 +899,10 @@ export class RecommendationService {
       : mlMeta.fallbackReason ||
         (!isAuthenticated ? 'cold_start' : mlMeta.succeeded ? 'ml_candidates_filtered_or_ineligible' : 'rule_based_fallback');
 
+    stageTimingsMs.total = Date.now() - pipelineStartMs;
     const meta: RecommendationExecutionMeta = {
       isAuthenticated,
+      userRole: normalizedRole,
       mlAttempted: mlMeta.attempted,
       mlSucceeded: mlMeta.succeeded,
       mlContributed,
@@ -874,6 +912,15 @@ export class RecommendationService {
       fallbackReason,
       primarySource,
       sectionSources,
+      stageTimingsMs,
+      candidateCounts: {
+        forYou: forYouCandidates.length,
+        trending: trendingCands.length,
+        popular: popularCands.length,
+        newArrivals: newArrivalsAll.length,
+        hydrated: hydratedProducts.length,
+        sections: filteredSections.length,
+      },
     };
 
     // Cache assembled sections using Remote Config TTL (invalidated immediately on product/user mutations)
@@ -895,16 +942,26 @@ export class RecommendationService {
     productId: string,
     serviceableStoreIds?: string[],
     cityId?: string,
-    forceRefresh = false
+    forceRefresh = false,
+    userId?: string
   ): Promise<{
     similar: any[];
     frequentlyBoughtTogether: any[];
     alsoViewed: any[];
   }> {
     const recVer = await redisService.getCacheVersion('recommendations');
+    const storeFingerprint =
+      serviceableStoreIds !== undefined
+        ? cityId ||
+          crypto
+            .createHash('sha1')
+            .update([...serviceableStoreIds].sort().join(','))
+            .digest('hex')
+            .slice(0, 8)
+        : '';
     const cacheKey =
       serviceableStoreIds !== undefined
-        ? `recommendations:product_page:v${recVer}:${productId}:city:${cityId || 'all'}`
+        ? `recommendations:product_page:v${recVer}:${productId}:city:${storeFingerprint}`
         : `recommendations:product_page:v${recVer}:${productId}`;
 
     if (!forceRefresh) {
@@ -923,6 +980,7 @@ export class RecommendationService {
         }
 
         const remoteSettings = await recommendationConfigManager.getRemoteSettings({
+          userId,
           forceRefresh,
         });
         if (!remoteSettings.recommendations_enabled || !remoteSettings.related_products_enabled) {
@@ -1062,12 +1120,21 @@ export class RecommendationService {
     };
     meta: RecommendationExecutionMeta;
   }> {
+    const pipelineStartMs = Date.now();
+    const stageTimingsMs: Record<string, number> = {};
+    const normalizedRole = String(context.userRole || 'CUSTOMER').toUpperCase();
     const storeIdSet = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
+    const excludedStoreIdSet =
+      context.excludeStoreIds && context.excludeStoreIds.length > 0
+        ? new Set(context.excludeStoreIds)
+        : null;
+    const emptyUserData = { personalized: [], wishlist: [], recentlyViewed: [], becauseYouBought: [] };
     if (storeIdSet && storeIdSet.size === 0) {
       return {
-        data: { personalized: [], wishlist: [], recentlyViewed: [], becauseYouBought: [] },
+        data: emptyUserData,
         meta: {
           isAuthenticated: true,
+          userRole: normalizedRole,
           mlAttempted: false,
           mlSucceeded: false,
           mlContributed: false,
@@ -1077,11 +1144,40 @@ export class RecommendationService {
           fallbackReason: 'no_serviceable_stores',
           primarySource: 'RULE_BASED',
           sectionSources: {},
+          stageTimingsMs,
         },
       };
     }
 
-    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds);
+    const flagsStart = Date.now();
+    const remoteSettings = await recommendationConfigManager.getRemoteSettings({
+      userId,
+      forceRefresh: context.forceRefresh,
+    });
+    stageTimingsMs.featureFlags = Date.now() - flagsStart;
+    if (!remoteSettings.recommendations_enabled || !remoteSettings.personalized_recommendations_enabled) {
+      return {
+        data: emptyUserData,
+        meta: {
+          isAuthenticated: true,
+          userRole: normalizedRole,
+          mlAttempted: false,
+          mlSucceeded: false,
+          mlContributed: false,
+          mlContributedCount: 0,
+          modelVersion: null,
+          fallbackUsed: false,
+          fallbackReason: !remoteSettings.recommendations_enabled
+            ? 'recommendations_disabled'
+            : 'personalization_disabled',
+          primarySource: 'RULE_BASED',
+          sectionSources: {},
+          stageTimingsMs,
+        },
+      };
+    }
+
+    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds, context.excludeStoreIds);
     const mlMeta: MlCallMeta = {
       attempted: false,
       succeeded: false,
@@ -1090,8 +1186,22 @@ export class RecommendationService {
       fallbackReason: null,
     };
 
+    // Preload user profile ONCE so candidate generation & ranking share it without duplicate DB queries
+    const profileStart = Date.now();
+    const userProfile = await featureStoreService.buildUserProfile(userId, context.sessionId, {
+      forceRefresh: context.forceRefresh,
+    });
+    stageTimingsMs.userProfile = Date.now() - profileStart;
+    const enrichedContext: RecommendationContext = {
+      ...context,
+      userId,
+      userRole: normalizedRole,
+      userProfile,
+    };
+
+    const candStart = Date.now();
     const [candidates, wishlistItems, recentEvents, pastOrders] = await Promise.all([
-      candidateGeneratorService.generateCandidates({ ...context, userId }, 60, { mlMetaOut: mlMeta }),
+      candidateGeneratorService.generateCandidates(enrichedContext, 60, { mlMetaOut: mlMeta }),
       prisma.wishlistItem.findMany({
         where: { wishlist: { userId } },
         select: { productId: true },
@@ -1113,14 +1223,16 @@ export class RecommendationService {
         select: { productId: true },
       }),
     ]);
+    stageTimingsMs.candidateGeneration = Date.now() - candStart;
 
     const recentProductIds = Array.from(
       new Set(recentEvents.map((e) => e.productId).filter(Boolean))
     ) as string[];
     const purchasedIds = Array.from(new Set(pastOrders.map((o) => o.productId)));
 
+    const rankStart = Date.now();
     const [ranked, wishlistSimBatches, recentlyViewedRaw, fbtBatches] = await Promise.all([
-      recommendationRankerV2.rankCandidates(candidates, context),
+      recommendationRankerV2.rankCandidates(candidates, enrichedContext),
       Promise.all(
         wishlistItems.map((w) =>
           contentSimilarityService.getSimilarProducts(w.productId, 3).catch(() => [])
@@ -1141,8 +1253,9 @@ export class RecommendationService {
         )
       ),
     ]);
+    stageTimingsMs.ranking = Date.now() - rankStart;
 
-    const diversifiedPersonalized = diversityRerankerService.rerankAndDiversify(ranked, context, 15);
+    const diversifiedPersonalized = diversityRerankerService.rerankAndDiversify(ranked, enrichedContext, 15);
     const mlContributedCount = diversifiedPersonalized.filter(
       (c) => Array.isArray(c.candidateSources) && c.candidateSources.includes('LIGHTFM')
     ).length;
@@ -1152,7 +1265,7 @@ export class RecommendationService {
     const wishlistRecs = wishlistSimBatches
       .flat()
       .filter((p: any) => {
-        if (!isProductAvailable(p, storeIdSet) || seenWishlistIds.has(p.id)) return false;
+        if (!isProductAvailable(p, storeIdSet, excludedStoreIdSet) || seenWishlistIds.has(p.id)) return false;
         seenWishlistIds.add(p.id);
         return true;
       })
@@ -1160,7 +1273,7 @@ export class RecommendationService {
 
     const recentlyViewedById = new Map(
       recentlyViewedRaw
-        .filter((p) => isProductAvailable(p, storeIdSet))
+        .filter((p) => isProductAvailable(p, storeIdSet, excludedStoreIdSet))
         .map((p) => [p.id, p])
     );
     const recentlyViewed = recentProductIds
@@ -1171,7 +1284,7 @@ export class RecommendationService {
     const becauseYouBought = fbtBatches
       .flat()
       .filter((p: any) => {
-        if (!isProductAvailable(p, storeIdSet) || seenBoughtIds.has(p.id)) return false;
+        if (!isProductAvailable(p, storeIdSet, excludedStoreIdSet) || seenBoughtIds.has(p.id)) return false;
         seenBoughtIds.add(p.id);
         return true;
       })
@@ -1186,6 +1299,7 @@ export class RecommendationService {
     const lookup = new Map<string, any>(formatted.map((p: any) => [p.id, p]));
 
     const mlContributed = mlMeta.succeeded && mlContributedCount > 0;
+    stageTimingsMs.total = Date.now() - pipelineStartMs;
     return {
       data: {
         personalized: personalized.map((p) => lookup.get(p.id) || p),
@@ -1195,6 +1309,7 @@ export class RecommendationService {
       },
       meta: {
         isAuthenticated: true,
+        userRole: normalizedRole,
         mlAttempted: mlMeta.attempted,
         mlSucceeded: mlMeta.succeeded,
         mlContributed,
@@ -1210,6 +1325,14 @@ export class RecommendationService {
           wishlist: 'CONTENT_BASED',
           recentlyViewed: 'RULE_BASED',
           becauseYouBought: 'RULE_BASED',
+        },
+        stageTimingsMs,
+        candidateCounts: {
+          candidates: candidates.length,
+          personalized: personalized.length,
+          wishlist: wishlistRecs.length,
+          recentlyViewed: recentlyViewed.length,
+          becauseYouBought: becauseYouBought.length,
         },
       },
     };

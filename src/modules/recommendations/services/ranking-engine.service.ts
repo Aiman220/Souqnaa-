@@ -25,16 +25,20 @@ export class RecommendationRankerV2 {
 
     const productIds = Array.from(new Set(candidates.map((c) => c.productId)));
     const storeIdSet = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
+    const excludedStoreIdSet =
+      context.excludeStoreIds && context.excludeStoreIds.length > 0
+        ? new Set(context.excludeStoreIds)
+        : null;
 
     let products: any[];
     if (prefetchedProductsMap) {
       products = productIds
         .map((id) => prefetchedProductsMap.get(id))
-        .filter((p) => isProductAvailable(p, storeIdSet));
+        .filter((p) => isProductAvailable(p, storeIdSet, excludedStoreIdSet));
     } else {
       const fetched = await prisma.product.findMany({
         where: {
-          ...buildActiveProductWhere(context.serviceableStoreIds),
+          ...buildActiveProductWhere(context.serviceableStoreIds, context.excludeStoreIds),
           id: { in: productIds },
         },
         include: {
@@ -42,7 +46,7 @@ export class RecommendationRankerV2 {
           productFeature: true,
         },
       });
-      products = fetched.filter((p) => isProductAvailable(p, storeIdSet));
+      products = fetched.filter((p) => isProductAvailable(p, storeIdSet, excludedStoreIdSet));
     }
 
     // Retrieve user recommendation profile once (use preloaded profile if present)

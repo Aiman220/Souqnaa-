@@ -213,16 +213,9 @@ export class SettlementEngine {
       });
     }
 
-    // 2. Risk-Based Reserve Calculation
-    const thresholds = await SellerFinancialRiskService.getRiskThresholds();
-    const riskProfile = await prisma.sellerRiskProfile.findUnique({
-      where: { sellerId: input.sellerId },
-    });
-
-    const isRiskReserveActive = await remoteConfigService.isFeatureActive('seller_risk_based_reserve_enabled');
-    const reserveRateDec = isRiskReserveActive
-      ? TaxMath.toDecimal(riskProfile?.reservePercentage ?? thresholds.baseReservePercentage)
-      : new Prisma.Decimal(0);
+    // 2. Risk-Based Reserve Calculation (shared authoritative policy)
+    const reservePolicy = await SellerReserveService.resolveEffectiveReservePolicy(prisma, input.sellerId);
+    const reserveRateDec = TaxMath.toDecimal(reservePolicy.reservePercentage);
 
     const reserveAmountDec = TaxMath.multiplyExact(netSettlementAmountDec, reserveRateDec);
     const availableForDebtRecoveryDec = TaxMath.nonNegativeExact(
@@ -489,23 +482,11 @@ export class SettlementEngine {
           (sum: Prisma.Decimal, item) => TaxMath.addExact(sum, item.netSellerAmount),
           new Prisma.Decimal(0)
         );
-        const [riskProfile, thresholds, reserveFeatureEnabled, debtRecoveryEnabled] = await Promise.all([
-          tx.sellerRiskProfile.findUnique({ where: { sellerId: settlement.sellerId } }),
-          SellerFinancialRiskService.getRiskThresholds(),
-          remoteConfigService.isFeatureActive('seller_risk_based_reserve_enabled'),
+        const [reservePolicy, debtRecoveryEnabled] = await Promise.all([
+          SellerReserveService.resolveEffectiveReservePolicy(tx, settlement.sellerId),
           remoteConfigService.isFeatureActive('seller_automatic_debt_recovery_enabled'),
         ]);
-        const rawReservePercentage = reserveFeatureEnabled
-          ? (riskProfile?.reservePercentage ?? thresholds.baseReservePercentage)
-          : 0;
-        if (
-          (typeof rawReservePercentage === 'number' && !Number.isFinite(rawReservePercentage)) ||
-          TaxMath.toDecimal(rawReservePercentage).lt(0) ||
-          TaxMath.toDecimal(rawReservePercentage).gt(thresholds.maxReservePercentage)
-        ) {
-          throw new AppError('نسبة الاحتياطي المسجلة غير صالحة للتسوية.', 409, 'INVALID_SELLER_RESERVE_POLICY');
-        }
-        const reservePercentage = TaxMath.toNumber(rawReservePercentage, 8);
+        const reservePercentage = reservePolicy.reservePercentage;
         const itemOrderNumbers = settlement.items
           .map((item) => item.orderNumber)
           .filter((number): number is string => Boolean(number));

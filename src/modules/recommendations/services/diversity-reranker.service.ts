@@ -19,11 +19,15 @@ export class DiversityRerankerService {
     const explorationRatio = recommendationConfigManager.getFlag('exploration.enabled') ? config.explorationRatio : 0;
 
     const allowedStoreIds = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
+    const excludedStoreIds =
+      context.excludeStoreIds && context.excludeStoreIds.length > 0
+        ? new Set(context.excludeStoreIds)
+        : null;
 
     // Filter by business constraints & availability
     const validCandidates = rankedList.filter((c) => {
       const p = c.product;
-      if (!isProductAvailable(p, allowedStoreIds)) return false;
+      if (!isProductAvailable(p, allowedStoreIds, excludedStoreIds)) return false;
       if (excludedProductIds && excludedProductIds.has(p.id)) return false;
       return true;
     });

@@ -82,7 +82,25 @@ export const optionalAuth = async (
     if (token) {
       const payload = JwtUtil.verifyAccessToken(token);
       const isSessionValid = await AuthStateService.isSessionActive(payload.userId, payload.sid, payload.iat);
-      if (isSessionValid) req.user = payload;
+      if (isSessionValid) {
+        // Re-verify active status and authoritative role from PostgreSQL so
+        // deactivated accounts and stale JWT role claims are never trusted.
+        const user = await prisma.user.findUnique({
+          where: { id: payload.userId },
+          select: { id: true, isActive: true, role: true },
+        });
+        if (user && user.isActive) {
+          if (user.role === 'ADMIN') {
+            const { AdminSessionService } = await import('../modules/admin/admin-session.service');
+            const isRevoked = await AdminSessionService.isSessionRevoked(payload.userId, payload.iat);
+            if (!isRevoked) {
+              req.user = { ...payload, role: user.role };
+            }
+          } else {
+            req.user = { ...payload, role: user.role };
+          }
+        }
+      }
     }
     next();
   } catch {

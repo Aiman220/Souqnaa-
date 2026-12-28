@@ -54,6 +54,7 @@ export interface RecommendationExplanation {
 
 export interface RecommendationContext {
   userId?: string;
+  userRole?: 'CUSTOMER' | 'SELLER' | 'ADMIN' | string;
   sessionId: string;
   currentProductId?: string;
   currentCategoryId?: string;
@@ -72,6 +73,7 @@ export interface RecommendationContext {
   cursor?: string;
   cityId?: string;
   serviceableStoreIds?: string[];
+  excludeStoreIds?: string[];
   forceRefresh?: boolean;
   userProfile?: any;
 }
@@ -95,6 +97,7 @@ export interface MlCallMeta {
 
 export interface RecommendationExecutionMeta {
   isAuthenticated: boolean;
+  userRole?: string;
   mlAttempted: boolean;
   mlSucceeded: boolean;
   mlContributed: boolean;
@@ -104,6 +107,8 @@ export interface RecommendationExecutionMeta {
   fallbackReason: string | null;
   primarySource: RecommendationSourceCode;
   sectionSources: Record<string, RecommendationSourceCode>;
+  stageTimingsMs?: Record<string, number>;
+  candidateCounts?: Record<string, number>;
 }
 
 export interface CandidateProduct {

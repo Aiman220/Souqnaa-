@@ -94,7 +94,8 @@ export class CandidateGeneratorService {
             enrichedContext,
             40,
             remoteSettings.recommendation_timeout_ms,
-            preloaded?.mlMetaOut
+            preloaded?.mlMetaOut,
+            remoteSettings.recommendation_model_version
           )
         : Promise.resolve([]),
       remoteSettings.trending_products_enabled
@@ -119,10 +120,10 @@ export class CandidateGeneratorService {
       remoteSettings.personalized_recommendations_enabled
         ? this.getSellerAffinityCandidates(enrichedContext, 50)
         : Promise.resolve([]),
-      this.getCampaignCandidates(40, context.serviceableStoreIds),
+      this.getCampaignCandidates(40, context.serviceableStoreIds, context.excludeStoreIds),
       preloaded?.newArrivalCandidates
         ? Promise.resolve(preloaded.newArrivalCandidates)
-        : this.getNewArrivalCandidates(50, context.serviceableStoreIds),
+        : this.getNewArrivalCandidates(50, context.serviceableStoreIds, context.excludeStoreIds),
       remoteSettings.personalized_recommendations_enabled
         ? this.getCartAndWishlistComplementaryCandidates(enrichedContext, 40)
         : Promise.resolve([]),
@@ -150,7 +151,8 @@ export class CandidateGeneratorService {
     context: RecommendationContext,
     limit = 40,
     timeoutMs?: number,
-    mlMetaOut?: MlCallMeta
+    mlMetaOut?: MlCallMeta,
+    configuredModelVersion?: string
   ): Promise<CandidateProduct[]> {
     if (
       !context.userId ||
@@ -172,9 +174,15 @@ export class CandidateGeneratorService {
       return [];
     }
 
+    const expectedModelVersion =
+      configuredModelVersion && configuredModelVersion !== 'auto'
+        ? configuredModelVersion
+        : undefined;
+
     try {
       const detailed = await pythonBridgeService.getPythonRecommendationsDetailed(context.userId, limit, {
         timeoutMs,
+        expectedModelVersion,
       });
       if (mlMetaOut) {
         mlMetaOut.attempted = detailed.attempted;
@@ -236,6 +244,10 @@ export class CandidateGeneratorService {
     // Fetch similar candidates in parallel for top 4 viewed items
     const seedIds = recentProductIds.slice(0, 4);
     const storeIdSet = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
+    const excludedStoreIdSet =
+      context.excludeStoreIds && context.excludeStoreIds.length > 0
+        ? new Set(context.excludeStoreIds)
+        : null;
     const similarBatches = await Promise.all(
       seedIds.map((pid) => contentSimilarityService.getSimilarProducts(pid, 8).catch(() => []))
     );
@@ -243,8 +255,9 @@ export class CandidateGeneratorService {
     similarBatches.forEach((similar, seedIdx) => {
       const pid = seedIds[seedIdx];
       similar.forEach((p: any, idx: number) => {
+        const sId = p.storeId || p.store?.id;
+        if (excludedStoreIdSet && sId && excludedStoreIdSet.has(sId)) return;
         if (storeIdSet) {
-          const sId = p.storeId || p.store?.id;
           if (!sId || !storeIdSet.has(sId)) return;
         }
         candidates.push({
@@ -391,7 +404,7 @@ export class CandidateGeneratorService {
     if (favoriteCategories.length === 0) return [];
 
     const topCategoryIds = favoriteCategories.slice(0, 3).map((c) => c.categoryId);
-    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds);
+    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds, context.excludeStoreIds);
 
     const products = await prisma.product.findMany({
       where: {
@@ -432,7 +445,7 @@ export class CandidateGeneratorService {
     if (favoriteSellers.length === 0) return [];
 
     const topSellerIds = favoriteSellers.slice(0, 3).map((s) => s.sellerId);
-    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds);
+    const activeWhere = buildActiveProductWhere(context.serviceableStoreIds, context.excludeStoreIds);
 
     const products = await prisma.product.findMany({
       where: {
@@ -458,9 +471,13 @@ export class CandidateGeneratorService {
   /**
    * Candidate Channel: Active Campaigns & Flash Sales
    */
-  private async getCampaignCandidates(limit = 40, serviceableStoreIds?: string[]): Promise<CandidateProduct[]> {
+  private async getCampaignCandidates(
+    limit = 40,
+    serviceableStoreIds?: string[],
+    excludeStoreIds?: string[]
+  ): Promise<CandidateProduct[]> {
     const now = new Date();
-    const activeProductWhere = buildActiveProductWhere(serviceableStoreIds);
+    const activeProductWhere = buildActiveProductWhere(serviceableStoreIds, excludeStoreIds);
 
     const flashItems = await prisma.flashSaleItem.findMany({
       where: {
@@ -487,8 +504,12 @@ export class CandidateGeneratorService {
   /**
    * Candidate Channel: New Arrivals
    */
-  private async getNewArrivalCandidates(limit = 50, serviceableStoreIds?: string[]): Promise<CandidateProduct[]> {
-    const activeWhere = buildActiveProductWhere(serviceableStoreIds);
+  private async getNewArrivalCandidates(
+    limit = 50,
+    serviceableStoreIds?: string[],
+    excludeStoreIds?: string[]
+  ): Promise<CandidateProduct[]> {
+    const activeWhere = buildActiveProductWhere(serviceableStoreIds, excludeStoreIds);
 
     const products = await prisma.product.findMany({
       where: activeWhere,
@@ -526,6 +547,10 @@ export class CandidateGeneratorService {
     const seedIds = sourceIds.slice(0, 4);
     const cartSet = new Set(context.cartProductIds || []);
     const storeIdSet = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
+    const excludedStoreIdSet =
+      context.excludeStoreIds && context.excludeStoreIds.length > 0
+        ? new Set(context.excludeStoreIds)
+        : null;
 
     const batches = await Promise.all(
       seedIds.map((pid) => associationRulesService.getFrequentlyBoughtTogether(pid, 5).catch(() => []))
@@ -535,8 +560,9 @@ export class CandidateGeneratorService {
       const pid = seedIds[seedIdx];
       fbt.forEach((p: any, idx: number) => {
         if (cartSet.has(p.id)) return;
+        const sId = p.storeId || p.store?.id;
+        if (excludedStoreIdSet && sId && excludedStoreIdSet.has(sId)) return;
         if (storeIdSet) {
-          const sId = p.storeId || p.store?.id;
           if (!sId || !storeIdSet.has(sId)) return;
         }
         candidates.push({

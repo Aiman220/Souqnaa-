@@ -188,9 +188,11 @@ export class AssociationRulesService {
 
     const fallbacks = await prisma.product.findMany({
       where: {
-        ...activeWhere,
-        id: { not: productId },
-        OR: orFilters,
+        AND: [
+          activeWhere,
+          { id: { not: productId } },
+          { OR: orFilters },
+        ],
       },
       include: RECOMMENDATION_PRODUCT_INCLUDE,
       orderBy: [{ soldCount: 'desc' }, { rating: 'desc' }],

@@ -149,12 +149,12 @@ router.post('/merge', authenticate, async (req: Request, res: Response, next: Ne
   try {
     const { guestSessionId, cartItems = [], wishlistItems = [] } = req.body;
 
-    if (!guestSessionId) {
-      throw new AppError('معرف جلسة الزائر مطلوب لإتمام الدمج', 400);
+    if (!guestSessionId || !GuestService.isValidGuestSessionId(guestSessionId)) {
+      throw new AppError('معرف جلسة الزائر غير صالح أو محجوز', 400, 'INVALID_GUEST_SESSION');
     }
 
     const result = await GuestService.mergeSession(req.user!.userId, {
-      guestSessionId,
+      guestSessionId: String(guestSessionId).trim(),
       cartItems,
       wishlistItems,
     });
