@@ -363,6 +363,7 @@ export class OrderStateMachine {
       }
 
       // 1. Update Seller Order Status using atomic CAS guard
+      const deliveryTimestamp = targetStatusStr === 'DELIVERED' ? new Date() : undefined;
       const casUpdate = await tx.sellerOrder.updateMany({
         where: {
           id: sellerOrderId,
@@ -370,7 +371,7 @@ export class OrderStateMachine {
         },
         data: {
           status: targetStatus,
-          ...(targetStatusStr === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
+          ...(deliveryTimestamp ? { deliveredAt: deliveryTimestamp } : {}),
         },
       });
 
@@ -616,12 +617,14 @@ export class OrderStateMachine {
               },
             });
           } else {
-            // Prepaid: Use unified authoritative reserve policy (feature-flag consistent with SettlementEngine).
+            // Prepaid: Use unified authoritative reserve policy (72h post-delivery, confirmed prepaid ONLY).
             const reservePolicy = await SellerReserveService.resolveEffectiveReservePolicy(tx, sellerOrder.sellerId);
-            const reservePercentage = reservePolicy.reservePercentage;
+            const reserveEligible = SellerReserveService.isOrderEligibleForReserve(sellerOrder.order.payment);
+            const reservePercentage = reserveEligible ? reservePolicy.reservePercentage : 0;
             const holdingDays = reservePolicy.holdingDays;
+            const holdingHours = reservePolicy.holdingHours;
             const reserveAmount =
-              reservePolicy.enabled && payout.greaterThan(0) && reservePercentage > 0
+              reserveEligible && reservePolicy.enabled && payout.greaterThan(0) && reservePercentage > 0
                 ? TaxMath.multiply(payout, reservePercentage)
                 : 0;
             const liquidPayout = TaxMath.subtract(payout, reserveAmount);
@@ -643,12 +646,13 @@ export class OrderStateMachine {
                 reserveAmount,
                 reservePercentage,
                 holdingDays,
+                deliveredAt: deliveryTimestamp ?? sellerOrder.deliveredAt ?? new Date(),
               });
             }
 
             // Record credit transaction (idempotent per sellerOrderId)
             if (liquidPayout > 0) {
-              const reservePctLabel = Math.round(reservePercentage * 100);
+              const reservePctLabel = Math.round(reservePercentage * 10000) / 100;
               await tx.sellerTransaction.create({
                 data: {
                   sellerBalanceId: bal.id,
@@ -656,7 +660,7 @@ export class OrderStateMachine {
                   type: TransactionType.CREDIT,
                   referenceId: sellerOrder.id,
                   idempotencyKey: `seller-order:payout:${sellerOrder.id}`,
-                  description: `أرباح الطلب #${sellerOrder.order.orderNumber}${reserveAmount > 0 ? ` (صافي بعد حجز ${reservePctLabel}% احتياطي ${holdingDays} يوماً)` : ''}`,
+                  description: `أرباح الطلب #${sellerOrder.order.orderNumber}${reserveAmount > 0 ? ` (صافي بعد حجز ${reservePctLabel}% احتياطي ${holdingHours} ساعة)` : ''}`,
                 },
               });
             }
@@ -1374,6 +1378,7 @@ export class OrderStateMachine {
       }
 
       // 1. Update Order Status using atomic CAS guard
+      const orderDeliveryTimestamp = targetStatusStr === 'DELIVERED' ? new Date() : undefined;
       const casUpdate = await tx.order.updateMany({
         where: {
           id: orderId,
@@ -1381,7 +1386,7 @@ export class OrderStateMachine {
         },
         data: {
           status: targetStatus,
-          ...(targetStatusStr === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
+          ...(orderDeliveryTimestamp ? { deliveredAt: orderDeliveryTimestamp } : {}),
         },
       });
 
@@ -1417,7 +1422,7 @@ export class OrderStateMachine {
           where: { id: so.id },
           data: {
             status: targetStatus as any,
-            ...(targetStatusStr === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
+            ...(orderDeliveryTimestamp ? { deliveredAt: orderDeliveryTimestamp } : {}),
           },
         });
 
@@ -1553,12 +1558,14 @@ export class OrderStateMachine {
                 },
               });
             } else {
-              // Prepaid: Use unified authoritative reserve policy (feature-flag consistent with SettlementEngine).
+              // Prepaid: Use unified authoritative reserve policy (72h post-delivery, confirmed prepaid ONLY).
               const reservePolicy = await SellerReserveService.resolveEffectiveReservePolicy(tx, so.sellerId);
-              const reservePercentage = reservePolicy.reservePercentage;
+              const reserveEligible = SellerReserveService.isOrderEligibleForReserve(order.payment);
+              const reservePercentage = reserveEligible ? reservePolicy.reservePercentage : 0;
               const holdingDays = reservePolicy.holdingDays;
+              const holdingHours = reservePolicy.holdingHours;
               const reserveAmount =
-                reservePolicy.enabled && payout.greaterThan(0) && reservePercentage > 0
+                reserveEligible && reservePolicy.enabled && payout.greaterThan(0) && reservePercentage > 0
                   ? TaxMath.multiply(payout, reservePercentage)
                   : 0;
               const liquidPayout = TaxMath.subtract(payout, reserveAmount);
@@ -1580,11 +1587,12 @@ export class OrderStateMachine {
                   reserveAmount,
                   reservePercentage,
                   holdingDays,
+                  deliveredAt: orderDeliveryTimestamp ?? so.deliveredAt ?? new Date(),
                 });
               }
 
               if (liquidPayout > 0) {
-                const reservePctLabel = Math.round(reservePercentage * 100);
+                const reservePctLabel = Math.round(reservePercentage * 10000) / 100;
                 await tx.sellerTransaction.create({
                   data: {
                     sellerBalanceId: bal.id,
@@ -1592,7 +1600,7 @@ export class OrderStateMachine {
                     type: TransactionType.CREDIT,
                     referenceId: so.id,
                     idempotencyKey: `seller-order:payout:${so.id}`,
-                    description: `أرباح الطلب #${order.orderNumber}${reserveAmount > 0 ? ` (صافي بعد حجز ${reservePctLabel}% احتياطي ${holdingDays} يوماً)` : ''}`,
+                    description: `أرباح الطلب #${order.orderNumber}${reserveAmount > 0 ? ` (صافي بعد حجز ${reservePctLabel}% احتياطي ${holdingHours} ساعة)` : ''}`,
                   },
                 });
               }

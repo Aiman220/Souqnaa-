@@ -297,8 +297,7 @@ export async function applyIdempotentRecovery(
           },
         });
         if (!so || so.status !== 'DELIVERED' || so.settlementItems.length > 0) return;
-        if (!so.order?.payment?.method || so.order.payment.method === 'CASH_ON_DELIVERY') return;
-        if (!so.order.payment.paidAt || !['PAID', 'PARTIALLY_REFUNDED'].includes(so.order.payment.status)) return;
+        if (!SellerReserveService.isOrderEligibleForReserve(so.order?.payment)) return;
         if (
           (so.refundRequests || []).some((r) =>
             ['SUBMITTED', 'UNDER_SELLER_REVIEW', 'ADMIN_REVIEW', 'APPROVED', 'FUNDING_PENDING', 'REFUND_PROCESSING', 'REFUND_COMPLETED'].includes(r.status)
@@ -331,6 +330,7 @@ export async function applyIdempotentRecovery(
             reserveAmount,
             reservePercentage: policy.reservePercentage,
             holdingDays: policy.holdingDays,
+            deliveredAt: so.deliveredAt ?? new Date(),
           });
         }
 

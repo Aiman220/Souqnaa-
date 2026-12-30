@@ -51,11 +51,29 @@ async function run(): Promise<void> {
     await prisma.seller.create({ data: { id: sellerId, userId: sellerUserId, status: 'ACTIVE', commissionRate: 0.1 } });
     await prisma.store.create({ data: { id: `phase4-store-${suffix}`, sellerId, name: 'Phase 4 Test Store', slug: `phase4-${suffix}` } });
     await prisma.sellerBalance.create({ data: { id: `phase4-balance-${suffix}`, sellerId, availableBalance: 0, outstandingCommission: 1000, currency: 'YER' } });
+    const deliveredAt = new Date();
     await prisma.order.create({
-      data: { id: orderId, orderNumber: `P4-${suffix}`, userId: customerId, status: 'DELIVERED', subtotal: 10000, total: 10000, currency: 'YER' },
+      data: {
+        id: orderId,
+        orderNumber: `P4-${suffix}`,
+        userId: customerId,
+        status: 'DELIVERED',
+        subtotal: 10000,
+        total: 10000,
+        currency: 'YER',
+        deliveredAt,
+        payment: {
+          create: {
+            method: 'YEMENI_WALLET',
+            status: 'PAID',
+            amount: 10000,
+            paidAt: new Date(deliveredAt.getTime() - 3600_000),
+          },
+        },
+      },
     });
     await prisma.sellerOrder.create({
-      data: { id: sellerOrderId, orderId, sellerId, sellerOrderNumber: `P4-SO-${suffix}`, status: 'DELIVERED', subtotal: 10000, deliveryFee: 0, commissionAmount: 1000, sellerPayout: 9000 },
+      data: { id: sellerOrderId, orderId, sellerId, sellerOrderNumber: `P4-SO-${suffix}`, status: 'DELIVERED', subtotal: 10000, deliveryFee: 0, commissionAmount: 1000, sellerPayout: 9000, deliveredAt },
     });
     const debt = await prisma.sellerOutstanding.create({
       data: { sellerId, sourceType: 'REFUND_LIABILITY', sourceReference: orderId, amount: 1000, paidAmount: 0, remainingAmount: 1000, currency: 'YER', status: 'OPEN' },
@@ -101,6 +119,7 @@ async function run(): Promise<void> {
         payoutAmount: 100,
         reserveAmount: 10,
         reservePercentage: 0.1,
+        deliveredAt,
         currency: 'YER',
       }),
     ));
@@ -108,6 +127,7 @@ async function run(): Promise<void> {
     const riskProfile = await prisma.sellerRiskProfile.findUniqueOrThrow({ where: { sellerId } });
     assert(allocationAttempts.some((attempt) => attempt.status === 'fulfilled'), 'At least one simultaneous reserve allocation request completes');
     assert(allocations.length === 1 && allocations[0].amount.eq(10), 'Concurrent reserve allocation creates one source-linked allocation');
+    assert(allocations[0].holdingDays === 3 && allocations[0].releaseEligibleAt.getTime() === deliveredAt.getTime() + 72 * 60 * 60 * 1000, 'Reserve maturity is strictly deliveredAt + 72 hours (3 days)');
     assert(riskProfile.totalReservedBalance.eq(10), 'Reserved-balance snapshot increments once');
 
     const releaseAttempts = await barrierStart(5, (index) => SellerReserveService.manualAdjustReserve(adminId, {

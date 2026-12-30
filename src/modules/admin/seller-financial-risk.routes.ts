@@ -12,6 +12,11 @@ import { authenticate } from '../../middleware/auth.middleware';
 import { requireAdmin, requirePermission } from '../../middleware/rbac.middleware';
 import { SellerFinancialRiskService } from '../commission/seller-financial-risk.service';
 import { SellerReserveService } from '../commission/seller-reserve.service';
+import {
+  RESERVE_HOLDING_DAYS,
+  RESERVE_HOLDING_HOURS,
+  RESERVE_POLICY_VERSION,
+} from '../commission/seller-reserve-policy';
 import { SellerReconciliationService } from '../commission/seller-reconciliation.service';
 import { SellerCodSettlementService } from '../commission/seller-cod-settlement.service';
 import { SettlementEngine } from '../settlement/settlement.service';
@@ -106,7 +111,7 @@ router.get(
         ];
       }
 
-      const [total, sellers] = await Promise.all([
+      const [total, sellers, thresholds] = await Promise.all([
         prisma.seller.count({ where }),
         prisma.seller.findMany({
           where,
@@ -127,6 +132,7 @@ router.get(
           skip: (page - 1) * limit,
           take: limit,
         }),
+        SellerFinancialRiskService.getRiskThresholds(),
       ]);
 
       const mapped = sellers.map((s) => {
@@ -152,8 +158,10 @@ router.get(
           reservePercentage:
             s.riskProfile?.reservePercentage !== null && s.riskProfile?.reservePercentage !== undefined
               ? TaxMath.toNumber(s.riskProfile.reservePercentage, 8)
-              : 0.10,
-          reserveHoldingDays: s.riskProfile?.reserveHoldingDays ?? 30,
+              : thresholds.baseReservePercentage,
+          reserveHoldingDays: RESERVE_HOLDING_DAYS,
+          reserveHoldingHours: RESERVE_HOLDING_HOURS,
+          reservePolicyVersion: RESERVE_POLICY_VERSION,
           availableBalance,
           withdrawableBalance,
           reservedBalance,

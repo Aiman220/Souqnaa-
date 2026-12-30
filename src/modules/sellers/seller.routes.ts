@@ -3864,6 +3864,8 @@ router.get('/me/balance', async (req: Request, res: Response, next: NextFunction
       riskTier: standing.riskTier,
       reservePercentage: standing.reservePercentage,
       reserveHoldingDays: standing.reserveHoldingDays,
+      reserveHoldingHours: standing.reserveHoldingHours,
+      reservePolicyVersion: standing.reservePolicyVersion,
       amountNeededToUnblock: standing.amountNeededToUnblock,
       thresholds: standing.thresholds,
       currency: standing.currency,
@@ -3917,7 +3919,21 @@ router.get('/me/finance/reserves', async (req: Request, res: Response, next: Nex
     ]);
 
     ResponseUtil.success(res, {
-      items: reserves,
+      items: reserves.map((ra: any) => {
+        let metaHoldingHours: number | null = null;
+        if (ra.metadata) {
+          try {
+            const parsed = JSON.parse(ra.metadata);
+            if (typeof parsed?.holdingHours === 'number' && Number.isFinite(parsed.holdingHours)) {
+              metaHoldingHours = parsed.holdingHours;
+            }
+          } catch (_) {}
+        }
+        return {
+          ...ra,
+          holdingHours: metaHoldingHours ?? ra.holdingDays * 24,
+        };
+      }),
       total,
       page,
       limit,
