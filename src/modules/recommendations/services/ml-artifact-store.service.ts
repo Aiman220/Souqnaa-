@@ -29,6 +29,13 @@ import { config } from '../../../config';
 const VERSION_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/i;
 const PRIVATE_PREFIX = 'private/ml-models';
+const CONNECTIVITY_PROBE_PREFIX = 'private/ml-connectivity-probes';
+const MAX_PROBE_BYTES = 16 * 1024; // 16 KB hard cap for temporary probe objects
+const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
+const DIAGNOSTIC_ALLOWED_BUCKETS: Readonly<Record<'production' | 'staging', string>> = {
+  production: 'souqnaa-ml-production',
+  staging: 'souqnaa-ml-staging',
+};
 const MAX_MODEL_BYTES = 50 * 1024 * 1024; // 50 MB hard cap
 const MAX_JSON_BYTES = 2 * 1024 * 1024;   // 2 MB hard cap
 const MANIFEST_SCHEMA_VERSION = '2.0';
@@ -98,10 +105,87 @@ async function streamToBuffer(stream: NodeJS.ReadableStream, maxBytes: number): 
 }
 
 export interface ObjectStoreAdapter {
-  putObject(key: string, body: Buffer, contentType: string, cacheControl: string): Promise<void>;
-  getObject(key: string, maxBytes: number): Promise<Buffer>;
-  headObject(key: string): Promise<{ exists: boolean; contentLength?: number }>;
-  deleteObject(key: string): Promise<void>;
+  putObject(key: string, body: Buffer, contentType: string, cacheControl: string, timeoutMs?: number): Promise<void>;
+  getObject(key: string, maxBytes: number, timeoutMs?: number): Promise<Buffer>;
+  headObject(key: string, timeoutMs?: number): Promise<{ exists: boolean; contentLength?: number }>;
+  headObjectStrict?(
+    key: string,
+    timeoutMs?: number
+  ): Promise<{ exists: boolean; notFound: boolean; httpStatusCode: number | null; error?: string }>;
+  deleteObject(key: string, timeoutMs?: number): Promise<void>;
+}
+
+export interface R2ConnectivityDiagnosticResult {
+  status: 'PASS' | 'FAIL';
+  ok: boolean;
+  checkedAt: string;
+  durationMs: number;
+  probeKey: string | null;
+  configuration: {
+    ok: boolean;
+    environment: MlEnvironment;
+    isProduction: boolean;
+    isStaging: boolean;
+    strictIsolation: boolean;
+    durableStoreConfigured: boolean;
+    provider: string | null;
+    endpointHost: string | null;
+    bucket: string | null;
+    expectedBucket: string | null;
+    region: string | null;
+    credentialsPresent: boolean;
+    errors: string[];
+  };
+  upload: {
+    attempted: boolean;
+    ok: boolean;
+    sizeBytes: number;
+    expectedSha256: string | null;
+    error: string | null;
+  };
+  download: {
+    attempted: boolean;
+    ok: boolean;
+    sizeBytes: number | null;
+    sizeMatched: boolean;
+    error: string | null;
+  };
+  checksum: {
+    verified: boolean;
+    actualSha256: string | null;
+    error: string | null;
+  };
+  deletion: {
+    attempted: boolean;
+    ok: boolean;
+    verifiedGone: boolean;
+    headStatusCode: number | null;
+    error: string | null;
+  };
+  failureReason: string | null;
+}
+
+function redactEndpointOrigin(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeDiagnosticError(err: any, secrets: string[]): string {
+  let msg = err?.name ? `${String(err.name)}: ${String(err?.message || 'error')}` : String(err?.message || err || 'error');
+  for (const s of secrets) {
+    if (s && s.length >= 4) {
+      msg = msg.split(s).join('[REDACTED]');
+    }
+  }
+  const code = err?.$metadata?.httpStatusCode;
+  if (typeof code === 'number' && !msg.includes(String(code))) {
+    msg = `[HTTP ${code}] ${msg}`;
+  }
+  return msg.slice(0, 200);
 }
 
 export class MlArtifactStoreService {
@@ -242,32 +326,63 @@ export class MlArtifactStoreService {
     }
     const client = this.s3Client;
     const bucket = cfg.bucket;
+    const sendWithTimeout = async <T>(command: any, timeoutMs?: number): Promise<T> => {
+      if (!timeoutMs || timeoutMs <= 0) {
+        return (await client.send(command)) as T;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return (await client.send(command, { abortSignal: controller.signal })) as T;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     return {
-      async putObject(key, body, contentType, cacheControl) {
-        await client.send(
+      async putObject(key, body, contentType, cacheControl, timeoutMs) {
+        await sendWithTimeout(
           new PutObjectCommand({
             Bucket: bucket,
             Key: key,
             Body: body,
             ContentType: contentType,
             CacheControl: cacheControl,
-          })
+          }),
+          timeoutMs
         );
       },
-      async getObject(key, maxBytes) {
-        const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+      async getObject(key, maxBytes, timeoutMs) {
+        const res = await sendWithTimeout<any>(new GetObjectCommand({ Bucket: bucket, Key: key }), timeoutMs);
         return streamToBuffer(res.Body as unknown as NodeJS.ReadableStream, maxBytes);
       },
-      async headObject(key) {
+      async headObject(key, timeoutMs) {
         try {
-          const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+          const head = await sendWithTimeout<any>(new HeadObjectCommand({ Bucket: bucket, Key: key }), timeoutMs);
           return { exists: true, contentLength: head.ContentLength };
         } catch {
           return { exists: false };
         }
       },
-      async deleteObject(key) {
-        await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+      async headObjectStrict(key, timeoutMs) {
+        try {
+          await sendWithTimeout(new HeadObjectCommand({ Bucket: bucket, Key: key }), timeoutMs);
+          return { exists: true, notFound: false, httpStatusCode: 200 };
+        } catch (err: any) {
+          const status = typeof err?.$metadata?.httpStatusCode === 'number' ? err.$metadata.httpStatusCode : null;
+          const name = String(err?.name || '');
+          if (status === 404 || name === 'NotFound' || name === 'NoSuchKey') {
+            return { exists: false, notFound: true, httpStatusCode: status ?? 404 };
+          }
+          return {
+            exists: false,
+            notFound: false,
+            httpStatusCode: status,
+            error: sanitizeDiagnosticError(err, [cfg.accessKeyId, cfg.secretAccessKey]),
+          };
+        }
+      },
+      async deleteObject(key, timeoutMs) {
+        await sendWithTimeout(new DeleteObjectCommand({ Bucket: bucket, Key: key }), timeoutMs);
       },
     };
   }
@@ -652,6 +767,253 @@ export class MlArtifactStoreService {
 
     const syncRes = await this.syncToLocalDir(safeVersion, targetDir, expectedSha256);
     return { ...syncRes, modelVersion: safeVersion };
+  }
+
+  /**
+   * TEMPORARY PRODUCTION/STAGING-SAFE R2 CONNECTIVITY DIAGNOSTIC.
+   *
+   * Strictly verifies:
+   *  - Explicit `staging` or `production` environment + explicit `REC_ML_STRICT_STORAGE_ISOLATION=true`
+   *    + exact environment-dedicated bucket match (`souqnaa-ml-staging` or `souqnaa-ml-production`).
+   *  - PutObject -> GetObject -> SHA-256 verification under `private/ml-connectivity-probes/`.
+   *  - Guaranteed DeleteObject cleanup (only its own unique key) + strict HeadObject 404 check.
+   * Never lists buckets/objects, never touches `private/ml-models/`, never writes to PostgreSQL,
+   * and never returns or logs credentials.
+   */
+  async runConnectivityDiagnostic(options?: { timeoutMs?: number }): Promise<R2ConnectivityDiagnosticResult> {
+    const startedAt = Date.now();
+    const timeoutMs = Math.max(500, Math.min(20_000, Math.floor(options?.timeoutMs || DEFAULT_PROBE_TIMEOUT_MS)));
+
+    const explicitEnv = (process.env.REC_ML_ENVIRONMENT || process.env.APP_ENV || '').trim().toLowerCase();
+    const env = this.getEnvironmentName();
+    const strictFlagExplicit = process.env.REC_ML_STRICT_STORAGE_ISOLATION === 'true';
+    const strict = strictFlagExplicit && this.isStrictStagingIsolation();
+    const rawProvider = (process.env.REC_ML_STORAGE_PROVIDER || '').trim().toLowerCase();
+    const rawEndpoint = (process.env.REC_ML_S3_ENDPOINT || '').trim();
+    const rawBucket = (process.env.REC_ML_S3_BUCKET || '').trim();
+    const rawRegion = (process.env.REC_ML_S3_REGION || 'auto').trim();
+    const rawAccessKey = (process.env.REC_ML_S3_ACCESS_KEY_ID || '').trim();
+    const rawSecretKey = (process.env.REC_ML_S3_SECRET_ACCESS_KEY || '').trim();
+    const secrets = [rawAccessKey, rawSecretKey];
+
+    const expectedBucket =
+      env === 'production' || env === 'staging' ? DIAGNOSTIC_ALLOWED_BUCKETS[env] : null;
+
+    const configErrors: string[] = [];
+    if (explicitEnv !== 'production' && explicitEnv !== 'staging') {
+      configErrors.push(`unsupported_diagnostic_environment:${explicitEnv || env}`);
+    } else if (env !== explicitEnv) {
+      configErrors.push(`environment_mismatch:${env}!=${explicitEnv}`);
+    }
+    if (!strictFlagExplicit) {
+      configErrors.push('strict_storage_isolation_disabled');
+    }
+    if (rawProvider !== 's3' && rawProvider !== 'r2') {
+      configErrors.push('invalid_or_missing_REC_ML_STORAGE_PROVIDER');
+    }
+    const endpointHost = rawEndpoint ? redactEndpointOrigin(rawEndpoint) : null;
+    if (!rawEndpoint || !rawEndpoint.startsWith('https://') || !endpointHost) {
+      configErrors.push('invalid_or_missing_REC_ML_S3_ENDPOINT');
+    }
+    if (!rawBucket) {
+      configErrors.push('missing_REC_ML_S3_BUCKET');
+    } else if (expectedBucket && rawBucket !== expectedBucket) {
+      configErrors.push(
+        this.isBucketAllowedForEnvironment(rawBucket, env, true)
+          ? 'unexpected_bucket_for_environment'
+          : 'disallowed_bucket_for_environment'
+      );
+    } else if (!this.isBucketAllowedForEnvironment(rawBucket, env, true)) {
+      configErrors.push('disallowed_bucket_for_environment');
+    }
+    const credentialsPresent = Boolean(rawAccessKey && rawSecretKey);
+    if (!credentialsPresent) {
+      configErrors.push('missing_r2_credentials');
+    }
+    const durableConfigured = this.isDurableStoreConfigured();
+    if (!durableConfigured) {
+      configErrors.push('durable_store_not_configured');
+    }
+
+    const baseResult: R2ConnectivityDiagnosticResult = {
+      status: 'FAIL',
+      ok: false,
+      checkedAt: new Date(startedAt).toISOString(),
+      durationMs: 0,
+      probeKey: null,
+      configuration: {
+        ok: configErrors.length === 0,
+        environment: env,
+        isProduction: env === 'production',
+        isStaging: env === 'staging',
+        strictIsolation: strict,
+        durableStoreConfigured: durableConfigured,
+        provider: rawProvider || null,
+        endpointHost,
+        bucket: rawBucket || null,
+        expectedBucket,
+        region: rawRegion || null,
+        credentialsPresent,
+        errors: configErrors,
+      },
+      upload: { attempted: false, ok: false, sizeBytes: 0, expectedSha256: null, error: null },
+      download: { attempted: false, ok: false, sizeBytes: null, sizeMatched: false, error: null },
+      checksum: { verified: false, actualSha256: null, error: null },
+      deletion: { attempted: false, ok: false, verifiedGone: false, headStatusCode: null, error: null },
+      failureReason: null,
+    };
+
+    if (configErrors.length > 0) {
+      baseResult.failureReason = 'invalid_configuration';
+      baseResult.durationMs = Date.now() - startedAt;
+      return baseResult;
+    }
+
+    const nonce = crypto.randomUUID();
+    const stamp = new Date(startedAt).toISOString().replace(/[:.]/g, '-');
+    const probeKey = `${CONNECTIVITY_PROBE_PREFIX}/probe-${stamp}-${nonce}.json`;
+    baseResult.probeKey = probeKey;
+
+    const payloadBuf = Buffer.from(
+      JSON.stringify({
+        purpose: 'souqnaa_ml_r2_connectivity_diagnostic',
+        nonce,
+        createdAt: new Date(startedAt).toISOString(),
+      }),
+      'utf8'
+    );
+    const expectedSha = sha256Hex(payloadBuf);
+    baseResult.upload.sizeBytes = payloadBuf.length;
+    baseResult.upload.expectedSha256 = expectedSha;
+
+    const withAdapterTimeout = <T>(promise: Promise<T>): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`TimeoutError: operation exceeded ${timeoutMs}ms`)), timeoutMs);
+        promise.then(
+          (v) => {
+            clearTimeout(timer);
+            resolve(v);
+          },
+          (e) => {
+            clearTimeout(timer);
+            reject(e);
+          }
+        );
+      });
+
+    let adapter: ObjectStoreAdapter;
+    try {
+      adapter = this.getAdapter();
+    } catch (err: any) {
+      baseResult.failureReason = 'adapter_init_failed';
+      baseResult.configuration.ok = false;
+      baseResult.configuration.errors.push(sanitizeDiagnosticError(err, secrets));
+      baseResult.durationMs = Date.now() - startedAt;
+      return baseResult;
+    }
+
+    try {
+      // 1. PUT uniquely named temporary probe object
+      baseResult.upload.attempted = true;
+      await withAdapterTimeout(
+        adapter.putObject(probeKey, payloadBuf, 'application/json', 'private, no-store', timeoutMs)
+      );
+      baseResult.upload.ok = true;
+
+      // 2. GET back and verify exact byte length + constant-time SHA-256 checksum
+      baseResult.download.attempted = true;
+      const downloadedBuf = await withAdapterTimeout(adapter.getObject(probeKey, MAX_PROBE_BYTES, timeoutMs));
+      baseResult.download.ok = true;
+      baseResult.download.sizeBytes = downloadedBuf.length;
+      baseResult.download.sizeMatched = downloadedBuf.length === payloadBuf.length;
+
+      const actualSha = sha256Hex(downloadedBuf);
+      baseResult.checksum.actualSha256 = actualSha;
+      if (!baseResult.download.sizeMatched) {
+        baseResult.checksum.verified = false;
+        baseResult.checksum.error = 'size_mismatch';
+        baseResult.failureReason = 'checksum_mismatch';
+      } else if (!timingSafeHexEqual(actualSha, expectedSha)) {
+        baseResult.checksum.verified = false;
+        baseResult.checksum.error = 'sha256_mismatch';
+        baseResult.failureReason = 'checksum_mismatch';
+      } else {
+        baseResult.checksum.verified = true;
+      }
+    } catch (err: any) {
+      const safeErr = sanitizeDiagnosticError(err, secrets);
+      if (!baseResult.upload.ok) {
+        baseResult.upload.error = safeErr;
+        baseResult.failureReason = 'upload_failed';
+      } else if (!baseResult.download.ok) {
+        baseResult.download.error = safeErr;
+        baseResult.failureReason = 'download_failed';
+      } else {
+        baseResult.checksum.error = safeErr;
+        baseResult.failureReason = 'checksum_verification_failed';
+      }
+    } finally {
+      // 3. Always attempt cleanup of ONLY this probe's unique temporary key after any upload attempt
+      if (baseResult.upload.attempted) {
+        baseResult.deletion.attempted = true;
+        try {
+          await withAdapterTimeout(adapter.deleteObject(probeKey, timeoutMs));
+          baseResult.deletion.ok = true;
+        } catch (delErr: any) {
+          baseResult.deletion.error = sanitizeDiagnosticError(delErr, secrets);
+          if (!baseResult.failureReason) {
+            baseResult.failureReason = 'deletion_failed';
+          }
+        }
+
+        // 4. Confirm the temporary object no longer exists
+        if (baseResult.deletion.ok) {
+          try {
+            if (typeof adapter.headObjectStrict === 'function') {
+              const head = await withAdapterTimeout(adapter.headObjectStrict(probeKey, timeoutMs));
+              baseResult.deletion.headStatusCode = head.httpStatusCode;
+              if (head.notFound) {
+                baseResult.deletion.verifiedGone = true;
+              } else if (head.exists) {
+                baseResult.deletion.verifiedGone = false;
+                baseResult.deletion.error = 'probe_object_still_exists_after_delete';
+                if (!baseResult.failureReason) baseResult.failureReason = 'deletion_verification_failed';
+              } else {
+                baseResult.deletion.verifiedGone = false;
+                baseResult.deletion.error = head.error || 'head_verification_error';
+                if (!baseResult.failureReason) baseResult.failureReason = 'deletion_verification_failed';
+              }
+            } else {
+              const head = await withAdapterTimeout(adapter.headObject(probeKey, timeoutMs));
+              baseResult.deletion.verifiedGone = !head.exists;
+              if (head.exists) {
+                baseResult.deletion.error = 'probe_object_still_exists_after_delete';
+                if (!baseResult.failureReason) baseResult.failureReason = 'deletion_verification_failed';
+              }
+            }
+          } catch (headErr: any) {
+            baseResult.deletion.verifiedGone = false;
+            baseResult.deletion.error = sanitizeDiagnosticError(headErr, secrets);
+            if (!baseResult.failureReason) baseResult.failureReason = 'deletion_verification_failed';
+          }
+        }
+      }
+    }
+
+    const allPassed = Boolean(
+      baseResult.configuration.ok &&
+        baseResult.upload.ok &&
+        baseResult.download.ok &&
+        baseResult.download.sizeMatched &&
+        baseResult.checksum.verified &&
+        baseResult.deletion.ok &&
+        baseResult.deletion.verifiedGone &&
+        !baseResult.failureReason
+    );
+    baseResult.ok = allPassed;
+    baseResult.status = allPassed ? 'PASS' : 'FAIL';
+    baseResult.durationMs = Date.now() - startedAt;
+    return baseResult;
   }
 }
 

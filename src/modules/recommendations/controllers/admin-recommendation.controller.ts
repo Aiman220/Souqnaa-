@@ -4,6 +4,11 @@ import { recommendationConfigManager } from '../config/recommendation.config';
 import { modelRegistryService } from '../services/model-registry.service';
 import { RecommendationJobs } from '../jobs/recommendation.jobs';
 import { recommendationMonitoringService } from '../services/recommendation-monitoring.service';
+import { mlArtifactStoreService } from '../services/ml-artifact-store.service';
+
+const R2_DIAGNOSTIC_COOLDOWN_MS = 10_000;
+let r2DiagnosticInFlight = false;
+let r2DiagnosticLastRunAt = 0;
 
 export class AdminRecommendationController {
   /**
@@ -235,6 +240,51 @@ export class AdminRecommendationController {
     } catch (err: any) {
       console.error('[AdminRecommendationController] getMonitoringAlerts error:', err);
       res.status(500).json({ success: false, message: 'Failed to load monitoring alerts' });
+    }
+  }
+
+  /**
+   * POST /admin/recommendations/diagnostics/r2-connectivity
+   * TEMPORARY authenticated ADMIN-only Cloudflare R2 connectivity diagnostic.
+   * Performs PutObject -> GetObject -> SHA-256 -> DeleteObject -> HeadObject check
+   * strictly under `private/ml-connectivity-probes/`. Zero DB writes, zero ML side effects.
+   */
+  async testR2Connectivity(req: Request, res: Response): Promise<void> {
+    res.setHeader('Cache-Control', 'no-store, private');
+    const now = Date.now();
+    if (r2DiagnosticInFlight || (r2DiagnosticLastRunAt > 0 && now - r2DiagnosticLastRunAt < R2_DIAGNOSTIC_COOLDOWN_MS)) {
+      res.status(429).json({
+        success: false,
+        message: 'R2 connectivity diagnostic is rate-limited or already running. Please retry shortly.',
+      });
+      return;
+    }
+
+    r2DiagnosticInFlight = true;
+    r2DiagnosticLastRunAt = now;
+    try {
+      const result = await mlArtifactStoreService.runConnectivityDiagnostic({ timeoutMs: 10_000 });
+      console.info(
+        `[AdminRecommendationController] R2 connectivity diagnostic: status=${result.status} bucket=${result.configuration.bucket || 'none'} reason=${result.failureReason || 'none'} durationMs=${result.durationMs}`
+      );
+      if (result.ok) {
+        res.status(200).json({ success: true, data: result });
+        return;
+      }
+      const httpStatus = result.configuration.ok ? 502 : 503;
+      res.status(httpStatus).json({
+        success: false,
+        message: `R2 connectivity diagnostic failed (${result.failureReason || 'unknown'})`,
+        data: result,
+      });
+    } catch {
+      console.error('[AdminRecommendationController] R2 connectivity diagnostic encountered an unexpected error');
+      res.status(500).json({
+        success: false,
+        message: 'R2 connectivity diagnostic failed unexpectedly',
+      });
+    } finally {
+      r2DiagnosticInFlight = false;
     }
   }
 }

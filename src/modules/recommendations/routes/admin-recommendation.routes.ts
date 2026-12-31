@@ -51,3 +51,9 @@ adminRecommendationRoutes.get('/monitoring/business', (req, res) =>
 adminRecommendationRoutes.get('/monitoring/alerts', (req, res) =>
   adminRecommendationController.getMonitoringAlerts(req, res)
 );
+
+// ── TEMPORARY Admin-Only Cloudflare R2 Connectivity Diagnostic ──
+// Remove after verifying production `souqnaa-ml-production` connectivity.
+adminRecommendationRoutes.post('/diagnostics/r2-connectivity', (req, res) =>
+  adminRecommendationController.testR2Connectivity(req, res)
+);
