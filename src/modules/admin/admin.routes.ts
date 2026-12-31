@@ -2138,55 +2138,87 @@ router.delete('/brands/:id', async (req: Request, res: Response, next: NextFunct
 // ==============================================================================
 router.get('/orders', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 20;
-    const status = req.query.status as OrderStatus;
-    const paymentStatus = req.query.paymentStatus as string;
+    const rawPage = parseInt(req.query.page as string, 10);
+    const rawLimit = parseInt(req.query.limit as string, 10);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+    const rawStatus = (req.query.status as string | undefined)?.trim().toUpperCase();
+    const rawPaymentStatus = (req.query.paymentStatus as string | undefined)?.trim().toUpperCase();
     const search = (req.query.search as string) || '';
     const startDate = req.query.startDate as string;
     const endDate = req.query.endDate as string;
 
-    const paymentMethod = req.query.paymentMethod as string;
+    const paymentMethod = (req.query.paymentMethod as string | undefined)?.trim();
     const hasWalletProof = req.query.hasWalletProof === 'true';
 
     const where: any = {};
-    if (status) where.status = status;
-    if (paymentStatus) {
-      where.payment = { ...(where.payment || {}), status: paymentStatus };
+    if (rawStatus && rawStatus !== 'ALL' && (Object.values(OrderStatus) as string[]).includes(rawStatus)) {
+      where.status = rawStatus as OrderStatus;
     }
-    if (paymentMethod) {
+    if (rawPaymentStatus && rawPaymentStatus !== 'ALL' && (Object.values(PaymentStatus) as string[]).includes(rawPaymentStatus)) {
+      where.payment = { ...(where.payment || {}), status: rawPaymentStatus as PaymentStatus };
+    }
+    if (paymentMethod && paymentMethod.toUpperCase() !== 'ALL') {
       where.payment = { ...(where.payment || {}), method: paymentMethod as any };
     }
     if (hasWalletProof) {
       where.payment = { ...(where.payment || {}), walletTransactionRef: { not: null } };
     }
     if (startDate || endDate) {
-      where.createdAt = {};
-      if (startDate) where.createdAt.gte = new Date(startDate);
+      const dateFilter: any = {};
+      if (startDate) {
+        const start = new Date(startDate);
+        if (!Number.isNaN(start.getTime())) dateFilter.gte = start;
+      }
       if (endDate) {
         const end = new Date(endDate);
-        end.setHours(23, 59, 59, 999);
-        where.createdAt.lte = end;
+        if (!Number.isNaN(end.getTime())) {
+          end.setHours(23, 59, 59, 999);
+          dateFilter.lte = end;
+        }
+      }
+      if (Object.keys(dateFilter).length > 0) {
+        where.createdAt = dateFilter;
       }
     }
-    if (search) {
-      const cleanSearch = search.trim();
-      const numMatch = cleanSearch.match(/\d+/);
-      const seqSearch = numMatch ? parseInt(numMatch[0], 10) : undefined;
+    const cleanSearch = search.trim();
+    if (cleanSearch) {
+      const withoutHash = cleanSearch.replace(/^#+/, '').trim();
+      const orderToken = withoutHash || cleanSearch;
+      const phoneToken = cleanSearch.replace(/[\s()-]/g, '');
+      const trailingNumMatch = orderToken.match(/(\d+)(?!.*\d)/);
+      const parsedSeq = trailingNumMatch ? parseInt(trailingNumMatch[1], 10) : NaN;
+      const seqSearch =
+        Number.isSafeInteger(parsedSeq) && parsedSeq > 0 && parsedSeq <= 2147483647
+          ? parsedSeq
+          : undefined;
 
       const orConditions: any[] = [
         { id: cleanSearch },
-        { orderNumber: { contains: cleanSearch, mode: 'insensitive' } },
-        { displayOrderNumber: { contains: cleanSearch, mode: 'insensitive' } },
-        { sellerOrders: { some: { sellerOrderNumber: { contains: cleanSearch, mode: 'insensitive' } } } },
+        { orderNumber: { contains: orderToken, mode: 'insensitive' } },
+        { displayOrderNumber: { contains: orderToken, mode: 'insensitive' } },
+        { sellerOrders: { some: { sellerOrderNumber: { contains: orderToken, mode: 'insensitive' } } } },
         { sellerOrders: { some: { sellerId: cleanSearch } } },
         { sellerOrders: { some: { seller: { stores: { some: { name: { contains: cleanSearch, mode: 'insensitive' } } } } } } },
-        { user: { phone: { contains: cleanSearch } } },
+        { user: { phone: { contains: phoneToken || cleanSearch } } },
         { user: { firstName: { contains: cleanSearch, mode: 'insensitive' } } },
         { user: { lastName: { contains: cleanSearch, mode: 'insensitive' } } },
         { user: { email: { contains: cleanSearch, mode: 'insensitive' } } },
       ];
-      if (seqSearch && !isNaN(seqSearch)) {
+      const nameParts = cleanSearch.split(/\s+/).filter(Boolean);
+      if (nameParts.length >= 2) {
+        orConditions.push({
+          user: {
+            AND: nameParts.map((part) => ({
+              OR: [
+                { firstName: { contains: part, mode: 'insensitive' } },
+                { lastName: { contains: part, mode: 'insensitive' } },
+              ],
+            })),
+          },
+        });
+      }
+      if (seqSearch !== undefined) {
         orConditions.push({ orderSequence: seqSearch });
       }
       where.OR = orConditions;
@@ -2391,9 +2423,11 @@ router.patch('/orders/:id/status', async (req: Request, res: Response, next: Nex
 // Lists all orders paid via Yemeni digital wallets or with external transfer references
 const handleGetWalletTransfers = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 20;
-    const status = req.query.status as string; // 'ALL', 'PENDING', 'PAID', 'FAILED'
+    const rawPage = parseInt(req.query.page as string, 10);
+    const rawLimit = parseInt(req.query.limit as string, 10);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+    const status = (req.query.status as string | undefined)?.trim().toUpperCase(); // 'ALL', 'PENDING', 'PAID', 'FAILED'
     const provider = (req.query.provider as string)?.trim().toUpperCase();
     const search = (req.query.search as string)?.trim();
 
@@ -2405,7 +2439,7 @@ const handleGetWalletTransfers = async (req: Request, res: Response, next: NextF
       ],
     };
 
-    if (status && status !== 'ALL') {
+    if (status && status !== 'ALL' && (Object.values(PaymentStatus) as string[]).includes(status)) {
       where.status = status as PaymentStatus;
     }
 
@@ -2414,20 +2448,38 @@ const handleGetWalletTransfers = async (req: Request, res: Response, next: NextF
     }
 
     if (search) {
+      const withoutHash = search.replace(/^#+/, '').trim();
+      const orderToken = withoutHash || search;
+      const phoneToken = search.replace(/[\s()-]/g, '');
+      const nameParts = search.split(/\s+/).filter(Boolean);
+      const orderOr: any[] = [
+        { orderNumber: { contains: orderToken, mode: 'insensitive' } },
+        { displayOrderNumber: { contains: orderToken, mode: 'insensitive' } },
+        { user: { firstName: { contains: search, mode: 'insensitive' } } },
+        { user: { lastName: { contains: search, mode: 'insensitive' } } },
+        { user: { phone: { contains: phoneToken || search } } },
+      ];
+      if (nameParts.length >= 2) {
+        orderOr.push({
+          user: {
+            AND: nameParts.map((part) => ({
+              OR: [
+                { firstName: { contains: part, mode: 'insensitive' } },
+                { lastName: { contains: part, mode: 'insensitive' } },
+              ],
+            })),
+          },
+        });
+      }
       where.AND = [
         {
           OR: [
             { walletTransactionRef: { contains: search, mode: 'insensitive' } },
-            { walletSenderNumber: { contains: search } },
+            { walletSenderNumber: { contains: phoneToken || search } },
             { walletProvider: { contains: search, mode: 'insensitive' } },
             {
               order: {
-                OR: [
-                  { orderNumber: { contains: search, mode: 'insensitive' } },
-                  { user: { firstName: { contains: search, mode: 'insensitive' } } },
-                  { user: { lastName: { contains: search, mode: 'insensitive' } } },
-                  { user: { phone: { contains: search } } },
-                ],
+                OR: orderOr,
               },
             },
           ],
