@@ -404,8 +404,15 @@ def _run_background_retrain():
         training_state["lastStatus"] = result.get("status", "UNKNOWN")
         training_state["lastPromoted"] = bool(result.get("promoted", False))
         training_state["lastCandidateVersion"] = candidate_version
-        _maybe_fetch_durable_artifact_via_cli()
-        load_active_model(preserve_last_good=True)
+        if result.get("promoted"):
+            _maybe_fetch_durable_artifact_via_cli()
+            load_active_model(preserve_last_good=True)
+        else:
+            print(
+                f"[FastAPI] Candidate '{candidate_version}' was not promoted "
+                f"(status={training_state['lastStatus']}, reason={result.get('gateReason')}); "
+                "skipping model reload."
+            )
     except Exception as e:
         training_state["lastRunAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         training_state["lastStatus"] = f"ERROR: {str(e)[:120]}"

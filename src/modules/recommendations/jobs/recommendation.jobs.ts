@@ -2,6 +2,7 @@ import { QueueService } from '../../../services/jobs/queue.service';
 import { featureStoreService } from '../services/feature-store.service';
 import { associationRulesService } from '../services/association-rules.service';
 import { pythonBridgeService } from '../services/python-bridge.service';
+import { mlArtifactStoreService } from '../services/ml-artifact-store.service';
 import { prisma } from '../../../database/prisma';
 
 export class RecommendationJobs {
@@ -112,6 +113,29 @@ export class RecommendationJobs {
     }, 30_000);
     bootFbtTimer.unref?.();
     this.timers.push(bootFbtTimer);
+
+    // 3. Automatic gated ML training readiness check (fires once durable R2 storage
+    // is configured and real user/event thresholds are met — zero manual step needed at 200 users).
+    const checkHours = Math.max(1, Number(process.env.REC_ML_AUTO_TRAIN_CHECK_HOURS || '6') || 6);
+    const bootMlCheckTimer = setTimeout(async () => {
+      try {
+        await RecommendationJobs.maybeTriggerAutoTraining();
+      } catch (e) {
+        console.warn('[RecommendationJobs] Initial ML readiness check error:', e);
+      }
+    }, 90_000);
+    bootMlCheckTimer.unref?.();
+    this.timers.push(bootMlCheckTimer);
+
+    this.timers.push(
+      setInterval(async () => {
+        try {
+          await RecommendationJobs.maybeTriggerAutoTraining();
+        } catch (err) {
+          console.error('[RecommendationJobs] ML auto-train check error:', err);
+        }
+      }, checkHours * 60 * 60 * 1000)
+    );
   }
 
   static stop(): void {
@@ -140,6 +164,71 @@ export class RecommendationJobs {
       }
     }
     console.log(`[RecommendationJobs] Synced features for ${products.length} products.`);
+  }
+
+  /**
+   * Automatically triggers gated Python ML training once:
+   *  1. REC_ML_ENABLED=true and durable private R2/S3 storage is configured.
+   *  2. Real RecommendationEvent counts meet minimum eval user & interaction thresholds.
+   *  3. No active production model exists yet, or the active model is older than REC_ML_RETRAIN_INTERVAL_HOURS (default 24h).
+   * Safe across multiple instances via PostgreSQL scheduler lease.
+   */
+  static async maybeTriggerAutoTraining(): Promise<{ triggered: boolean; reason: string }> {
+    if (process.env.REC_ML_AUTO_TRAIN_ON_READY === 'false') {
+      return { triggered: false, reason: 'auto_train_disabled' };
+    }
+    if (!pythonBridgeService.isEnabled()) {
+      return { triggered: false, reason: 'ml_disabled' };
+    }
+    if (!mlArtifactStoreService.isDurableStoreConfigured()) {
+      return { triggered: false, reason: 'durable_store_not_configured' };
+    }
+
+    const minUsers = Math.max(1, parseInt(process.env.REC_EVAL_MIN_USERS || '50', 10) || 50);
+    const minEvents = Math.max(1, parseInt(process.env.REC_EVAL_MIN_TEST_PAIRS || '200', 10) || 200);
+    const retrainIntervalHours = Math.max(1, Number(process.env.REC_ML_RETRAIN_INTERVAL_HOURS || '24') || 24);
+
+    const [activeModel, userGroups, totalProductEvents] = await Promise.all([
+      prisma.recommendationModel.findFirst({
+        where: { isProduction: true, status: 'ACTIVE' },
+        orderBy: { trainedAt: 'desc' },
+        select: { modelVersion: true, trainedAt: true },
+      }),
+      prisma.recommendationEvent.groupBy({
+        by: ['userId'],
+        where: { userId: { not: null }, productId: { not: null } },
+      }),
+      prisma.recommendationEvent.count({
+        where: { userId: { not: null }, productId: { not: null } },
+      }),
+    ]);
+
+    const distinctUsers = userGroups.length;
+    if (distinctUsers < minUsers || totalProductEvents < minEvents) {
+      return {
+        triggered: false,
+        reason: `below_threshold:users=${distinctUsers}/${minUsers},events=${totalProductEvents}/${minEvents}`,
+      };
+    }
+
+    if (activeModel?.trainedAt) {
+      const ageMs = Date.now() - new Date(activeModel.trainedAt).getTime();
+      if (ageMs < retrainIntervalHours * 3600 * 1000) {
+        return { triggered: false, reason: 'active_model_fresh' };
+      }
+    }
+
+    const leaseTtlSec = Math.max(3600, Math.floor((retrainIntervalHours / 4) * 3600));
+    const lease = await QueueService.acquireSchedulerLease('rec:ml-auto-train', leaseTtlSec);
+    if (!lease.acquired) {
+      return { triggered: false, reason: 'lease_held' };
+    }
+
+    const ok = await pythonBridgeService.runOfflineTrainingScript('train_and_promote.py');
+    console.log(
+      `[RecommendationJobs] Auto-train readiness met (users=${distinctUsers}, events=${totalProductEvents}); triggered=${ok}`
+    );
+    return { triggered: ok, reason: ok ? 'triggered' : 'trigger_failed' };
   }
 
   /**

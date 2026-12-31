@@ -68,6 +68,7 @@ function parseJsonSafe(raw: unknown): Record<string, any> | null {
 export interface ModelInfoInput {
   localMeta: Record<string, any> | null;
   evalReport: Record<string, any> | null;
+  latestCandidate?: Record<string, any> | null;
   localArtifactExistsForVersion: (version: string) => boolean;
   computeLocalSha256ForVersion?: (version: string) => string | null;
   activeProductionModel: any | null;
@@ -88,6 +89,7 @@ export function buildModelInfoSnapshot(input: ModelInfoInput) {
   const {
     localMeta,
     evalReport,
+    latestCandidate,
     localArtifactExistsForVersion,
     computeLocalSha256ForVersion,
     activeProductionModel,
@@ -122,8 +124,15 @@ export function buildModelInfoSnapshot(input: ModelInfoInput) {
       : null;
 
   const localVersion = isSafeVersion(localMeta?.modelVersion) ? localMeta!.modelVersion.trim() : null;
+  const latestCandVersion = isSafeVersion(latestCandidate?.modelVersion)
+    ? latestCandidate!.modelVersion.trim()
+    : null;
   const candidateModelVersion =
-    localVersion && localVersion !== activeProductionVersion ? localVersion : null;
+    localVersion && localVersion !== activeProductionVersion
+      ? localVersion
+      : latestCandVersion && latestCandVersion !== activeProductionVersion
+        ? latestCandVersion
+        : null;
 
   const pythonLoadedModelVersion =
     pythonHealth.modelLoaded && isSafeVersion(pythonHealth.modelVersion)
@@ -372,6 +381,35 @@ export function buildModelInfoSnapshot(input: ModelInfoInput) {
     pythonHealth.status === 'healthy' &&
     loadedVersionMatchesRegistry !== false;
 
+  const legacyUnverifiedProductionModel = Boolean(
+    activeProductionVersion &&
+      (!promotionEligible || artifactStatus === 'ARTIFACT_MISSING' || checksumStatus === 'CHECKSUM_FAILED')
+  );
+
+  const candidateSummary =
+    candidateModelVersion && latestCandidate && latestCandidate.modelVersion === candidateModelVersion
+      ? {
+          modelVersion: candidateModelVersion,
+          status: typeof latestCandidate.status === 'string' ? latestCandidate.status : null,
+          promoted: Boolean(latestCandidate.promoted),
+          gateReason: typeof latestCandidate.gateReason === 'string' ? latestCandidate.gateReason : null,
+          evaluationSufficiencyStatus:
+            typeof latestCandidate.evaluationSufficiencyStatus === 'string'
+              ? latestCandidate.evaluationSufficiencyStatus
+              : null,
+          sufficiencyReasons: Array.isArray(latestCandidate.sufficiencyReasons)
+            ? latestCandidate.sufficiencyReasons.map((r: any) => String(r))
+            : [],
+          ndcg10: typeof latestCandidate.ndcg10 === 'number' ? latestCandidate.ndcg10 : null,
+          popularityBaselineNdcg10:
+            typeof latestCandidate.popularityBaselineNdcg10 === 'number'
+              ? latestCandidate.popularityBaselineNdcg10
+              : null,
+          sampleSizes: latestCandidate.sampleSizes || null,
+          trainedAt: typeof latestCandidate.trainedAt === 'string' ? latestCandidate.trainedAt : null,
+        }
+      : null;
+
   return {
     modelName:
       (localMatchesInspected ? localMeta?.algorithm : null) ||
@@ -382,8 +420,10 @@ export function buildModelInfoSnapshot(input: ModelInfoInput) {
     modelVersion: inspectedVersion,
     modelRole,
     candidateModelVersion,
+    candidateSummary,
     registeredModelVersion,
     activeProductionVersion,
+    legacyUnverifiedProductionModel,
     pythonLoadedModelVersion,
     loadedVersionMatchesRegistry,
     versionMismatchDetected,
@@ -940,9 +980,11 @@ class RecommendationMonitoringService {
     const modelsDir = path.resolve(process.cwd(), 'recommendations/models');
     const metaPath = path.join(modelsDir, 'metadata.json');
     const evalPath = path.join(modelsDir, 'evaluation_metrics.json');
+    const latestCandPath = path.join(modelsDir, 'latest_candidate.json');
 
     let localMeta: Record<string, any> | null = null;
     let evalReport: Record<string, any> | null = null;
+    let latestCandidate: Record<string, any> | null = null;
 
     try {
       if (fs.existsSync(metaPath)) {
@@ -952,6 +994,11 @@ class RecommendationMonitoringService {
     try {
       if (fs.existsSync(evalPath)) {
         evalReport = JSON.parse(fs.readFileSync(evalPath, 'utf8'));
+      }
+    } catch (_) {}
+    try {
+      if (fs.existsSync(latestCandPath)) {
+        latestCandidate = JSON.parse(fs.readFileSync(latestCandPath, 'utf8'));
       }
     } catch (_) {}
 
@@ -982,6 +1029,7 @@ class RecommendationMonitoringService {
     return buildModelInfoSnapshot({
       localMeta,
       evalReport,
+      latestCandidate,
       localArtifactExistsForVersion: (version: string) => {
         try {
           return fs.existsSync(path.join(modelsDir, `${version}.pkl`));
@@ -1072,6 +1120,19 @@ class RecommendationMonitoringService {
         messageAr: `النموذج المحمّل في Python هو '${overview.modelInfo.pythonLoadedModelVersion}' بينما السجل الإنتاجي يعتمد '${overview.modelInfo.activeProductionVersion}'.`,
         metricValue: overview.modelInfo.pythonLoadedModelVersion,
         threshold: overview.modelInfo.activeProductionVersion,
+      });
+    }
+
+    if (overview.modelInfo.activeProductionVersion && overview.modelInfo.artifactStatus === 'ARTIFACT_MISSING') {
+      candidates.push({
+        code: 'ACTIVE_MODEL_ARTIFACT_MISSING',
+        severity: 'warning',
+        titleEn: 'Active Production Model Artifact Missing',
+        titleAr: 'ملف النموذج الإنتاجي النشط مفقود',
+        messageEn: `Registry version '${overview.modelInfo.activeProductionVersion}' is marked ACTIVE_PRODUCTION but its artifact is missing from durable storage and local disk. Rule-based fallback is serving traffic safely.`,
+        messageAr: `الإصدار المسجّل '${overview.modelInfo.activeProductionVersion}' معلّم كإنتاجي نشط، لكن ملفه غير موجود على التخزين الدائم أو القرص المحلي. محرك القواعد الاحتياطي يخدم الطلبات بأمان.`,
+        metricValue: 'ARTIFACT_MISSING',
+        threshold: 'ARTIFACT_DURABLE',
       });
     }
 

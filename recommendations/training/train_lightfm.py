@@ -276,7 +276,7 @@ class SouqnaHybridRecommender:
         return scores
 
 
-def train_lightfm(model_version: str = "model_v1", epochs: int = 25):
+def train_lightfm(model_version: str = "model_v1", epochs: int = 25, output_dir: str | None = None):
     interactions_path = os.path.join(DATA_DIR, 'interactions.csv')
     features_path = os.path.join(DATA_DIR, 'item_features.npz')
     feature_meta_path = os.path.join(DATA_DIR, 'feature_meta.json')
@@ -321,8 +321,9 @@ def train_lightfm(model_version: str = "model_v1", epochs: int = 25):
         feature_product_ids=feature_product_ids,
     )
 
-    os.makedirs(MODELS_DIR, exist_ok=True)
-    artifact_path = os.path.join(MODELS_DIR, f"{model_version}.pkl")
+    target_dir = output_dir or MODELS_DIR
+    os.makedirs(target_dir, exist_ok=True)
+    artifact_path = os.path.join(target_dir, f"{model_version}.pkl")
 
     with open(artifact_path, 'wb') as f:
         pickle.dump(model, f)
@@ -349,7 +350,7 @@ def train_lightfm(model_version: str = "model_v1", epochs: int = 25):
             'epochs': epochs,
         },
     }
-    with open(os.path.join(MODELS_DIR, 'metadata.json'), 'w', encoding='utf-8') as f:
+    with open(os.path.join(target_dir, 'metadata.json'), 'w', encoding='utf-8') as f:
         json.dump(meta, f, indent=2)
 
     print(f"[train_lightfm] Exported {model_version} (source={dataset_source}) to {artifact_path}")

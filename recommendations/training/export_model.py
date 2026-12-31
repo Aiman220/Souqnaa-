@@ -78,12 +78,17 @@ def _upload_to_durable_store(models_dir: str) -> dict:
         return {'ok': False, 'reason': f'upload_bridge_error:{str(e)[:120]}'}
 
 
-def register_staged_model(allow_synthetic: bool = False, require_durable_store: bool | None = None) -> dict:
+def register_staged_model(
+    allow_synthetic: bool = False,
+    require_durable_store: bool | None = None,
+    models_dir: str | None = None,
+) -> dict:
     """
     Registers a candidate model as STAGED (`isProduction = false`).
     Does NOT promote to production and refuses to overwrite an existing production version.
     """
-    meta_path = os.path.join(MODELS_DIR, 'metadata.json')
+    target_models_dir = models_dir or MODELS_DIR
+    meta_path = os.path.join(target_models_dir, 'metadata.json')
     if not os.path.exists(meta_path):
         raise FileNotFoundError(f"metadata.json not found at {meta_path}. Run train_lightfm.py first.")
 
@@ -100,7 +105,7 @@ def register_staged_model(allow_synthetic: bool = False, require_durable_store: 
     with open(meta_path, 'r', encoding='utf-8') as f:
         meta = json.load(f)
 
-    eval_path = os.path.join(MODELS_DIR, 'evaluation_metrics.json')
+    eval_path = os.path.join(target_models_dir, 'evaluation_metrics.json')
     eval_report = None
     if os.path.exists(eval_path):
         with open(eval_path, 'r', encoding='utf-8') as f:
@@ -111,7 +116,7 @@ def register_staged_model(allow_synthetic: bool = False, require_durable_store: 
     if not is_valid_model_version(model_version):
         raise ValueError(f"[export_model] Invalid modelVersion: {model_version}")
     algorithm = meta.get('algorithm', 'LIGHTFM_WARP_HYBRID')
-    local_artifact_path = os.path.join(MODELS_DIR, f"{model_version}.pkl")
+    local_artifact_path = os.path.join(target_models_dir, f"{model_version}.pkl")
     if not os.path.exists(local_artifact_path):
         raise FileNotFoundError(f"Model artifact not found at {local_artifact_path}")
 
@@ -146,7 +151,7 @@ def register_staged_model(allow_synthetic: bool = False, require_durable_store: 
     artifact_path = local_artifact_path
     storage_type = 'ephemeral_local_disk'
     if durable_configured:
-        upload_res = _upload_to_durable_store(MODELS_DIR)
+        upload_res = _upload_to_durable_store(target_models_dir)
         if not upload_res.get('ok'):
             reason = upload_res.get('reason', 'unknown')
             raise RuntimeError(
@@ -266,7 +271,7 @@ def promote_model(model_version: str, *, require_durable_store: bool = True) -> 
 
         cursor.execute(f"""
             UPDATE "{schema}"."RecommendationModel"
-            SET "isProduction" = false
+            SET "isProduction" = false, "status" = 'ARCHIVED'
             WHERE "isProduction" = true
         """)
         cursor.execute(f"""

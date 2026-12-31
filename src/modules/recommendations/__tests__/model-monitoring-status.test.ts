@@ -416,4 +416,45 @@ test('Bonus: redactArtifactUri strips query strings, fragments, and absolute loc
   assert.strictEqual(redactArtifactUri(null), null);
 });
 
+// 13. Legacy unverified active production model + separate latestCandidate summary
+test('13. Legacy active production model flags legacyUnverifiedProductionModel and exposes separate candidateSummary', () => {
+  const snap = buildModelInfoSnapshot(
+    makeInput({
+      activeProductionModel: {
+        modelVersion: 'model_v1',
+        algorithm: 'LIGHTFM_WARP_HYBRID',
+        status: 'ACTIVE',
+        isProduction: true,
+        artifactPath: '/usr/src/app/recommendations/models/model_v1.pkl',
+        parameters: JSON.stringify({ no_components: 32, loss: 'warp' }),
+        metrics: JSON.stringify({ status: 'EVALUATED_HOLDOUT', trainPairs: 8, testPairs: 3, beatsPopularityNDCG10: true }),
+      },
+      latestCandidate: {
+        modelVersion: 'model_cand_20261231_154022_40adba',
+        status: 'INSUFFICIENT_DATA',
+        promoted: false,
+        gateReason: 'insufficient_evaluation_data',
+        evaluationSufficiencyStatus: 'INSUFFICIENT_DATA',
+        sufficiencyReasons: ['eval_users_below_min:2<50'],
+        ndcg10: 0.25,
+        popularityBaselineNdcg10: 0.3,
+        trainedAt: '2026-12-31T15:40:22Z',
+      },
+      localArtifactExistsForVersion: () => false,
+    })
+  );
+  assert.strictEqual(snap.activeProductionVersion, 'model_v1');
+  assert.strictEqual(snap.candidateModelVersion, 'model_cand_20261231_154022_40adba');
+  assert.strictEqual(snap.artifactStatus, 'ARTIFACT_MISSING');
+  assert.strictEqual(snap.legacyUnverifiedProductionModel, true);
+  assert.strictEqual(snap.promotionEligible, false);
+  assert.ok(snap.promotionEligibilityReasons.includes('insufficient_evaluation_data'));
+  assert.ok(snap.promotionEligibilityReasons.includes('non_durable_artifact_storage'));
+  assert.ok(snap.promotionEligibilityReasons.includes('missing_or_invalid_artifact_sha256'));
+  assert.ok(snap.candidateSummary);
+  assert.strictEqual(snap.candidateSummary!.modelVersion, 'model_cand_20261231_154022_40adba');
+  assert.strictEqual(snap.candidateSummary!.promoted, false);
+  assert.strictEqual(snap.candidateSummary!.gateReason, 'insufficient_evaluation_data');
+});
+
 console.log(`\nSUMMARY: ${passed}/${total} TESTS PASSED`);

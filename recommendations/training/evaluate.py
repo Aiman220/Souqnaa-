@@ -273,11 +273,13 @@ def calculate_metrics(
     return summary
 
 
-def run_evaluation():
+def run_evaluation(models_dir: str | None = None):
     try:
         from .train_lightfm import SouqnaHybridRecommender
     except (ImportError, ValueError):
         from train_lightfm import SouqnaHybridRecommender
+
+    target_models_dir = models_dir or MODELS_DIR
 
     raw_path = os.path.join(DATA_DIR, 'interactions_raw.csv')
     interactions_path = os.path.join(DATA_DIR, 'interactions.csv')
@@ -329,8 +331,8 @@ def run_evaluation():
             'thresholds': thresholds,
             'message': 'Need users with at least 2 distinct product interactions for held-out evaluation.',
         }
-        os.makedirs(MODELS_DIR, exist_ok=True)
-        with open(os.path.join(MODELS_DIR, 'evaluation_metrics.json'), 'w', encoding='utf-8') as f:
+        os.makedirs(target_models_dir, exist_ok=True)
+        with open(os.path.join(target_models_dir, 'evaluation_metrics.json'), 'w', encoding='utf-8') as f:
             json.dump(summary, f, indent=2)
         print(f"[evaluate] {summary['message']}")
         return summary
@@ -445,8 +447,8 @@ def run_evaluation():
     print(f" Gate Beats Pop     : {report['beatsPopularityNDCG10']}")
     print("=" * 56 + "\n")
 
-    os.makedirs(MODELS_DIR, exist_ok=True)
-    meta_path = os.path.join(MODELS_DIR, 'metadata.json')
+    os.makedirs(target_models_dir, exist_ok=True)
+    meta_path = os.path.join(target_models_dir, 'metadata.json')
     if os.path.exists(meta_path):
         with open(meta_path, 'r', encoding='utf-8') as f:
             meta = json.load(f)
@@ -454,7 +456,7 @@ def run_evaluation():
         with open(meta_path, 'w', encoding='utf-8') as f:
             json.dump(meta, f, indent=2)
 
-    with open(os.path.join(MODELS_DIR, 'evaluation_metrics.json'), 'w', encoding='utf-8') as f:
+    with open(os.path.join(target_models_dir, 'evaluation_metrics.json'), 'w', encoding='utf-8') as f:
         json.dump(report, f, indent=2)
 
     return report

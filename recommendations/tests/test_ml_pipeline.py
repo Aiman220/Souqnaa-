@@ -260,6 +260,54 @@ class TestMLPipeline(unittest.TestCase):
                 saved = json.load(f)
             self.assertTrue(saved['hasChronologicalTimestamps'])
 
+    def test_rejected_candidate_does_not_overwrite_active_metadata_or_leak_dir(self):
+        """Rejected candidates must write latest_candidate.json, clean up staging dir, and preserve metadata.json."""
+        from training import train_and_promote
+
+        with tempfile.TemporaryDirectory() as tmp_models:
+            active_meta = {'modelVersion': 'model_active_v1', 'algorithm': 'LIGHTFM_WARP_HYBRID'}
+            with open(os.path.join(tmp_models, 'metadata.json'), 'w', encoding='utf-8') as f:
+                json.dump(active_meta, f)
+
+            def fake_train(model_version, epochs=25, output_dir=None):
+                os.makedirs(output_dir, exist_ok=True)
+                with open(os.path.join(output_dir, f'{model_version}.pkl'), 'wb') as f:
+                    f.write(b'fake')
+                with open(os.path.join(output_dir, 'metadata.json'), 'w', encoding='utf-8') as f:
+                    json.dump({'modelVersion': model_version}, f)
+
+            def fake_eval(models_dir=None):
+                report = {
+                    'status': 'INSUFFICIENT_DATA',
+                    'evaluationSufficiencyStatus': 'INSUFFICIENT_DATA',
+                    'sufficiencyPassed': False,
+                    'sufficiencyReasons': ['eval_users_below_min:2<50'],
+                    'beatsPopularityNDCG10': False,
+                    'NDCG@10': 0.2,
+                }
+                with open(os.path.join(models_dir, 'evaluation_metrics.json'), 'w', encoding='utf-8') as f:
+                    json.dump(report, f)
+                return report
+
+            dummy_df = pd.DataFrame([{'user_id': 'u1', 'product_id': 'p1', 'weight': 1.0}])
+            with mock.patch.object(train_and_promote, 'MODELS_DIR', tmp_models), \
+                    mock.patch.object(train_and_promote, 'build_dataset', return_value=(dummy_df, dummy_df)), \
+                    mock.patch.object(train_and_promote, 'build_features'), \
+                    mock.patch.object(train_and_promote, 'train_similarity'), \
+                    mock.patch.object(train_and_promote, 'train_lightfm', side_effect=fake_train), \
+                    mock.patch.object(train_and_promote, 'run_evaluation', side_effect=fake_eval):
+                res = train_and_promote.run_pipeline(model_version='model_cand_reject_test')
+
+            self.assertFalse(res['promoted'])
+            self.assertEqual(res['gateReason'], 'insufficient_evaluation_data')
+            with open(os.path.join(tmp_models, 'metadata.json'), 'r', encoding='utf-8') as f:
+                self.assertEqual(json.load(f)['modelVersion'], 'model_active_v1')
+            self.assertFalse(os.path.exists(os.path.join(tmp_models, 'candidates', 'model_cand_reject_test')))
+            with open(os.path.join(tmp_models, 'latest_candidate.json'), 'r', encoding='utf-8') as f:
+                cand = json.load(f)
+            self.assertEqual(cand['modelVersion'], 'model_cand_reject_test')
+            self.assertFalse(cand['promoted'])
+
 
 if __name__ == '__main__':
     unittest.main()
