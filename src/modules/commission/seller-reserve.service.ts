@@ -1,9 +1,8 @@
 /**
  * SOUQNAA Marketplace — Authoritative Seller Reserve Holding & Release Engine
- * Manages risk-based reserve allocations for confirmed prepaid orders ONLY,
- * strictly enforcing a 72-hour (3-day) post-delivery holding period, dispute/refund/
- * reversal protections, FIFO debt recovery, and auditable reserve releases.
- * Version: 2.2.0
+ * Manages risk-based reserve allocations, 30-day holding periods, maturity checks,
+ * lawful debt offsets, and auditable reserve releases.
+ * Version: 2.1.0
  */
 
 import { prisma } from '../../database/prisma';
@@ -15,27 +14,6 @@ import { NotificationEventFactory } from '../notifications/events/domain-events'
 import { remoteConfigService } from '../remote-config/remote-config.service';
 import { SellerFinancialRiskService } from './seller-financial-risk.service';
 import { TaxMath } from '../tax/tax.math';
-import {
-  RESERVE_POLICY_VERSION,
-  RESERVE_HOLDING_HOURS,
-  RESERVE_HOLDING_DAYS,
-  RESERVE_HOLDING_MS,
-  ACTIVE_REFUND_HOLD_STATUSES,
-  isOrderEligibleForReserve,
-  calculateReleaseEligibleAt,
-  formatReservePercentLabel,
-  formatReserveDurationAr,
-  ReservePaymentSnapshot,
-} from './seller-reserve-policy';
-
-export {
-  RESERVE_POLICY_VERSION,
-  RESERVE_HOLDING_HOURS,
-  RESERVE_HOLDING_DAYS,
-  RESERVE_HOLDING_MS,
-  isOrderEligibleForReserve,
-  calculateReleaseEligibleAt,
-};
 
 export interface ReserveAllocationResult {
   allocationId: string;
@@ -44,7 +22,6 @@ export interface ReserveAllocationResult {
   amount: number;
   reservePercentage: number;
   holdingDays: number;
-  holdingHours: number;
   releaseEligibleAt: Date;
   status: string;
 }
@@ -53,33 +30,14 @@ export interface EffectiveReservePolicy {
   enabled: boolean;
   reservePercentage: number;
   holdingDays: number;
-  holdingHours: number;
-  policyVersion: string;
   riskTier: string;
 }
 
 export class SellerReserveService {
-  public static readonly POLICY_VERSION = RESERVE_POLICY_VERSION;
-  public static readonly HOLDING_HOURS = RESERVE_HOLDING_HOURS;
-  public static readonly HOLDING_DAYS = RESERVE_HOLDING_DAYS;
-  public static readonly HOLDING_MS = RESERVE_HOLDING_MS;
-
-  public static isOrderEligibleForReserve(payment?: ReservePaymentSnapshot | null): boolean {
-    return isOrderEligibleForReserve(payment);
-  }
-
-  public static calculateReleaseEligibleAt(qualifyingDeliveredAt: Date): Date {
-    return calculateReleaseEligibleAt(qualifyingDeliveredAt);
-  }
-
   /**
-   * Single authoritative reserve policy resolver shared by OrderStateMachine,
-   * SettlementEngine, Admin endpoints, Seller Dashboard, Finance & Wallet.
-   *
-   * - Gates NEW reserve creation consistently via `seller_financial_risk_enabled`
-   *   AND `seller_risk_based_reserve_enabled`.
-   * - Preserves the existing configured reserve percentage per seller/system.
-   * - Strictly enforces a 72-hour (3-day) holding period from qualifying delivery.
+   * Single authoritative reserve policy resolver shared by OrderStateMachine and SettlementEngine.
+   * Gates NEW reserve creation consistently via `seller_risk_based_reserve_enabled` (which also
+   * depends on `seller_financial_risk_enabled`).
    */
   public static async resolveEffectiveReservePolicy(
     tx: any,
@@ -93,8 +51,7 @@ export class SellerReserveService {
     ]);
 
     const enabled = Boolean(riskEnabled && riskBasedReserveEnabled);
-    const holdingDays = RESERVE_HOLDING_DAYS;
-    const holdingHours = RESERVE_HOLDING_HOURS;
+    const holdingDays = riskProfile?.reserveHoldingDays ?? thresholds.reserveHoldingDays ?? 30;
     const riskTier = String(riskProfile?.riskTier ?? 'NORMAL');
 
     if (!enabled) {
@@ -102,8 +59,6 @@ export class SellerReserveService {
         enabled: false,
         reservePercentage: 0,
         holdingDays,
-        holdingHours,
-        policyVersion: RESERVE_POLICY_VERSION,
         riskTier,
       };
     }
@@ -122,8 +77,6 @@ export class SellerReserveService {
       enabled: true,
       reservePercentage: TaxMath.toNumber(reserveDec, 8),
       holdingDays,
-      holdingHours,
-      policyVersion: RESERVE_POLICY_VERSION,
       riskTier,
     };
   }
@@ -150,8 +103,7 @@ export class SellerReserveService {
       eligibleSettlementAmount: number;
       reservePercentage: number;
       reserveAmountOverride?: number;
-      holdingDays?: number;
-      qualifyingDeliveredAt?: Date;
+      holdingDays: number;
       riskTier: string;
       currency?: string;
       metadata?: Record<string, any>;
@@ -163,16 +115,11 @@ export class SellerReserveService {
       eligibleSettlementAmount,
       reservePercentage,
       reserveAmountOverride,
-      qualifyingDeliveredAt,
+      holdingDays,
       riskTier,
       currency = 'YER',
       metadata,
     } = params;
-    // Unified policy: holding period is strictly 72 hours (3 days) from qualifying delivery
-    const holdingDays = RESERVE_HOLDING_DAYS;
-    const deliveredAt = qualifyingDeliveredAt instanceof Date && Number.isFinite(qualifyingDeliveredAt.getTime())
-      ? qualifyingDeliveredAt
-      : new Date();
 
     // Guard against negative or zero allocation
     if (eligibleSettlementAmount <= 0 || reservePercentage <= 0) {
@@ -183,8 +130,7 @@ export class SellerReserveService {
         amount: 0,
         reservePercentage: 0,
         holdingDays,
-        holdingHours: RESERVE_HOLDING_HOURS,
-        releaseEligibleAt: deliveredAt,
+        releaseEligibleAt: new Date(),
         status: 'SKIPPED',
       };
     }
@@ -201,7 +147,6 @@ export class SellerReserveService {
         amount: TaxMath.toNumber(existing.amount),
         reservePercentage: TaxMath.toNumber(existing.reservePercentage, 8),
         holdingDays: existing.holdingDays,
-        holdingHours: existing.holdingDays * 24,
         releaseEligibleAt: existing.releaseEligibleAt,
         status: existing.status,
       };
@@ -210,9 +155,7 @@ export class SellerReserveService {
     const calculatedReserve = reserveAmountOverride === undefined
       ? TaxMath.multiply(eligibleSettlementAmount, reservePercentage, 2)
       : TaxMath.round(reserveAmountOverride);
-    const releaseEligibleAt = calculateReleaseEligibleAt(deliveredAt);
-    const pctLabel = formatReservePercentLabel(reservePercentage);
-    const durationLabel = formatReserveDurationAr(holdingDays, RESERVE_HOLDING_HOURS);
+    const releaseEligibleAt = new Date(Date.now() + holdingDays * 24 * 60 * 60 * 1000);
 
     const allocation = await tx.sellerReserveAllocation.create({
       data: {
@@ -226,13 +169,10 @@ export class SellerReserveService {
         holdingDays,
         releaseEligibleAt,
         status: 'RESERVED',
-        reason: `استقطاع احتياطي مالي بنسبة ${pctLabel}% لمدة ${durationLabel} من التسليم لتغطية التزامات الاسترجاع المحتملة`,
+        reason: `استقطاع احتياطي مالي بنسبة ${TaxMath.multiply(reservePercentage, 100, 0)}% لمدة ${holdingDays} يوماً لتغطية التزامات الاسترجاع المحتملة`,
         metadata: JSON.stringify({
           eligibleSettlementAmount,
           settlementId,
-          holdingHours: RESERVE_HOLDING_HOURS,
-          deliveredAt: deliveredAt.toISOString(),
-          policyVersion: RESERVE_POLICY_VERSION,
           ...(metadata || {}),
           createdAt: new Date().toISOString(),
         }),
@@ -248,7 +188,6 @@ export class SellerReserveService {
         reservePercentage,
         reserveHoldingDays: holdingDays,
         totalReservedBalance: calculatedReserve,
-        policyVersion: RESERVE_POLICY_VERSION,
       },
       update: {
         totalReservedBalance: { increment: calculatedReserve },
@@ -263,16 +202,14 @@ export class SellerReserveService {
       amount: calculatedReserve,
       reservePercentage,
       holdingDays,
-      holdingHours: RESERVE_HOLDING_HOURS,
       releaseEligibleAt,
       status: allocation.status,
     };
   }
 
   /**
-   * Creates an authoritative reserve allocation from a delivered, confirmed prepaid order.
-   * Strictly rejects COD and unpaid/unconfirmed prepaid orders.
-   * Holding period is strictly 72 hours (3 days) from qualifying order delivery.
+   * Creates an authoritative reserve allocation from a delivered prepaid order payout (10% held for 30 days).
+   * Atomic, idempotent, and non-duplicative.
    */
   public static async allocateReserveFromDeliveredOrder(
     tx: any,
@@ -282,9 +219,8 @@ export class SellerReserveService {
       orderNumber: string;
       payoutAmount: number;
       reserveAmount: number;
-      reservePercentage: number;
+      reservePercentage?: number;
       holdingDays?: number;
-      deliveredAt?: Date;
       currency?: string;
     }
   ): Promise<ReserveAllocationResult> {
@@ -294,51 +230,19 @@ export class SellerReserveService {
       orderNumber,
       payoutAmount,
       reserveAmount,
-      reservePercentage,
-      deliveredAt: explicitDeliveredAt,
+      reservePercentage = 0.10,
+      holdingDays = 30,
       currency = 'YER',
     } = params;
-    // Unified policy: holding period is strictly 72 hours (3 days) from qualifying delivery
-    const holdingDays = RESERVE_HOLDING_DAYS;
 
-    if (reserveAmount <= 0 || reservePercentage <= 0) {
+    if (reserveAmount <= 0) {
       return {
         allocationId: '',
         sellerId,
         amount: 0,
-        reservePercentage: 0,
+        reservePercentage,
         holdingDays,
-        holdingHours: RESERVE_HOLDING_HOURS,
-        releaseEligibleAt: explicitDeliveredAt ?? new Date(),
-        status: 'SKIPPED',
-      };
-    }
-
-    // Enforce prepaid confirmed payment eligibility directly inside the transaction
-    const sourceOrder = await tx.sellerOrder.findUnique({
-      where: { id: sellerOrderId },
-      select: {
-        id: true,
-        status: true,
-        deliveredAt: true,
-        order: {
-          select: {
-            payment: {
-              select: { method: true, status: true, paidAt: true },
-            },
-          },
-        },
-      },
-    });
-    if (sourceOrder && !isOrderEligibleForReserve(sourceOrder.order?.payment)) {
-      return {
-        allocationId: '',
-        sellerId,
-        amount: 0,
-        reservePercentage: 0,
-        holdingDays,
-        holdingHours: RESERVE_HOLDING_HOURS,
-        releaseEligibleAt: sourceOrder.deliveredAt ?? explicitDeliveredAt ?? new Date(),
+        releaseEligibleAt: new Date(),
         status: 'SKIPPED',
       };
     }
@@ -363,23 +267,12 @@ export class SellerReserveService {
         amount: TaxMath.toNumber(existing.amount),
         reservePercentage: TaxMath.toNumber(existing.reservePercentage, 8),
         holdingDays: existing.holdingDays,
-        holdingHours: existing.holdingDays * 24,
         releaseEligibleAt: existing.releaseEligibleAt,
         status: existing.status,
       };
     }
 
-    const qualifyingDeliveredAt =
-      (explicitDeliveredAt instanceof Date && Number.isFinite(explicitDeliveredAt.getTime())
-        ? explicitDeliveredAt
-        : null) ??
-      (sourceOrder?.deliveredAt instanceof Date && Number.isFinite(sourceOrder.deliveredAt.getTime())
-        ? sourceOrder.deliveredAt
-        : null) ??
-      new Date();
-    const releaseEligibleAt = calculateReleaseEligibleAt(qualifyingDeliveredAt);
-    const pctLabel = formatReservePercentLabel(reservePercentage);
-    const durationLabel = formatReserveDurationAr(holdingDays, RESERVE_HOLDING_HOURS);
+    const releaseEligibleAt = new Date(Date.now() + holdingDays * 24 * 60 * 60 * 1000);
 
     const allocation = await tx.sellerReserveAllocation.create({
       data: {
@@ -393,17 +286,12 @@ export class SellerReserveService {
         holdingDays,
         releaseEligibleAt,
         status: 'RESERVED',
-        reason: `احتياطي ضمان الالتزامات (${pctLabel}% لمدة ${durationLabel} من التسليم) للطلب #${orderNumber}`,
+        reason: `احتياطي ضمان الالتزامات (10% لمدة ${holdingDays} يوماً) للطلب #${orderNumber}`,
         metadata: JSON.stringify({
           sellerOrderId,
           orderNumber,
           payoutAmount,
           reserveAmount,
-          holdingHours: RESERVE_HOLDING_HOURS,
-          deliveredAt: qualifyingDeliveredAt.toISOString(),
-          policyVersion: RESERVE_POLICY_VERSION,
-          paymentMethod: sourceOrder?.order?.payment?.method ?? null,
-          paymentStatus: sourceOrder?.order?.payment?.status ?? null,
           createdAt: new Date().toISOString(),
         }),
       },
@@ -418,7 +306,6 @@ export class SellerReserveService {
         reservePercentage,
         reserveHoldingDays: holdingDays,
         totalReservedBalance: reserveAmount,
-        policyVersion: RESERVE_POLICY_VERSION,
       },
       update: {
         totalReservedBalance: { increment: reserveAmount },
@@ -432,7 +319,6 @@ export class SellerReserveService {
       amount: reserveAmount,
       reservePercentage,
       holdingDays,
-      holdingHours: RESERVE_HOLDING_HOURS,
       releaseEligibleAt,
       status: allocation.status,
     };
@@ -507,7 +393,6 @@ export class SellerReserveService {
             return;
           }
 
-          // 1. Hold if seller has any open/under-review disputes
           const activeDisputes = await tx.dispute.findMany({
             where: {
               sellerId: freshAlloc.sellerId,
@@ -524,83 +409,6 @@ export class SellerReserveService {
               },
             });
             return;
-          }
-
-          // 2. Protect against reversed originating settlement
-          if (freshAlloc.settlementId) {
-            const settlement = await tx.settlement.findUnique({
-              where: { id: freshAlloc.settlementId },
-              select: { status: true },
-            });
-            if (settlement && settlement.status === 'REVERSED') {
-              await tx.sellerReserveAllocation.updateMany({
-                where: { id: freshAlloc.id, status: freshAlloc.status },
-                data: {
-                  status: 'REVERSED',
-                  reason: 'إيقاف الإفراج بسبب عكس التسوية المصدرية',
-                },
-              });
-              const rp = await tx.sellerRiskProfile.findUnique({
-                where: { sellerId: freshAlloc.sellerId },
-                select: { id: true, totalReservedBalance: true },
-              });
-              if (rp) {
-                await tx.sellerRiskProfile.update({
-                  where: { id: rp.id },
-                  data: {
-                    totalReservedBalance: TaxMath.nonNegativeExact(
-                      TaxMath.subtractExact(rp.totalReservedBalance, freshAlloc.amount)
-                    ),
-                    lastEvaluatedAt: new Date(),
-                  },
-                });
-              }
-              return;
-            }
-          }
-
-          // 3. Protect against refunded/returned or active-refund originating order
-          if (freshAlloc.originatingSellerOrderId) {
-            const srcOrder = await tx.sellerOrder.findUnique({
-              where: { id: freshAlloc.originatingSellerOrderId },
-              select: {
-                id: true,
-                status: true,
-                refundRequests: {
-                  where: { status: { in: ACTIVE_REFUND_HOLD_STATUSES as any } },
-                  select: { id: true, status: true },
-                },
-              },
-            });
-            if (srcOrder && ['REFUNDED', 'RETURNED'].includes(String(srcOrder.status))) {
-              await tx.sellerReserveAllocation.updateMany({
-                where: { id: freshAlloc.id, status: freshAlloc.status },
-                data: {
-                  status: 'REVERSED',
-                  reason: `عكس/إلغاء الاحتياطي نظراً لاسترجاع/رد الطلب المصدري (${srcOrder.status})`,
-                },
-              });
-              const rp = await tx.sellerRiskProfile.findUnique({
-                where: { sellerId: freshAlloc.sellerId },
-                select: { id: true, totalReservedBalance: true },
-              });
-              if (rp) {
-                await tx.sellerRiskProfile.update({
-                  where: { id: rp.id },
-                  data: {
-                    totalReservedBalance: TaxMath.nonNegativeExact(
-                      TaxMath.subtractExact(rp.totalReservedBalance, freshAlloc.amount)
-                    ),
-                    lastEvaluatedAt: new Date(),
-                  },
-                });
-              }
-              return;
-            }
-            if (srcOrder && (srcOrder.refundRequests || []).length > 0) {
-              // Hold release until active refund request resolves
-              return;
-            }
           }
 
           let remainingReserveDec = TaxMath.toDecimal(freshAlloc.amount);
@@ -622,15 +430,14 @@ export class SellerReserveService {
           // Serialize reserve recovery for this seller before reading debt rows.
           await tx.$queryRaw`SELECT "id" FROM "SellerBalance" WHERE "id" = ${sellerBalance.id} FOR UPDATE`;
 
-          const durationLabel = formatReserveDurationAr(freshAlloc.holdingDays);
-          // Check if seller has confirmed collectible debt (strict deterministic FIFO)
+          // Check if seller has confirmed collectible debt
           // RESV-002: Query fresh debts inside transaction to avoid stale pre-fetched debt snapshots
           const openDebts = await tx.sellerOutstanding.findMany({
             where: {
               sellerId: freshAlloc.sellerId,
               status: { in: ['OPEN', 'PARTIALLY_PAID'] },
             },
-            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+            orderBy: { createdAt: 'asc' },
           });
 
           if (openDebts.length > 0) {
@@ -663,7 +470,7 @@ export class SellerReserveService {
                   recoveredFrom: 'RESERVE',
                   transactionRef: freshAlloc.id,
                   idempotencyKey: `reserve:debt:${freshAlloc.id}:${debt.id}`,
-                  notes: `استيفاء مديونية تلقائي (FIFO) من الاحتياطي المنتهي فترة حجزه (${durationLabel})`,
+                  notes: `استيفاء مديونية تلقائي من الاحتياطي المنتهي فترة حجزه (${freshAlloc.holdingDays} يوماً)`,
                 },
               });
 
@@ -709,7 +516,7 @@ export class SellerReserveService {
                 type: 'CREDIT',
                 referenceId: freshAlloc.id,
                 idempotencyKey: `reserve:release:${freshAlloc.id}`,
-                description: `إفراج عن الاحتياطي المالي بعد انقضاء فترة الحجز (${durationLabel}) - مرجع: ${freshAlloc.id.substring(0, 8)}`,
+                description: `إفراج عن الاحتياطي المالي بعد انقضاء فترة الحجز (${freshAlloc.holdingDays} يوماً) - مرجع: ${freshAlloc.id.substring(0, 8)}`,
               },
             });
           }
@@ -726,8 +533,8 @@ export class SellerReserveService {
               releasedByAdminId: adminUserId || 'SYSTEM_AUTO_RELEASE',
               appliedToDebtAt: appliedDebtDec.gt(0) ? new Date() : null,
               reason: appliedDebtDec.gt(0)
-                ? `تم تطبيق ${appliedDebt} ر.ي لسداد المديونية (FIFO) والإفراج عن ${released} ر.ي للرصيد المتاح`
-                : `إفراج دوري نظامي بعد اكتمال فترة الحجز (${durationLabel})`,
+                ? `تم تطبيق ${appliedDebt} ر.ي لسداد المديونية والإفراج عن ${released} ر.ي للرصيد المتاح`
+                : `إفراج دوري نظامي بعد اكتمال فترة الحجز (${freshAlloc.holdingDays} يوماً)`,
             },
           });
 
@@ -845,7 +652,7 @@ export class SellerReserveService {
       reason: string;
     }
   ): Promise<any> {
-    const { allocationId, action, extendDays = RESERVE_HOLDING_DAYS, reason } = params;
+    const { allocationId, action, extendDays = 30, reason } = params;
 
     if (typeof reason !== 'string' || !reason.trim()) {
       throw new AppError('سبب تعديل الاحتياطي مطلوب إجبارياً للتدقيق المحاسبي', 400);

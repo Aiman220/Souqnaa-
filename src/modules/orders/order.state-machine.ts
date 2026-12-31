@@ -363,7 +363,6 @@ export class OrderStateMachine {
       }
 
       // 1. Update Seller Order Status using atomic CAS guard
-      const deliveryTimestamp = targetStatusStr === 'DELIVERED' ? new Date() : undefined;
       const casUpdate = await tx.sellerOrder.updateMany({
         where: {
           id: sellerOrderId,
@@ -371,7 +370,7 @@ export class OrderStateMachine {
         },
         data: {
           status: targetStatus,
-          ...(deliveryTimestamp ? { deliveredAt: deliveryTimestamp } : {}),
+          ...(targetStatusStr === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
         },
       });
 
@@ -617,14 +616,12 @@ export class OrderStateMachine {
               },
             });
           } else {
-            // Prepaid: Use unified authoritative reserve policy (72h post-delivery, confirmed prepaid ONLY).
+            // Prepaid: Use unified authoritative reserve policy (feature-flag consistent with SettlementEngine).
             const reservePolicy = await SellerReserveService.resolveEffectiveReservePolicy(tx, sellerOrder.sellerId);
-            const reserveEligible = SellerReserveService.isOrderEligibleForReserve(sellerOrder.order.payment);
-            const reservePercentage = reserveEligible ? reservePolicy.reservePercentage : 0;
+            const reservePercentage = reservePolicy.reservePercentage;
             const holdingDays = reservePolicy.holdingDays;
-            const holdingHours = reservePolicy.holdingHours;
             const reserveAmount =
-              reserveEligible && reservePolicy.enabled && payout.greaterThan(0) && reservePercentage > 0
+              reservePolicy.enabled && payout.greaterThan(0) && reservePercentage > 0
                 ? TaxMath.multiply(payout, reservePercentage)
                 : 0;
             const liquidPayout = TaxMath.subtract(payout, reserveAmount);
@@ -646,13 +643,12 @@ export class OrderStateMachine {
                 reserveAmount,
                 reservePercentage,
                 holdingDays,
-                deliveredAt: deliveryTimestamp ?? sellerOrder.deliveredAt ?? new Date(),
               });
             }
 
             // Record credit transaction (idempotent per sellerOrderId)
             if (liquidPayout > 0) {
-              const reservePctLabel = Math.round(reservePercentage * 10000) / 100;
+              const reservePctLabel = Math.round(reservePercentage * 100);
               await tx.sellerTransaction.create({
                 data: {
                   sellerBalanceId: bal.id,
@@ -660,7 +656,7 @@ export class OrderStateMachine {
                   type: TransactionType.CREDIT,
                   referenceId: sellerOrder.id,
                   idempotencyKey: `seller-order:payout:${sellerOrder.id}`,
-                  description: `أرباح الطلب #${sellerOrder.order.orderNumber}${reserveAmount > 0 ? ` (صافي بعد حجز ${reservePctLabel}% احتياطي ${holdingHours} ساعة)` : ''}`,
+                  description: `أرباح الطلب #${sellerOrder.order.orderNumber}${reserveAmount > 0 ? ` (صافي بعد حجز ${reservePctLabel}% احتياطي ${holdingDays} يوماً)` : ''}`,
                 },
               });
             }
@@ -994,10 +990,20 @@ export class OrderStateMachine {
         },
       });
 
-      // 4. Record Audit Log
+      // 4. Record Audit Log (validate userId FK for non-user actors such as CARRIER/SYSTEM)
+      let auditUserId: string | null = null;
+      if (changedBy && typeof tx.user?.findUnique === 'function') {
+        const actorExists = await tx.user.findUnique({
+          where: { id: changedBy },
+          select: { id: true },
+        });
+        if (actorExists) auditUserId = actorExists.id;
+      } else if (changedBy) {
+        auditUserId = changedBy;
+      }
       await tx.auditLog.create({
         data: {
-          userId: changedBy,
+          userId: auditUserId,
           action: `SELLER_ORDER_${targetStatusStr}`,
           resource: 'seller_orders',
           details: JSON.stringify({
@@ -1005,6 +1011,7 @@ export class OrderStateMachine {
             orderId: sellerOrder.orderId,
             fromStatus: latestStatus,
             toStatus: targetStatusStr,
+            actor: changedBy,
             role: changedByRole,
             reason,
           }),
@@ -1378,7 +1385,6 @@ export class OrderStateMachine {
       }
 
       // 1. Update Order Status using atomic CAS guard
-      const orderDeliveryTimestamp = targetStatusStr === 'DELIVERED' ? new Date() : undefined;
       const casUpdate = await tx.order.updateMany({
         where: {
           id: orderId,
@@ -1386,7 +1392,7 @@ export class OrderStateMachine {
         },
         data: {
           status: targetStatus,
-          ...(orderDeliveryTimestamp ? { deliveredAt: orderDeliveryTimestamp } : {}),
+          ...(targetStatusStr === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
         },
       });
 
@@ -1422,7 +1428,7 @@ export class OrderStateMachine {
           where: { id: so.id },
           data: {
             status: targetStatus as any,
-            ...(orderDeliveryTimestamp ? { deliveredAt: orderDeliveryTimestamp } : {}),
+            ...(targetStatusStr === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
           },
         });
 
@@ -1558,14 +1564,12 @@ export class OrderStateMachine {
                 },
               });
             } else {
-              // Prepaid: Use unified authoritative reserve policy (72h post-delivery, confirmed prepaid ONLY).
+              // Prepaid: Use unified authoritative reserve policy (feature-flag consistent with SettlementEngine).
               const reservePolicy = await SellerReserveService.resolveEffectiveReservePolicy(tx, so.sellerId);
-              const reserveEligible = SellerReserveService.isOrderEligibleForReserve(order.payment);
-              const reservePercentage = reserveEligible ? reservePolicy.reservePercentage : 0;
+              const reservePercentage = reservePolicy.reservePercentage;
               const holdingDays = reservePolicy.holdingDays;
-              const holdingHours = reservePolicy.holdingHours;
               const reserveAmount =
-                reserveEligible && reservePolicy.enabled && payout.greaterThan(0) && reservePercentage > 0
+                reservePolicy.enabled && payout.greaterThan(0) && reservePercentage > 0
                   ? TaxMath.multiply(payout, reservePercentage)
                   : 0;
               const liquidPayout = TaxMath.subtract(payout, reserveAmount);
@@ -1587,12 +1591,11 @@ export class OrderStateMachine {
                   reserveAmount,
                   reservePercentage,
                   holdingDays,
-                  deliveredAt: orderDeliveryTimestamp ?? so.deliveredAt ?? new Date(),
                 });
               }
 
               if (liquidPayout > 0) {
-                const reservePctLabel = Math.round(reservePercentage * 10000) / 100;
+                const reservePctLabel = Math.round(reservePercentage * 100);
                 await tx.sellerTransaction.create({
                   data: {
                     sellerBalanceId: bal.id,
@@ -1600,7 +1603,7 @@ export class OrderStateMachine {
                     type: TransactionType.CREDIT,
                     referenceId: so.id,
                     idempotencyKey: `seller-order:payout:${so.id}`,
-                    description: `أرباح الطلب #${order.orderNumber}${reserveAmount > 0 ? ` (صافي بعد حجز ${reservePctLabel}% احتياطي ${holdingHours} ساعة)` : ''}`,
+                    description: `أرباح الطلب #${order.orderNumber}${reserveAmount > 0 ? ` (صافي بعد حجز ${reservePctLabel}% احتياطي ${holdingDays} يوماً)` : ''}`,
                   },
                 });
               }

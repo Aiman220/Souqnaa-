@@ -10,6 +10,8 @@ import { AppError } from '../../middleware/error.middleware';
 import { NotificationEventFactory } from '../../modules/notifications/events/domain-events';
 import { notificationDispatcher } from '../../modules/notifications/services/notification-dispatcher';
 import crypto from 'crypto';
+import { OrderStateMachine } from '../../modules/orders/order.state-machine';
+import { SellerOrderStatus } from '@prisma/client';
 
 export type InterGovernorateShipmentStatus =
   | 'ORDER_CONFIRMED'
@@ -281,12 +283,23 @@ export class InterGovernorateTrackingService {
       sellerOrderStatusUpdate = 'DELIVERED';
     }
 
-    if (sellerOrderStatusUpdate) {
+    if (sellerOrderStatusUpdate === 'DELIVERED') {
+      if (deliveryOrder.sellerOrder.status !== SellerOrderStatus.DELIVERED) {
+        const mappedRole: 'ADMIN' | 'SYSTEM' = actorType === 'ADMIN' ? 'ADMIN' : 'SYSTEM';
+        await OrderStateMachine.transitionSellerOrder({
+          sellerOrderId,
+          targetStatus: SellerOrderStatus.DELIVERED,
+          changedBy: actorId || actorType,
+          changedByRole: mappedRole,
+          reason: descriptionAr,
+          note: `Inter-governorate shipment delivered: ${trackingNumber}`,
+        });
+      }
+    } else if (sellerOrderStatusUpdate) {
       await prisma.sellerOrder.update({
         where: { id: sellerOrderId },
         data: {
           status: sellerOrderStatusUpdate,
-          ...(sellerOrderStatusUpdate === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
         },
       });
 

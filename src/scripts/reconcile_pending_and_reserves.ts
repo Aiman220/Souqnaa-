@@ -241,7 +241,11 @@ export async function buildReadOnlyReconciliationReport(): Promise<{
 
 export async function applyIdempotentRecovery(
   actorId: string,
-  options?: { sellerId?: string }
+  options?: {
+    sellerId?: string;
+    includePrepaidCredits?: boolean;
+    includeReserves?: boolean;
+  }
 ): Promise<{
   pendingBalancesReconciled: number;
   prepaidOrdersCredited: number;
@@ -250,6 +254,9 @@ export async function applyIdempotentRecovery(
 }> {
   if (!actorId || !actorId.trim()) {
     throw new Error('Recovery requires a non-empty --actor <adminUserId>');
+  }
+  if (options?.sellerId && options?.includeReserves) {
+    throw new Error('Refusing --include-reserves with --seller: reserve release runs globally across all sellers.');
   }
 
   // Verify actor exists in User table so AuditLog.userId FK is always authoritative and immutable
@@ -269,8 +276,9 @@ export async function applyIdempotentRecovery(
   let prepaidOrdersCredited = 0;
 
   for (const row of targetRows) {
-    // 1. Credit verified uncredited delivered prepaid orders (skip if dispute or completed refund)
-    for (const ord of row.uncreditedDeliveredPrepaidOrders) {
+    // 1. Credit verified uncredited delivered prepaid orders ONLY when explicitly opted in
+    if (options?.includePrepaidCredits) {
+      for (const ord of row.uncreditedDeliveredPrepaidOrders) {
       if (ord.hasOpenDispute || ord.hasCompletedRefund) {
         continue;
       }
@@ -297,7 +305,8 @@ export async function applyIdempotentRecovery(
           },
         });
         if (!so || so.status !== 'DELIVERED' || so.settlementItems.length > 0) return;
-        if (!SellerReserveService.isOrderEligibleForReserve(so.order?.payment)) return;
+        if (!so.order?.payment?.method || so.order.payment.method === 'CASH_ON_DELIVERY') return;
+        if (!so.order.payment.paidAt || !['PAID', 'PARTIALLY_REFUNDED'].includes(so.order.payment.status)) return;
         if (
           (so.refundRequests || []).some((r) =>
             ['SUBMITTED', 'UNDER_SELLER_REVIEW', 'ADMIN_REVIEW', 'APPROVED', 'FUNDING_PENDING', 'REFUND_PROCESSING', 'REFUND_COMPLETED'].includes(r.status)
@@ -330,7 +339,6 @@ export async function applyIdempotentRecovery(
             reserveAmount,
             reservePercentage: policy.reservePercentage,
             holdingDays: policy.holdingDays,
-            deliveredAt: so.deliveredAt ?? new Date(),
           });
         }
 
@@ -370,6 +378,7 @@ export async function applyIdempotentRecovery(
           },
         });
       });
+      }
     }
 
     // 2. Reconcile pendingBalance ONLY to exact active undelivered orders (never touches availableBalance)
@@ -388,7 +397,7 @@ export async function applyIdempotentRecovery(
             sellerId: row.sellerId,
             status: { in: Array.from(ACTIVE_UNDELIVERED_STATUSES) as any },
           },
-          select: { sellerPayout: true },
+          select: { id: true, sellerPayout: true },
         });
         const expectedPending = activeOrders.reduce(
           (sum, so) => TaxMath.addExact(sum, so.sellerPayout ?? 0),
@@ -396,6 +405,18 @@ export async function applyIdempotentRecovery(
         );
         const currentPending = TaxMath.toDecimal(freshBal.pendingBalance);
         if (TaxMath.subtractExact(currentPending, expectedPending).abs().lte(0.05)) return;
+
+        // Snapshot-drift guard: reject if live pendingBalance or active orders changed since read-only snapshot
+        const snapshotPending = TaxMath.toDecimal(row.dbPendingBalance);
+        const snapshotExpected = TaxMath.toDecimal(row.expectedPendingFromActiveOrders);
+        if (
+          TaxMath.subtractExact(currentPending, snapshotPending).abs().gt(0.01) ||
+          TaxMath.subtractExact(expectedPending, snapshotExpected).abs().gt(0.01)
+        ) {
+          throw new Error(
+            `STALE_RECONCILIATION_SNAPSHOT for seller ${row.sellerId}: live (${currentPending.toFixed(2)} -> ${expectedPending.toFixed(2)}) diverged from snapshot (${snapshotPending.toFixed(2)} -> ${snapshotExpected.toFixed(2)}). Re-run dry-run before applying.`
+          );
+        }
 
         await tx.sellerBalance.update({
           where: { id: freshBal.id },
@@ -414,7 +435,7 @@ export async function applyIdempotentRecovery(
               previousPendingBalance: TaxMath.toNumber(currentPending),
               reconciledPendingBalance: TaxMath.toNumber(expectedPending),
               drift: TaxMath.toNumber(TaxMath.subtractExact(currentPending, expectedPending)),
-              activeOrderIds: row.activeUndeliveredOrders.map((o) => o.id),
+              activeOrderIds: activeOrders.map((o) => o.id),
               reason: 'Idempotent reconciliation to match verified active undelivered SellerOrders',
               timestamp: new Date().toISOString(),
             }),
@@ -425,8 +446,10 @@ export async function applyIdempotentRecovery(
     }
   }
 
-  // 3. Process any eligible mature reserves (respecting disputes & debts)
-  const reserveResult = await SellerReserveService.processEligibleReserveReleases(actorId);
+  // 3. Process eligible mature reserves ONLY when explicitly opted in (and never with --seller scoping)
+  const reserveResult = options?.includeReserves
+    ? await SellerReserveService.processEligibleReserveReleases(actorId)
+    : { processedCount: 0, releasedAmount: 0 };
 
   return {
     pendingBalancesReconciled,
@@ -440,6 +463,8 @@ async function main() {
   const args = process.argv.slice(2);
   const apply = args.includes('--apply');
   const confirmed = args.includes('--confirm-recovery');
+  const includePrepaidCredits = args.includes('--include-prepaid-credits');
+  const includeReserves = args.includes('--include-reserves');
   const actorIdx = args.indexOf('--actor');
   const actorId = actorIdx >= 0 ? (args[actorIdx + 1] || '').trim() : '';
   const sellerIdx = args.indexOf('--seller');
@@ -457,7 +482,11 @@ async function main() {
     return;
   }
 
-  const result = await applyIdempotentRecovery(actorId, { sellerId });
+  const result = await applyIdempotentRecovery(actorId, {
+    sellerId,
+    includePrepaidCredits,
+    includeReserves,
+  });
   console.log(JSON.stringify({ mode: 'APPLY', result }, null, 2));
 }
 

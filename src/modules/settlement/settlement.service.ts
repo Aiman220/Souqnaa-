@@ -2,7 +2,7 @@
  * SOUQNAA Marketplace — Authoritative Settlement Engine
  * Manages seller settlement calculation, order item linking, settlement lifecycle
  * (PENDING -> PROCESSING -> COMPLETED / FAILED / REVERSED / CANCELLED), risk-based
- * reserve retention (configured % / 72-hour post-delivery holding, confirmed prepaid only), and automatic debt recovery.
+ * reserve retention (10% baseline / 30-day holding), and automatic debt recovery.
  * Version: 2.1.0
  */
 
@@ -113,14 +113,7 @@ export class SettlementEngine {
     const sellerOrders = await prisma.sellerOrder.findMany({
       where: orderWhere,
       include: {
-        order: {
-          select: {
-            id: true,
-            orderNumber: true,
-            createdAt: true,
-            payment: { select: { method: true, status: true, paidAt: true } },
-          },
-        },
+        order: { select: { id: true, orderNumber: true, createdAt: true } },
         refundRequests: { where: { status: 'REFUND_COMPLETED' } },
         settlementItems: true,
       },
@@ -220,19 +213,11 @@ export class SettlementEngine {
       });
     }
 
-    // 2. Risk-Based Reserve Calculation (shared authoritative policy: confirmed prepaid ONLY, 72h post-delivery)
+    // 2. Risk-Based Reserve Calculation (shared authoritative policy)
     const reservePolicy = await SellerReserveService.resolveEffectiveReservePolicy(prisma, input.sellerId);
     const reserveRateDec = TaxMath.toDecimal(reservePolicy.reservePercentage);
-    const eligibleReserveBaseDec = eligibleOrders.reduce((sum, so, idx) => {
-      if (!SellerReserveService.isOrderEligibleForReserve(so.order?.payment)) {
-        return sum;
-      }
-      return TaxMath.addExact(sum, itemsData[idx].netSellerAmount);
-    }, new Prisma.Decimal(0));
 
-    const reserveAmountDec = reservePolicy.enabled
-      ? TaxMath.multiplyExact(eligibleReserveBaseDec, reserveRateDec)
-      : new Prisma.Decimal(0);
+    const reserveAmountDec = TaxMath.multiplyExact(netSettlementAmountDec, reserveRateDec);
     const availableForDebtRecoveryDec = TaxMath.nonNegativeExact(
       TaxMath.subtractExact(netSettlementAmountDec, reserveAmountDec)
     );
@@ -466,12 +451,7 @@ export class SettlementEngine {
             id: true,
             status: true,
             sellerPayout: true,
-            deliveredAt: true,
-            order: {
-              select: {
-                payment: { select: { method: true, status: true, paidAt: true } },
-              },
-            },
+            order: { select: { payment: { select: { method: true } } } },
           },
         });
         if (freshOrders.length !== settlementOrderIds.length) {
@@ -537,22 +517,11 @@ export class SettlementEngine {
             .filter((order) => order.order?.payment?.method === 'CASH_ON_DELIVERY')
             .map((order) => order.id)
         );
-        const reserveEligibleOrderIds = new Set(
-          freshOrders
-            .filter((order) => SellerReserveService.isOrderEligibleForReserve(order.order?.payment))
-            .map((order) => order.id)
-        );
         const requiredReserveAmountDec = settlement.items.reduce((sum, item) =>
-          !reserveEligibleOrderIds.has(item.sellerOrderId!) || !reservePolicy.enabled
+          codOrderIds.has(item.sellerOrderId!)
             ? sum
             : TaxMath.addExact(sum, SellerReserveService.calculateRequiredReserve(item.netSellerAmount, reservePercentage)),
         new Prisma.Decimal(0));
-        const qualifyingDeliveredDates = freshOrders
-          .filter((order) => reserveEligibleOrderIds.has(order.id) && order.deliveredAt)
-          .map((order) => order.deliveredAt!.getTime());
-        const qualifyingDeliveredAt = qualifyingDeliveredDates.length > 0
-          ? new Date(Math.max(...qualifyingDeliveredDates))
-          : new Date();
         const deliveredCredits = await tx.sellerTransaction.findMany({
           where: { referenceId: { in: settlementOrderIds }, type: 'CREDIT' },
           select: { amount: true },
@@ -641,15 +610,19 @@ export class SettlementEngine {
           );
         }
         if (additionalReserveAmountDec.gt(0)) {
+          const riskProfile = await tx.sellerRiskProfile.findUnique({
+            where: { sellerId: settlement.sellerId },
+          });
+          const holdingDays = riskProfile?.reserveHoldingDays ?? 30;
+          const riskTier = riskProfile?.riskTier ?? 'NORMAL';
           await SellerReserveService.allocateReserveFromSettlement(tx, {
             sellerId: settlement.sellerId,
             settlementId: settlement.id,
             eligibleSettlementAmount: TaxMath.toNumber(authoritativeNetAmountDec),
             reservePercentage,
             reserveAmountOverride: TaxMath.toNumber(additionalReserveAmountDec),
-            holdingDays: reservePolicy.holdingDays,
-            qualifyingDeliveredAt,
-            riskTier: reservePolicy.riskTier,
+            holdingDays,
+            riskTier,
             currency: settlement.currency,
           });
         }

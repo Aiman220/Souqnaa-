@@ -8,7 +8,7 @@
 
 import { Prisma } from '@prisma/client';
 import { OrderStateMachine } from '../src/modules/orders/order.state-machine';
-import { SellerReserveService, RESERVE_HOLDING_MS, RESERVE_HOLDING_HOURS, RESERVE_HOLDING_DAYS } from '../src/modules/commission/seller-reserve.service';
+import { SellerReserveService } from '../src/modules/commission/seller-reserve.service';
 import { SellerFinancialRiskService } from '../src/modules/commission/seller-financial-risk.service';
 import { SellerReconciliationService } from '../src/modules/commission/seller-reconciliation.service';
 import { SellerReserveScheduler } from '../src/services/jobs/seller-reserve.job';
@@ -62,7 +62,6 @@ class InMemoryFinanceDb {
   debtRecoveries: any[] = [];
   disputes: any[] = [];
   riskProfiles: any[] = [];
-  settlements: any[] = [];
   commissions: any[] = [];
   codObligations: any[] = [];
   auditLogs: any[] = [];
@@ -248,7 +247,7 @@ class InMemoryFinanceDb {
             applyPrismaUpdate(p, update);
             return p;
           }
-          const created = { id: self.id('rp'), riskTier: 'NORMAL', reservePercentage: dec(0.10), reserveHoldingDays: RESERVE_HOLDING_DAYS, totalReservedBalance: dec(0), totalDebtRecovered: dec(0), totalUnsecuredExposure: dec(0), ...create };
+          const created = { id: self.id('rp'), riskTier: 'NORMAL', reservePercentage: dec(0.10), reserveHoldingDays: 30, totalReservedBalance: dec(0), totalDebtRecovered: dec(0), totalUnsecuredExposure: dec(0), ...create };
           self.riskProfiles.push(created);
           return created;
         },
@@ -322,13 +321,7 @@ class InMemoryFinanceDb {
         },
       },
       sellerOutstanding: {
-        findMany: async ({ where, orderBy }: any) => {
-          const rows = self.outstandings.filter((o) => matchWhere(o, where));
-          if (orderBy) {
-            rows.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() || String(a.id).localeCompare(String(b.id)));
-          }
-          return rows;
-        },
+        findMany: async ({ where }: any) => self.outstandings.filter((o) => matchWhere(o, where)),
         update: async ({ where, data }: any) => {
           const o = self.outstandings.find((x) => x.id === where.id);
           if (o) applyPrismaUpdate(o, data);
@@ -367,21 +360,7 @@ class InMemoryFinanceDb {
         updateMany: async () => ({ count: 0 }),
       },
       sellerOrder: {
-        findUnique: async ({ where }: any) => {
-          const so = self.sellerOrders.find((x) => x.id === where.id);
-          if (!so) return null;
-          const ord = self.orders.find((o) => o.id === so.orderId) || so.order;
-          const refs = self.refundRequests.filter((r) => r.sellerOrderId === so.id && (!where?.refundRequests || true));
-          return {
-            ...so,
-            order: ord || null,
-            refundRequests: self.refundRequests.filter((r) => r.sellerOrderId === so.id),
-          };
-        },
         findMany: async ({ where }: any) => self.sellerOrders.filter((so) => matchWhere(so, where)),
-      },
-      settlement: {
-        findUnique: async ({ where }: any) => self.settlements.find((st) => st.id === where.id) || null,
       },
       refundRequest: {
         findMany: async ({ where }: any) => self.refundRequests.filter((r) => matchWhere(r, where)),
@@ -460,8 +439,7 @@ async function runTests() {
     autoUnblockEnabled: true,
     partialDepositEnabled: true,
     baseReservePercentage: 0.10,
-    reserveHoldingDays: RESERVE_HOLDING_DAYS,
-    reserveHoldingHours: RESERVE_HOLDING_HOURS,
+    reserveHoldingDays: 30,
     maxReservePercentage: 0.30,
     maxExposureLimit: 50000,
     autoPauseNewOrders: true,
@@ -475,14 +453,10 @@ async function runTests() {
     db.balances.push({ id: 'b1', sellerId: 's1', availableBalance: dec(0), pendingBalance: dec(10000), withdrawnBalance: dec(0), outstandingCommission: dec(0), currency: 'YER' });
     db.riskProfiles.push({ id: 'rp1', sellerId: 's1', riskTier: 'NORMAL', reservePercentage: dec(0.10), reserveHoldingDays: 30, totalReservedBalance: dec(0), totalDebtRecovered: dec(0), totalUnsecuredExposure: dec(0) });
 
-    // TEST 1: Successful confirmed prepaid delivery moves 90% to available, holds 10% reserve for EXACTLY 72 hours (3 days), NO bogus negative COMMISSION row
-    console.log('[1] Prepaid delivery & exact 72-hour reserve creation');
-    const deliveredAtP1 = new Date(Date.now() - 1000);
-    db.orders.push({ id: 'o-prepaid-1', orderNumber: 'ORD-P1', payment: { method: 'YEMENI_WALLET', status: 'PAID', paidAt: new Date(deliveredAtP1.getTime() - 3600_000) } });
-    db.sellerOrders.push({ id: 'so-prepaid-1', orderId: 'o-prepaid-1', sellerId: 's1', status: 'DELIVERED', sellerPayout: dec(10000), deliveredAt: deliveredAtP1, order: db.orders[0] });
-
+    // TEST 1: Successful prepaid delivery moves 90% to available, holds 10% reserve for 30 days, NO bogus negative COMMISSION row
+    console.log('[1] Prepaid delivery & reserve creation');
     const policyOn = await SellerReserveService.resolveEffectiveReservePolicy(client, 's1');
-    assert(policyOn.enabled && policyOn.reservePercentage === 0.1 && policyOn.holdingDays === 3 && policyOn.holdingHours === 72, 'Reserve policy enabled with preserved 10% / strictly 72h (3d) even if profile had legacy 30d');
+    assert(policyOn.enabled && policyOn.reservePercentage === 0.1 && policyOn.holdingDays === 30, 'Reserve policy enabled with 10% / 30d');
 
     await db.runTx(async (tx) => {
       const payout = dec(10000);
@@ -498,8 +472,8 @@ async function runTests() {
         orderNumber: 'ORD-P1',
         payoutAmount: 10000,
         reserveAmount: reserveAmt,
-        reservePercentage: policyOn.reservePercentage,
-        deliveredAt: deliveredAtP1,
+        reservePercentage: 0.10,
+        holdingDays: 30,
       });
       await tx.sellerTransaction.create({
         data: {
@@ -524,46 +498,7 @@ async function runTests() {
     assert(TaxMath.toNumber(bal1.pendingBalance) === 0, 'Prepaid delivery decrements pendingBalance to 0');
     assert(TaxMath.toNumber(bal1.availableBalance) === 9000, 'Prepaid delivery credits 9,000 YER (90%) to availableBalance');
     assert(db.reserves.length === 1 && TaxMath.toNumber(db.reserves[0].amount) === 1000, '10% reserve (1,000 YER) allocated');
-    assert(
-      db.reserves[0].holdingDays === 3 &&
-      db.reserves[0].releaseEligibleAt.getTime() === deliveredAtP1.getTime() + RESERVE_HOLDING_MS,
-      'releaseEligibleAt is EXACTLY deliveredAt + 72 hours'
-    );
     assert(db.txs.filter((t) => t.type === 'COMMISSION').length === 0, 'Prepaid delivery does NOT post non-cash negative COMMISSION ledger row');
-
-    // TEST 1B: COD and unconfirmed/unpaid prepaid orders MUST NEVER create reserves
-    console.log('[1B] COD & unconfirmed prepaid reserve exclusion');
-    db.orders.push({ id: 'o-cod-ex', orderNumber: 'ORD-COD-EX', payment: { method: 'CASH_ON_DELIVERY', status: 'PAID', paidAt: new Date() } });
-    db.sellerOrders.push({ id: 'so-cod-ex', orderId: 'o-cod-ex', sellerId: 's1', status: 'DELIVERED', sellerPayout: dec(5000), deliveredAt: new Date(), order: db.orders[db.orders.length - 1] });
-    const codSkip = await db.runTx((tx) =>
-      SellerReserveService.allocateReserveFromDeliveredOrder(tx, {
-        sellerId: 's1',
-        sellerOrderId: 'so-cod-ex',
-        orderNumber: 'ORD-COD-EX',
-        payoutAmount: 5000,
-        reserveAmount: 500,
-        reservePercentage: 0.10,
-      })
-    );
-    db.orders.push({ id: 'o-unpaid', orderNumber: 'ORD-UNPAID', payment: { method: 'YEMENI_WALLET', status: 'PENDING', paidAt: null } });
-    db.sellerOrders.push({ id: 'so-unpaid', orderId: 'o-unpaid', sellerId: 's1', status: 'DELIVERED', sellerPayout: dec(5000), deliveredAt: new Date(), order: db.orders[db.orders.length - 1] });
-    const unpaidSkip = await db.runTx((tx) =>
-      SellerReserveService.allocateReserveFromDeliveredOrder(tx, {
-        sellerId: 's1',
-        sellerOrderId: 'so-unpaid',
-        orderNumber: 'ORD-UNPAID',
-        payoutAmount: 5000,
-        reserveAmount: 500,
-        reservePercentage: 0.10,
-      })
-    );
-    assert(codSkip.status === 'SKIPPED' && unpaidSkip.status === 'SKIPPED' && db.reserves.length === 1, 'COD and unconfirmed/unpaid prepaid orders create 0 reserves');
-
-    // TEST 1C: Exact 72-hour maturity boundary (71h 59m 59s NOT released!)
-    console.log('[1C] Exact 72-hour maturity boundary');
-    db.reserves[0].releaseEligibleAt = new Date(Date.now() + 1000); // 1 second before maturity
-    const relEarly = await SellerReserveService.processEligibleReserveReleases('SYSTEM_SCHEDULER');
-    assert(relEarly.processedCount === 0 && db.reserves[0].status === 'RESERVED', 'Reserve is NOT released before exact 72-hour maturity');
 
     // TEST 2: Duplicate delivery reserve allocation is idempotent
     console.log('[2] Duplicate delivery idempotency');
@@ -575,6 +510,7 @@ async function runTests() {
         payoutAmount: 10000,
         reserveAmount: 1000,
         reservePercentage: 0.10,
+        holdingDays: 30,
       })
     );
     assert(db.reserves.length === 1 && dupRes.amount === 1000, 'Duplicate reserve allocation returns existing row without double-holding');
@@ -618,71 +554,15 @@ async function runTests() {
     assert(relDisp.processedCount === 0, 'Open dispute prevents mature reserve release');
     assert(db.reserves.find((r) => r.id === 'res-dispute').status === 'DISPUTED', 'Disputed mature reserve transitions to DISPUTED status');
 
-    // Close dispute, test refund/reversal protections, then multi-debt FIFO recovery!
-    console.log('[5] Refund, reversal, historical 30d & FIFO debt recovery protections');
+    // Close dispute, add debt -> debt recovered FIFO, remainder released!
+    console.log('[5] Outstanding debt recovery from mature reserve');
     db.disputes[0].status = 'RESOLVED';
-
-    // Historical 30-day reserve not yet mature must NOT be released early
-    db.reserves.push({
-      id: 'res-legacy-30d',
-      sellerId: 's1',
-      amount: dec(400),
-      currency: 'YER',
-      holdingDays: 30,
-      releaseEligibleAt: new Date(Date.now() + 20 * 86400_000),
-      status: 'RESERVED',
-      createdAt: new Date(Date.now() - 10 * 86400_000),
-    });
-
-    // Refunded order reserve must CANCEL instead of releasing profit
-    db.orders.push({ id: 'o-ref', orderNumber: 'ORD-REF', payment: { method: 'YEMENI_WALLET', status: 'REFUNDED', paidAt: new Date() } });
-    db.sellerOrders.push({ id: 'so-ref', orderId: 'o-ref', sellerId: 's1', status: 'REFUNDED', sellerPayout: dec(0), deliveredAt: new Date(Date.now() - 4 * 86400_000), order: db.orders[db.orders.length - 1] });
-    db.reserves.push({
-      id: 'res-refunded',
-      sellerId: 's1',
-      originatingSellerOrderId: 'so-ref',
-      amount: dec(300),
-      currency: 'YER',
-      holdingDays: 3,
-      releaseEligibleAt: new Date(Date.now() - 3600_000),
-      status: 'RESERVED',
-      createdAt: new Date(Date.now() - 4 * 86400_000),
-    });
-
-    // Reversed settlement reserve must mark REVERSED instead of releasing profit
-    db.settlements.push({ id: 'stl-rev', status: 'REVERSED' });
-    db.reserves.push({
-      id: 'res-reversed',
-      sellerId: 's1',
-      settlementId: 'stl-rev',
-      amount: dec(200),
-      currency: 'YER',
-      holdingDays: 3,
-      releaseEligibleAt: new Date(Date.now() - 3600_000),
-      status: 'RESERVED',
-      createdAt: new Date(Date.now() - 4 * 86400_000),
-    });
-
-    // Multi-debt FIFO: oldest debt (200) paid fully first, newer debt (200) paid partially (100), remainder (200) credited!
-    const tOld = new Date(Date.now() - 5 * 86400_000);
-    const tNew = new Date(Date.now() - 1 * 86400_000);
-    db.outstandings.push(
-      { id: 'debt-new', sellerId: 's1', sourceType: 'REFUND_LIABILITY', amount: dec(200), paidAmount: dec(0), remainingAmount: dec(200), status: 'OPEN', createdAt: tNew },
-      { id: 'debt-old', sellerId: 's1', sourceType: 'COD_OBLIGATION', amount: dec(200), paidAmount: dec(0), remainingAmount: dec(200), status: 'OPEN', createdAt: tOld }
-    );
-    db.balances[0].outstandingCommission = dec(400);
-    db.riskProfiles[0].totalReservedBalance = dec(500 + 400 + 300 + 200);
+    db.outstandings.push({ id: 'debt-1', sellerId: 's1', sourceType: 'REFUND_LIABILITY', amount: dec(300), paidAmount: dec(0), remainingAmount: dec(300), status: 'OPEN', createdAt: new Date() });
+    db.balances[0].outstandingCommission = dec(300);
     const relDebt = await SellerReserveService.processEligibleReserveReleases('SYSTEM_SCHEDULER');
-    assert(relDebt.processedCount === 1 && relDebt.appliedToDebtAmount === 400 && relDebt.releasedAmount === 100, 'Mature 500 reserve pays both debts FIFO (200+200) and releases 100 remainder');
-    assert(db.reserves.find((r) => r.id === 'res-legacy-30d').status === 'RESERVED', 'Historical 30-day reserve is NOT rewritten or released early');
-    assert(db.reserves.find((r) => r.id === 'res-refunded').status === 'REVERSED', 'REFUNDED order reserve is REVERSED (never credited as profit)');
-    assert(db.reserves.find((r) => r.id === 'res-reversed').status === 'REVERSED', 'REVERSED settlement reserve is marked REVERSED (never credited as profit)');
-    assert(db.debtRecoveries[0].outstandingId === 'debt-old' && db.debtRecoveries[1].outstandingId === 'debt-new', 'Debt recovery strictly follows FIFO (oldest debt first)');
-    assert(TaxMath.toNumber(db.balances[0].availableBalance) === 10100, 'Available balance incremented by exact 100 YER remainder');
-    assert(db.outstandings.every((d) => d.status === 'PAID') && TaxMath.toNumber(db.balances[0].outstandingCommission) === 0, 'Debts marked PAID and liability snapshot zeroed');
-    // Remove legacy future reserve so remaining tests stay clean
-    db.reserves = db.reserves.filter((r) => r.id !== 'res-legacy-30d');
-    db.riskProfiles[0].totalReservedBalance = dec(0);
+    assert(relDebt.processedCount === 1 && relDebt.appliedToDebtAmount === 300 && relDebt.releasedAmount === 200, 'Mature reserve pays 300 debt first and releases 200 remainder');
+    assert(TaxMath.toNumber(db.balances[0].availableBalance) === 10200, 'Available balance incremented by exact 200 YER remainder');
+    assert(db.outstandings[0].status === 'PAID' && TaxMath.toNumber(db.balances[0].outstandingCommission) === 0, 'Debt marked PAID and liability snapshot zeroed');
 
     // TEST 6: Scheduler failure isolation (poison-pill reserve does NOT stall other reserves)
     console.log('[6] Scheduler per-allocation failure isolation & recovery');
@@ -735,7 +615,8 @@ async function runTests() {
 
     // TEST 8: Reconciliation excludes legacy informational prepaid COMMISSION rows without touching history
     console.log('[8] Reconciliation handles legacy prepaid COMMISSION rows safely');
-    // so-prepaid-1 was already inserted in [1]; attach legacy informational COMMISSION row
+    db.orders.push({ id: 'o-legacy', orderNumber: 'ORD-LEG', payment: { method: 'YEMENI_WALLET', status: 'PAID' } });
+    db.sellerOrders.push({ id: 'so-prepaid-1', orderId: 'o-legacy', sellerId: 's1', status: 'DELIVERED', sellerPayout: dec(10000), order: db.orders[0] });
     db.txs.push({
       id: 'tx-legacy-comm',
       sellerBalanceId: 'b1',
@@ -788,12 +669,9 @@ async function runTests() {
         standingRes.availableBalance === TaxMath.toNumber(db.balances[0].availableBalance) &&
         standingRes.pendingBalance === TaxMath.toNumber(db.balances[0].pendingBalance) &&
         standingRes.totalReservedBalance === TaxMath.toNumber(db.riskProfiles[0].totalReservedBalance) &&
-        standingRes.withdrawableBalance === standingRes.availableBalance &&
-        standingRes.reserveHoldingDays === 3 &&
-        standingRes.reserveHoldingHours === 72 &&
-        standingRes.reservePolicyVersion === '2.0.0',
-        'getSellerFinancialStanding exposes identical balances and unified 72h (3d) policy v2.0.0',
-        `standing={avail:${standingRes.availableBalance},pend:${standingRes.pendingBalance},res:${standingRes.totalReservedBalance},w:${standingRes.withdrawableBalance},days:${standingRes.reserveHoldingDays},hours:${standingRes.reserveHoldingHours}} db={avail:${TaxMath.toNumber(db.balances[0].availableBalance)},pend:${TaxMath.toNumber(db.balances[0].pendingBalance)},res:${TaxMath.toNumber(db.riskProfiles[0].totalReservedBalance)}}`
+        standingRes.withdrawableBalance === standingRes.availableBalance,
+        'getSellerFinancialStanding exposes identical authoritative available, pending, reserved, and withdrawable balances',
+        `standing={avail:${standingRes.availableBalance},pend:${standingRes.pendingBalance},res:${standingRes.totalReservedBalance},w:${standingRes.withdrawableBalance}} db={avail:${TaxMath.toNumber(db.balances[0].availableBalance)},pend:${TaxMath.toNumber(db.balances[0].pendingBalance)},res:${TaxMath.toNumber(db.riskProfiles[0].totalReservedBalance)}}`
       );
     } finally {
       (prisma as any).sellerBalance = origSellerBal;

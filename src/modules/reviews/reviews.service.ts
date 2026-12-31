@@ -16,6 +16,7 @@ import { RewardsEarningService } from '../rewards/services/rewards-earning.servi
 import { notificationEventBus } from '../notifications/services/event-bus';
 import { NotificationEventFactory } from '../notifications/events/domain-events';
 import { AppType } from '../notifications/notification.types';
+import { OrderStateMachine } from '../orders/order.state-machine';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // REVIEW POLICY DEFAULTS (overridden by SystemSetting table at runtime)
@@ -187,12 +188,15 @@ export async function checkEligibility(userId: string, orderItemId: string): Pro
     };
   }
 
-  // Sync suborder status if parent order was marked DELIVERED
+  // Sync suborder status via OrderStateMachine so financial settlement & pendingBalance release always execute
   if (sellerOrder.status !== SellerOrderStatus.DELIVERED && order.status === OrderStatus.DELIVERED) {
     try {
-      await prisma.sellerOrder.update({
-        where: { id: sellerOrder.id },
-        data: { status: SellerOrderStatus.DELIVERED, deliveredAt: new Date() },
+      await OrderStateMachine.transitionSellerOrder({
+        sellerOrderId: sellerOrder.id,
+        targetStatus: SellerOrderStatus.DELIVERED,
+        changedBy: userId,
+        changedByRole: 'SYSTEM',
+        note: 'مزامنة حالة الطلب الفرعي مع حالة الطلب الرئيسي المكتمل عند التقييم',
       });
     } catch (_) {}
   }

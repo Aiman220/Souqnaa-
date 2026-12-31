@@ -3,7 +3,7 @@
  * 
  * Production-grade engine for automatic Cash on Delivery (COD) financial settlement:
  * - Authoritative backend calculation of COD seller obligations and wallet deductions
- * - Atomic wallet deductions from eligible unreserved balances (preserving 72-hour reserves)
+ * - Atomic wallet deductions from eligible unreserved balances (preserving 30-day reserves)
  * - Automatic seller payment fallback when available balance is insufficient
  * - Integration with existing payment providers (Kuraimi, CashPay, OneCash, Jawali, etc.) and deposits
  * - Admin manual payment verification and electronic provider callback verification
@@ -138,7 +138,7 @@ export class SellerCodSettlementService {
    * walletDeduction = MIN(eligibleWalletBalance, obligationAmount)
    * remainingObligation = obligationAmount - walletDeduction
    * 
-   * Eligible wallet balance excludes reserved funds (e.g. 72-hour reserve allocations),
+   * Eligible wallet balance excludes reserved funds (e.g. 30-day reserve allocations),
    * pending settlements, and restricted balances. Never creates a negative wallet balance.
    */
   public static async processCodOrderObligation(

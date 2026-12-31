@@ -16,11 +16,6 @@ import { remoteConfigService } from '../remote-config/remote-config.service';
 import { SellerCodSettlementService } from './seller-cod-settlement.service';
 import { CustomerCodEligibilityService, CodEligibilityResult } from '../payments/customer-cod-eligibility.service';
 import { TaxMath } from '../tax/tax.math';
-import {
-  RESERVE_POLICY_VERSION,
-  RESERVE_HOLDING_HOURS,
-  RESERVE_HOLDING_DAYS,
-} from './seller-reserve-policy';
 
 export interface FinancialRiskThresholds {
   warningThreshold: number;        // e.g. 5,000 YER
@@ -31,9 +26,8 @@ export interface FinancialRiskThresholds {
   warningEnabled: boolean;
   autoUnblockEnabled: boolean;
   partialDepositEnabled: boolean;
-  baseReservePercentage: number;   // e.g. 0.10 (10% baseline, preserved from config)
-  reserveHoldingDays: number;      // Always 3 days (72 hours) under policy v2.0.0
-  reserveHoldingHours: number;     // Always 72 hours under policy v2.0.0
+  baseReservePercentage: number;   // e.g. 0.10 (10% baseline)
+  reserveHoldingDays: number;      // e.g. 30 days
   maxReservePercentage: number;    // e.g. 0.30 (30% cap)
   maxExposureLimit: number;        // e.g. 50,000 YER
   autoPauseNewOrders: boolean;     // e.g. true
@@ -133,8 +127,6 @@ export interface SellerFinancialStanding {
   riskScore: number;
   reservePercentage: number;
   reserveHoldingDays: number;
-  reserveHoldingHours: number;
-  reservePolicyVersion: string;
   thresholds: FinancialRiskThresholds;
   amountNeededToUnblock: number;
   openOutstandingsCount: number;
@@ -153,14 +145,9 @@ export interface SellerFinancialStanding {
     reservePercentage: number;
     riskTier: string;
     holdingDays: number;
-    holdingHours: number;
     releaseEligibleAt: Date;
-    releasedAt?: Date | null;
-    appliedToDebtAt?: Date | null;
-    originatingSellerOrderId?: string | null;
     status: string;
     reason?: string | null;
-    createdAt?: Date;
   }>;
   debtRecoveryAllocations?: Array<{
     id: string;
@@ -239,9 +226,8 @@ export class SellerFinancialRiskService {
     warningEnabled: true,
     autoUnblockEnabled: true,
     partialDepositEnabled: true,
-    baseReservePercentage: 0.10,     // 10% baseline (overridable via SystemSetting / seller risk profile)
-    reserveHoldingDays: RESERVE_HOLDING_DAYS,   // 3 days (exactly 72 hours)
-    reserveHoldingHours: RESERVE_HOLDING_HOURS, // 72 hours
+    baseReservePercentage: 0.10,     // 10% baseline
+    reserveHoldingDays: 30,          // 30 days baseline
     maxReservePercentage: 0.30,      // 30% cap
     maxExposureLimit: 50000,         // 50,000 YER cap
     autoPauseNewOrders: true,
@@ -309,9 +295,7 @@ export class SellerFinancialRiskService {
         autoUnblockEnabled: isAutoUnblockActive,
         partialDepositEnabled: isPartialActive,
         baseReservePercentage: this.parseFinitePositive(settingMap.get('seller_base_reserve_percentage'), this.DEFAULT_THRESHOLDS.baseReservePercentage),
-        // Unified reserve policy v2.0.0: holding period is strictly 72 hours (3 days) from delivery
-        reserveHoldingDays: RESERVE_HOLDING_DAYS,
-        reserveHoldingHours: RESERVE_HOLDING_HOURS,
+        reserveHoldingDays: Math.max(0, Math.trunc(this.parseFinitePositive(settingMap.get('seller_reserve_holding_days'), this.DEFAULT_THRESHOLDS.reserveHoldingDays))),
         maxReservePercentage: this.parseFinitePositive(settingMap.get('seller_max_reserve_percentage'), this.DEFAULT_THRESHOLDS.maxReservePercentage),
         maxExposureLimit: this.parseFinitePositive(settingMap.get('seller_max_exposure_limit'), this.DEFAULT_THRESHOLDS.maxExposureLimit),
         autoPauseNewOrders: isAutoPauseOrders,
@@ -410,7 +394,7 @@ export class SellerFinancialRiskService {
       compositeScore,
       riskTier,
       reservePercentage,
-      holdingDays: RESERVE_HOLDING_DAYS,
+      holdingDays: thresholds.reserveHoldingDays,
     };
   }
 
@@ -627,8 +611,7 @@ export class SellerFinancialRiskService {
         riskTier,
         riskScore: compositeScore,
         reservePercentage,
-        reserveHoldingDays: RESERVE_HOLDING_DAYS,
-        policyVersion: RESERVE_POLICY_VERSION,
+        reserveHoldingDays: thresholds.reserveHoldingDays,
         maxReservePercentage: thresholds.maxReservePercentage,
         maxExposureLimit: thresholds.maxExposureLimit,
         totalReservedBalance,
@@ -642,8 +625,7 @@ export class SellerFinancialRiskService {
         riskTier,
         riskScore: compositeScore,
         reservePercentage,
-        reserveHoldingDays: RESERVE_HOLDING_DAYS,
-        policyVersion: RESERVE_POLICY_VERSION,
+        reserveHoldingDays: thresholds.reserveHoldingDays,
         maxReservePercentage: thresholds.maxReservePercentage,
         maxExposureLimit: thresholds.maxExposureLimit,
         totalReservedBalance,
@@ -1127,9 +1109,7 @@ export class SellerFinancialRiskService {
       seller.riskProfile?.reservePercentage !== null && seller.riskProfile?.reservePercentage !== undefined
         ? TaxMath.toNumber(seller.riskProfile.reservePercentage, 8)
         : thresholds.baseReservePercentage;
-    // Unified reserve policy v2.0.0: holding period is strictly 72 hours (3 days) from delivery
-    const reserveHoldingDays = RESERVE_HOLDING_DAYS;
-    const reserveHoldingHours = RESERVE_HOLDING_HOURS;
+    const reserveHoldingDays = seller.riskProfile?.reserveHoldingDays ?? thresholds.reserveHoldingDays;
     const newOrdersPaused = seller.riskProfile?.newOrdersPaused ?? isRestricted;
     const withdrawalsRestricted = seller.riskProfile?.withdrawalsRestricted ?? isRestricted;
 
@@ -1377,8 +1357,6 @@ export class SellerFinancialRiskService {
       riskScore,
       reservePercentage,
       reserveHoldingDays,
-      reserveHoldingHours,
-      reservePolicyVersion: RESERVE_POLICY_VERSION,
       thresholds,
       amountNeededToUnblock,
       openOutstandingsCount: openOutstandings.length,
@@ -1390,33 +1368,17 @@ export class SellerFinancialRiskService {
         triggeredAt: r.triggeredAt,
         metadata: r.metadata ? JSON.parse(r.metadata) : null,
       })),
-      reserveAllocations: (seller.reserveAllocations || []).map((ra: any) => {
-        let metaHoldingHours: number | null = null;
-        if (ra.metadata) {
-          try {
-            const parsed = JSON.parse(ra.metadata);
-            if (typeof parsed?.holdingHours === 'number' && Number.isFinite(parsed.holdingHours)) {
-              metaHoldingHours = parsed.holdingHours;
-            }
-          } catch (_) {}
-        }
-        return {
-          id: ra.id,
-          amount: TaxMath.toNumber(ra.amount),
-          currency: ra.currency,
-          reservePercentage: TaxMath.toNumber(ra.reservePercentage, 8),
-          riskTier: ra.riskTier,
-          holdingDays: ra.holdingDays,
-          holdingHours: metaHoldingHours ?? ra.holdingDays * 24,
-          releaseEligibleAt: ra.releaseEligibleAt,
-          releasedAt: ra.releasedAt ?? null,
-          appliedToDebtAt: ra.appliedToDebtAt ?? null,
-          originatingSellerOrderId: ra.originatingSellerOrderId ?? null,
-          status: ra.status,
-          reason: ra.reason,
-          createdAt: ra.createdAt,
-        };
-      }),
+      reserveAllocations: (seller.reserveAllocations || []).map((ra: any) => ({
+        id: ra.id,
+        amount: TaxMath.toNumber(ra.amount),
+        currency: ra.currency,
+        reservePercentage: TaxMath.toNumber(ra.reservePercentage, 8),
+        riskTier: ra.riskTier,
+        holdingDays: ra.holdingDays,
+        releaseEligibleAt: ra.releaseEligibleAt,
+        status: ra.status,
+        reason: ra.reason,
+      })),
       debtRecoveryAllocations: (seller.debtRecoveryAllocations || []).map((dra: any) => ({
         id: dra.id,
         amount: TaxMath.toNumber(dra.amount),
