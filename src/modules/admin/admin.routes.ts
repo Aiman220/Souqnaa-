@@ -2313,28 +2313,71 @@ router.patch('/orders/:id/status', async (req: Request, res: Response, next: Nex
     if (!status) throw new AppError('الحالة الجديدة مطلوبة', 400);
     if (!reason) throw new AppError('سبب تغيير الحالة مطلوب للرقابة', 400);
 
-    const updated = await prisma.$transaction(async (tx) => {
-      const o = await tx.order.update({
-        where: { id },
-        data: { status: status as OrderStatus },
-      });
+    const targetStatus = String(status).trim() as OrderStatus;
+    if (!Object.values(OrderStatus).includes(targetStatus)) {
+      throw new AppError(`حالة الطلب غير صالحة: ${status}`, 400);
+    }
 
-      await tx.orderStatusHistory.create({
-        data: {
-          orderId: id,
-          toStatus: String(status),
-          status: status as any,
+    const existingOrder = await prisma.order.findFirst({
+      where: { OR: [{ id }, { orderNumber: id }] },
+      include: { sellerOrders: true },
+    });
+    if (!existingOrder) throw new AppError('الطلب غير موجود', 404);
+
+    let updated: any;
+    const repairedSubOrderIds: string[] = [];
+
+    if (existingOrder.status === targetStatus) {
+      // Repair desynced orders where parent status was previously updated directly
+      // without transitioning child SellerOrders through OrderStateMachine (e.g.
+      // parent DELIVERED while child suborder remained SHIPPED with pendingBalance held).
+      for (const so of existingOrder.sellerOrders) {
+        if (so.status === targetStatus) continue;
+        if (targetStatus === OrderStatus.DELIVERED && so.status !== SellerOrderStatus.SHIPPED) {
+          continue;
+        }
+        if (!OrderStateMachine.isValidTransition(String(so.status), String(targetStatus))) {
+          continue;
+        }
+        await OrderStateMachine.transitionSellerOrder({
+          sellerOrderId: so.id,
+          targetStatus: targetStatus as unknown as SellerOrderStatus,
           changedBy: req.user!.userId,
           changedByRole: 'ADMIN',
-          note: `تغيير إداري: ${reason}`,
-        },
+          reason: String(reason),
+          note: `تغيير إداري (مزامنة الطلب الفرعي): ${reason}`,
+        });
+        repairedSubOrderIds.push(so.id);
+      }
+
+      if (targetStatus === OrderStatus.DELIVERED && !existingOrder.deliveredAt) {
+        updated = await prisma.order.update({
+          where: { id: existingOrder.id },
+          data: { deliveredAt: new Date() },
+        });
+      } else {
+        updated = await prisma.order.findUnique({ where: { id: existingOrder.id } });
+      }
+    } else {
+      const transitionResult: any = await OrderStateMachine.transitionOrder({
+        orderId: existingOrder.id,
+        targetStatus,
+        changedBy: req.user!.userId,
+        changedByRole: 'ADMIN',
+        reason: String(reason),
+        note: `تغيير إداري: ${reason}`,
       });
+      updated = transitionResult?.updatedOrder ?? transitionResult;
+    }
 
-      return o;
-    });
-
-    await logAdminAction(req.user?.userId, 'ORDER_STATUS_CHANGED', 'orders', { orderId: id, newStatus: status, reason }, req);
-    ResponseUtil.success(res, updated, `تم تحديث حالة الطلب إلى ${status}`);
+    await logAdminAction(
+      req.user?.userId,
+      'ORDER_STATUS_CHANGED',
+      'orders',
+      { orderId: existingOrder.id, newStatus: targetStatus, reason, repairedSubOrderIds },
+      req
+    );
+    ResponseUtil.success(res, updated, `تم تحديث حالة الطلب إلى ${targetStatus}`);
   } catch (error) {
     next(error);
   }
