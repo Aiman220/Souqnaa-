@@ -1,7 +1,6 @@
 import { prisma } from '../../../database/prisma';
-import { redis } from '../../../database/redis';
 import { formatProductsForClient } from '../../../utils/product-formatter.util';
-import { normalizeArabic, getSearchTokensWithAliases } from '../utils/arabic-normalizer.util';
+import { getSearchTokensWithAliases } from '../utils/arabic-normalizer.util';
 import { catalogVisualIndexService } from './catalog-visual-index.service';
 import { VisualFeatureVector } from './image-hasher.util';
 
@@ -16,7 +15,9 @@ export interface VisualSearchContext {
   maxPrice?: number;
   inStock?: boolean;
   limit?: number;
+  page?: number;
   serviceableStoreIds?: string[];
+  signal?: AbortSignal;
 }
 
 export interface VisualSearchResult {
@@ -37,12 +38,26 @@ export interface IVisualSearchProvider {
   search(context: VisualSearchContext): Promise<VisualSearchResult>;
 }
 
+function isProductActuallyInStock(p: any): boolean {
+  const invAvailable =
+    p.inventory && typeof p.inventory.quantity === 'number'
+      ? p.inventory.quantity - Math.max(0, p.inventory.reserved || 0)
+      : null;
+  if (invAvailable !== null && invAvailable > 0) return true;
+  if (Array.isArray(p.variants) && p.variants.some((v: any) => (v.stockQuantity || 0) > 0)) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Production-ready Real Visual Search Provider.
- * 
- * Directly matches uploaded photos against real product images stored in Cloudflare R2
- * storage and the PostgreSQL catalog database using perceptual hash (dHash) & color similarity.
- * Labels matches honestly into Exact Matches ('أفضل تطابق') and Similar Products ('منتجات مشابهة').
+ * Production Real Visual Search Provider.
+ *
+ * Matches uploaded photos against indexed catalog product images using SHA-256 exact match,
+ * multi-scale perceptual difference hashing (64/256-bit + center-crop), average hashing, and
+ * rotation-invariant foreground RGB color histograms.
+ * Strictly excludes inactive, suspended, and out-of-stock products (accounting for reserved stock).
+ * Never silently falls back to text search when only an image was supplied.
  */
 export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
   readonly name = 'RuleBasedVisualSearchProvider';
@@ -53,7 +68,11 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
 
   async search(context: VisualSearchContext): Promise<VisualSearchResult> {
     const queryId = `vs_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-    const limit = context.limit || 24;
+    const limit = Math.min(Math.max(context.limit || 24, 1), 50);
+    const page = Math.max(context.page || 1, 1);
+    const offset = (page - 1) * limit;
+    const hasImage = Boolean(context.buffer && context.buffer.length > 0);
+    const hasText = Boolean(context.textQuery && context.textQuery.trim().length > 0);
 
     if (context.serviceableStoreIds !== undefined && context.serviceableStoreIds.length === 0) {
       return {
@@ -61,15 +80,22 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
         provider: this.name,
         detectedTags: [],
         suggestedCategories: [],
+        bestMatch: null,
         similarProducts: [],
         products: [],
-        metadata: { emptyServiceableStores: true },
+        metadata: {
+          imageProvided: hasImage,
+          matchMode: hasImage ? (hasText ? 'HYBRID' : 'VISUAL') : 'TEXT',
+          emptyServiceableStores: true,
+        },
       };
     }
 
     const detectedTags: string[] = [];
     let detectedCategory: { id: string; nameAr: string; nameEn: string; slug: string } | undefined;
     let queryFeatures: VisualFeatureVector | undefined;
+    let preprocessMs = 0;
+    let matchMs = 0;
     let visualMatches: Array<{
       productId: string;
       score: number;
@@ -78,21 +104,30 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
       matchType: 'EXACT' | 'SIMILAR' | 'RELATED';
     }> = [];
 
-    // 1. Real Visual Image Matching against Storage
-    if (context.buffer && context.buffer.length > 0) {
+    // 1. Real Visual Image Matching against Indexed Catalog Images
+    // Fetch a wider candidate pool so downstream visibility/stock/location filters do not starve results
+    if (hasImage && context.buffer) {
+      const candidateLimit = Math.min(Math.max((offset + limit) * 4, 120), 200);
       const visualResult = await catalogVisualIndexService.findVisuallySimilarProducts(
         context.buffer,
         {
           categoryId: context.categoryId,
-          limit,
+          limit: candidateLimit,
+          signal: context.signal,
         }
       );
       visualMatches = visualResult.matches;
       queryFeatures = visualResult.queryFeatures;
+      preprocessMs = visualResult.preprocessMs;
+      matchMs = visualResult.matchMs;
     }
 
-    // 2. Extract hints from customer text query if provided
-    if (context.textQuery && context.textQuery.trim().length > 0) {
+    if (context.signal?.aborted) {
+      throw new Error('VISUAL_SEARCH_ABORTED');
+    }
+
+    // 2. Extract optional text refinement hints (only when explicitly supplied by user)
+    if (hasText && context.textQuery) {
       const textHints = getSearchTokensWithAliases(context.textQuery.trim());
       for (const h of textHints) {
         if (!detectedTags.includes(h)) {
@@ -101,7 +136,7 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
       }
     }
 
-    // 3. Resolve category and its descendant hierarchy if provided
+    // 3. Resolve category and its active descendant hierarchy if provided
     let targetCategoryIds: string[] | undefined;
     if (context.categoryId) {
       const targetCategory = await prisma.category.findFirst({
@@ -109,7 +144,12 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
           OR: [{ id: context.categoryId }, { slug: context.categoryId }],
           isActive: true,
         },
-        include: { children: { select: { id: true } } },
+        include: {
+          children: {
+            where: { isActive: true },
+            select: { id: true },
+          },
+        },
       });
       if (targetCategory) {
         detectedCategory = {
@@ -119,14 +159,40 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
           slug: targetCategory.slug,
         };
         targetCategoryIds = [targetCategory.id, ...targetCategory.children.map(c => c.id)];
+      } else {
+        // Requested category does not exist / is inactive — return empty honestly
+        return {
+          queryId,
+          provider: this.name,
+          detectedTags,
+          suggestedCategories: [],
+          bestMatch: null,
+          similarProducts: [],
+          products: [],
+          metadata: {
+            imageProvided: hasImage,
+            matchMode: hasImage ? (hasText ? 'HYBRID' : 'VISUAL') : 'TEXT',
+            totalMatched: 0,
+            visualMatchesCount: 0,
+            noVisualMatches: true,
+            preprocessMs,
+            matchMs,
+          },
+        };
       }
     }
 
-    // 4. Retrieve matching products from database based on real visual ranking
-    let products: any[] = [];
-    const matchMetadataMap = new Map<string, { isExactMatch: boolean; matchType: string; score: number; distance: number }>();
+    const tDbStart = performance.now();
+
+    // 4. Retrieve matching products from database enforcing full marketplace visibility rules
+    const visualMatchIds = new Set<string>();
+    const matchMetadataMap = new Map<
+      string,
+      { isExactMatch: boolean; matchType: string; score: number; distance: number }
+    >();
 
     for (const m of visualMatches) {
+      visualMatchIds.add(m.productId);
       matchMetadataMap.set(m.productId, {
         isExactMatch: m.isExactMatch,
         matchType: m.matchType,
@@ -135,28 +201,47 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
       });
     }
 
+    const baseVisibilityWhere: any = {
+      isActive: true,
+      isSuspended: false,
+      store: { isActive: true },
+      category: { isActive: true },
+    };
+
+    if (context.serviceableStoreIds && context.serviceableStoreIds.length > 0) {
+      baseVisibilityWhere.storeId = { in: context.serviceableStoreIds };
+    }
+
+    if (context.minPrice != null || context.maxPrice != null) {
+      baseVisibilityWhere.price = {};
+      if (context.minPrice != null && !isNaN(context.minPrice) && context.minPrice >= 0) {
+        baseVisibilityWhere.price.gte = context.minPrice;
+      }
+      if (context.maxPrice != null && !isNaN(context.maxPrice) && context.maxPrice >= 0) {
+        baseVisibilityWhere.price.lte = context.maxPrice;
+      }
+    }
+
+    if (targetCategoryIds && targetCategoryIds.length > 0) {
+      baseVisibilityWhere.categoryId = { in: targetCategoryIds };
+    }
+
+    const productInclude = {
+      store: { select: { id: true, name: true, logo: true, isVerified: true } },
+      category: { select: { id: true, nameAr: true, nameEn: true, slug: true } },
+      images: { orderBy: { sortOrder: 'asc' as const } },
+      variants: true,
+      inventory: { select: { quantity: true, reserved: true } },
+      ratingSummary: true,
+    };
+
+    let visualProducts: any[] = [];
     if (visualMatches.length > 0) {
       const matchedIds = visualMatches.map(m => m.productId);
-
       const where: any = {
+        ...baseVisibilityWhere,
         id: { in: matchedIds },
-        isActive: true,
-        isSuspended: false,
       };
-
-      if (context.serviceableStoreIds && context.serviceableStoreIds.length > 0) {
-        where.storeId = { in: context.serviceableStoreIds };
-      }
-
-      if (context.minPrice != null || context.maxPrice != null) {
-        where.price = {};
-        if (context.minPrice != null && !isNaN(context.minPrice) && context.minPrice >= 0) {
-          where.price.gte = context.minPrice;
-        }
-        if (context.maxPrice != null && !isNaN(context.maxPrice) && context.maxPrice >= 0) {
-          where.price.lte = context.maxPrice;
-        }
-      }
 
       if (context.inStock) {
         where.OR = [
@@ -165,84 +250,74 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
         ];
       }
 
-      if (targetCategoryIds && targetCategoryIds.length > 0) {
-        where.categoryId = { in: targetCategoryIds };
-      }
-
       const fetchedProducts = await prisma.product.findMany({
         where,
-        include: {
-          store: { select: { id: true, name: true, logo: true, isVerified: true } },
-          category: { select: { id: true, nameAr: true, nameEn: true, slug: true } },
-          images: { orderBy: { sortOrder: 'asc' } },
-          variants: true,
-          inventory: { select: { quantity: true } },
-          ratingSummary: true,
-        },
+        include: productInclude,
       });
 
-      // Preserve exact visual similarity rank order
       const productMap = new Map(fetchedProducts.map(p => [p.id, p]));
       for (const m of visualMatches) {
         const prod = productMap.get(m.productId);
-        if (prod) {
-          products.push(prod);
-        }
+        if (!prod) continue;
+        if (context.inStock && !isProductActuallyInStock(prod)) continue;
+        visualProducts.push(prod);
       }
     }
 
-    // 5. If text query was provided and visual matches are fewer than requested limit, fill with genuine text-matched items
-    if (products.length < limit && detectedTags.length > 0) {
-      const existingIds = products.map(p => p.id);
-      const fallbackWhere: any = {
-        isActive: true,
-        isSuspended: false,
-        id: { notIn: existingIds },
+    // 5. Text refinement / explicit text-only query.
+    // IMPORTANT: Never silently fall back to text search when only an image was supplied.
+    let textProducts: any[] = [];
+    const shouldQueryText = hasText && detectedTags.length > 0 && visualProducts.length < offset + limit;
+    if (shouldQueryText && !context.signal?.aborted) {
+      const existingIds = visualProducts.map(p => p.id);
+      const textWhere: any = {
+        ...baseVisibilityWhere,
+        ...(existingIds.length > 0 ? { id: { notIn: existingIds } } : {}),
+        AND: [
+          {
+            OR: detectedTags.map(tag => ({
+              OR: [
+                { nameAr: { contains: tag, mode: 'insensitive' } },
+                { nameEn: { contains: tag, mode: 'insensitive' } },
+                { descriptionAr: { contains: tag, mode: 'insensitive' } },
+                { descriptionEn: { contains: tag, mode: 'insensitive' } },
+              ],
+            })),
+          },
+          ...(context.inStock
+            ? [
+                {
+                  OR: [
+                    { inventory: { quantity: { gt: 0 } } },
+                    { variants: { some: { stockQuantity: { gt: 0 } } } },
+                  ],
+                },
+              ]
+            : []),
+        ],
       };
 
-      if (targetCategoryIds && targetCategoryIds.length > 0) {
-        fallbackWhere.categoryId = { in: targetCategoryIds };
-      }
-
-      if (context.minPrice != null || context.maxPrice != null) {
-        fallbackWhere.price = {};
-        if (context.minPrice != null && !isNaN(context.minPrice) && context.minPrice >= 0) {
-          fallbackWhere.price.gte = context.minPrice;
-        }
-        if (context.maxPrice != null && !isNaN(context.maxPrice) && context.maxPrice >= 0) {
-          fallbackWhere.price.lte = context.maxPrice;
-        }
-      }
-
-      fallbackWhere.OR = detectedTags.map(tag => ({
-        OR: [
-          { nameAr: { contains: tag, mode: 'insensitive' } },
-          { nameEn: { contains: tag, mode: 'insensitive' } },
-          { descriptionAr: { contains: tag, mode: 'insensitive' } },
-          { descriptionEn: { contains: tag, mode: 'insensitive' } },
-        ],
-      }));
-
       const moreProducts = await prisma.product.findMany({
-        where: fallbackWhere,
-        take: limit - products.length,
+        where: textWhere,
+        take: (offset + limit) - visualProducts.length + (context.inStock ? 20 : 0),
         orderBy: [{ isFeatured: 'desc' }, { soldCount: 'desc' }],
-        include: {
-          store: { select: { id: true, name: true, logo: true, isVerified: true } },
-          category: { select: { id: true, nameAr: true, nameEn: true, slug: true } },
-          images: { orderBy: { sortOrder: 'asc' } },
-          variants: true,
-          inventory: { select: { quantity: true } },
-          ratingSummary: true,
-        },
+        include: productInclude,
       });
 
-      products = [...products, ...moreProducts];
+      textProducts = context.inStock
+        ? moreProducts.filter(isProductActuallyInStock)
+        : moreProducts;
     }
 
-    // 6. Aggregate category chips
+    const dbMs = Math.round((performance.now() - tDbStart) * 10) / 10;
+
+    const allMatchedProducts = [...visualProducts, ...textProducts];
+    const totalMatched = allMatchedProducts.length;
+    const pagedProducts = allMatchedProducts.slice(offset, offset + limit);
+
+    // 6. Aggregate category chips across all matched products
     const categoryCounts = new Map<string, { cat: any; count: number }>();
-    for (const p of products) {
+    for (const p of allMatchedProducts) {
       if (p.category) {
         const existing = categoryCounts.get(p.category.id);
         if (existing) {
@@ -261,12 +336,12 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
         slug: entry.cat.slug,
         count: entry.count,
       }))
-      .slice(0, 5);
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 6);
 
-    // Format for client
-    const formattedProducts = formatProductsForClient(products);
+    // Format for client while preserving contract
+    const formattedProducts = formatProductsForClient(pagedProducts);
 
-    // Attach visual match classification metadata
     let bestMatch: any | null = null;
     const similarProducts: any[] = [];
 
@@ -277,17 +352,21 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
         fp.isExactMatch = matchMeta.isExactMatch;
         fp.visualScore = matchMeta.score;
         fp.visualDistance = matchMeta.distance;
+        fp.matchSource = 'VISUAL';
       } else {
         fp.visualMatchType = 'RELATED';
         fp.isExactMatch = false;
+        fp.matchSource = 'TEXT';
       }
 
-      if (idx === 0 && fp.isExactMatch) {
+      if (page === 1 && idx === 0 && fp.isExactMatch) {
         bestMatch = fp;
       } else {
         similarProducts.push(fp);
       }
     });
+
+    const matchMode = hasImage ? (hasText ? 'HYBRID' : 'VISUAL') : 'TEXT';
 
     return {
       queryId,
@@ -299,30 +378,42 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
       similarProducts,
       products: formattedProducts,
       metadata: {
-        imageProvided: Boolean(context.buffer || context.publicUrl),
+        imageProvided: hasImage,
         mimetype: context.mimetype,
-        totalMatched: products.length,
-        visualMatchesCount: visualMatches.length,
+        matchMode,
+        totalMatched,
+        page,
+        limit,
+        hasMore: offset + pagedProducts.length < totalMatched,
+        visualMatchesCount: visualProducts.length,
+        textMatchesCount: textProducts.length,
         hasExactMatch: Boolean(bestMatch),
+        noVisualMatches: hasImage && visualProducts.length === 0,
         closestDistance: visualMatches[0]?.distance,
         highestScore: visualMatches[0]?.score,
         dominantColor: queryFeatures?.dominantColor,
+        timingMs: {
+          preprocessMs,
+          matchMs,
+          dbMs,
+        },
       },
     };
   }
 }
 
 /**
- * Extensible AI/ML Vision Provider interface ready for vector embedding & multimodal models.
+ * Extensible AI/ML Vision Provider placeholder.
+ * Returns false from isAvailable() until a real adapter is wired, preventing runtime crashes.
  */
 export class AIVisualSearchProvider implements IVisualSearchProvider {
   readonly name = 'AIVisualSearchProvider';
 
   async isAvailable(): Promise<boolean> {
-    return Boolean(process.env.AI_VISION_MODEL_ENDPOINT);
+    return false;
   }
 
-  async search(context: VisualSearchContext): Promise<VisualSearchResult> {
-    throw new Error('AI Vision model is not configured. Falling back to RuleBasedVisualSearchProvider.');
+  async search(_context: VisualSearchContext): Promise<VisualSearchResult> {
+    throw new Error('AI Vision provider adapter is not implemented.');
   }
 }

@@ -1,4 +1,4 @@
-import { storageService } from '../../../services/storage/storage.service';
+import crypto from 'crypto';
 import { prisma } from '../../../database/prisma';
 import { redis } from '../../../database/redis';
 import { remoteConfigService } from '../../remote-config/remote-config.service';
@@ -11,6 +11,7 @@ import {
   VisualSearchResult,
 } from './visual-search.provider';
 import { catalogVisualIndexService } from './catalog-visual-index.service';
+import { VISUAL_FEATURE_VERSION } from './image-hasher.util';
 
 export class VisualSearchService {
   private primaryProvider: IVisualSearchProvider;
@@ -22,8 +23,8 @@ export class VisualSearchService {
   }
 
   /**
-   * Executes a visual search using the highest capable available provider,
-   * respecting Remote Config feature toggles.
+   * Executes a visual search purely in memory (no public R2 persistence of customer photos),
+   * respecting Remote Config toggles, cache versioning, and request cancellation.
    */
   async executeVisualSearch(
     file: Express.Multer.File | undefined,
@@ -35,103 +36,162 @@ export class VisualSearchService {
       inStock?: boolean;
       userId?: string;
       limit?: number;
+      page?: number;
       serviceableStoreIds?: string[];
       cityId?: string;
+      requestId?: string;
+      signal?: AbortSignal;
     }
   ): Promise<VisualSearchResult> {
+    const tStart = performance.now();
+
     // 1. Check Remote Config
     const isVisualSearchActive = await remoteConfigService.isFeatureActive('visual_search_enabled');
     if (!isVisualSearchActive) {
-      throw new AppError('خدمة البحث بالصور غير مفعلة حالياً في المنصة', 503);
+      throw new AppError('خدمة البحث بالصور غير مفعلة حالياً في المنصة', 503, 'VISUAL_SEARCH_DISABLED');
     }
 
-    let publicUrl: string | undefined;
+    if (options.signal?.aborted) {
+      throw new Error('VISUAL_SEARCH_ABORTED');
+    }
 
-    // Fast cache check for repeat visual queries (by file buffer checksum + search filters)
+    const limit = Math.min(Math.max(options.limit || 24, 1), 50);
+    const page = Math.max(options.page || 1, 1);
+
+    // 2. Fast cache check keyed by SHA-256 of image bytes + feature/index version + filters
     let cacheKey: string | null = null;
     if (file?.buffer && file.buffer.length > 0) {
-      const crypto = await import('crypto');
-      const bufHash = crypto.createHash('md5').update(file.buffer).digest('hex').substring(0, 16);
-      cacheKey = `search:visual:res:${bufHash}:${options.categoryId || 'all'}:${options.minPrice || 0}:${options.maxPrice || 0}:${options.inStock ? 1 : 0}:${options.limit || 24}:${options.textQuery ? options.textQuery.trim() : 'none'}:city:${options.cityId || 'all'}`;
+      const bufHash = crypto.createHash('sha256').update(file.buffer).digest('hex').substring(0, 24);
+      const storeDigest =
+        options.serviceableStoreIds && options.serviceableStoreIds.length > 0
+          ? crypto
+              .createHash('sha256')
+              .update([...options.serviceableStoreIds].sort().join(','))
+              .digest('hex')
+              .substring(0, 12)
+          : 'all';
+      const indexVersion = catalogVisualIndexService.getIndexVersion();
+      cacheKey = [
+        `search:visual:v${VISUAL_FEATURE_VERSION}`,
+        indexVersion,
+        bufHash,
+        options.categoryId || 'all',
+        options.minPrice ?? 'min',
+        options.maxPrice ?? 'max',
+        options.inStock ? '1' : '0',
+        `p${page}_l${limit}`,
+        options.textQuery ? crypto.createHash('sha256').update(options.textQuery.trim()).digest('hex').substring(0, 10) : 'notext',
+        options.cityId || 'all',
+        storeDigest,
+      ].join(':');
+
       try {
         const cached = await redis.getJson<VisualSearchResult>(cacheKey);
-        if (cached) {
-          // Asynchronously log the cached query for marketplace analytics
-          const logQuery = options.textQuery?.trim() || `[IMAGE:${file.originalname}]`;
-          prisma.searchQueryLog.create({
-            data: {
-              query: logQuery,
-              normalizedQuery: logQuery.toLowerCase().trim(),
-              userId: options.userId || null,
-              resultCount: cached.products.length,
-              isVisual: true,
-              hasResults: cached.products.length > 0,
-            },
-          }).catch(() => {});
+        if (cached && Array.isArray(cached.products)) {
+          const totalMs = Math.round((performance.now() - tStart) * 10) / 10;
+          this.logSearchAsync(file, options.textQuery, options.userId, cached.products.length);
 
           return {
             ...cached,
             queryId: `vs_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
+            metadata: {
+              ...(cached.metadata || {}),
+              cacheHit: true,
+              timingMs: {
+                ...(cached.metadata?.timingMs || {}),
+                totalMs,
+              },
+            },
           };
         }
-      } catch (_) {}
-    }
-
-    // Non-blocking temporary upload to Cloudflare R2 / Storage in the background
-    if (file) {
-      storageService
-        .uploadFile(file, 'visual-search-temp')
-        .then(upload => {
-          publicUrl = upload.url;
-        })
-        .catch(err => {
-          console.warn('[VisualSearch] Background temp upload to R2 error (non-fatal):', err);
-        });
+      } catch {
+        // Redis cache failure is non-fatal
+      }
     }
 
     const context: VisualSearchContext = {
       buffer: file?.buffer,
       mimetype: file?.mimetype,
       filename: file?.originalname,
-      publicUrl,
       textQuery: options.textQuery,
       categoryId: options.categoryId,
       minPrice: options.minPrice,
       maxPrice: options.maxPrice,
       inStock: options.inStock,
-      limit: options.limit,
+      limit,
+      page,
       serviceableStoreIds: options.serviceableStoreIds,
+      signal: options.signal,
     };
 
-    // Determine active provider
+    // 3. Execute against active visual search provider
     let activeProvider = this.fallbackProvider;
     if (await this.primaryProvider.isAvailable()) {
       activeProvider = this.primaryProvider;
     }
 
-    const result = await activeProvider.search(context);
+    let result: VisualSearchResult;
+    try {
+      result = await activeProvider.search(context);
+    } catch (err: any) {
+      if (err?.message === 'VISUAL_SEARCH_ABORTED') {
+        throw err;
+      }
+      throw new AppError(
+        err?.message || 'تعذر تحليل الصورة. يرجى المحاولة بصورة أخرى.',
+        400,
+        'IMAGE_PROCESSING_FAILED'
+      );
+    }
 
-    // Cache visual search result in Redis with 10-minute TTL
+    const totalMs = Math.round((performance.now() - tStart) * 10) / 10;
+    result.metadata = {
+      ...(result.metadata || {}),
+      cacheHit: false,
+      requestId: options.requestId,
+      timingMs: {
+        ...(result.metadata?.timingMs || {}),
+        totalMs,
+      },
+    };
+
+    // 4. Cache valid results in Redis (short TTL; invalidated automatically when indexVersion updates)
     if (cacheKey && result.products.length > 0) {
       redis.setJson(cacheKey, result, 600).catch(() => {});
     }
 
-    // Asynchronously log the search query for marketplace analytics
-    const logQuery = options.textQuery?.trim() || (file ? `[IMAGE:${file.originalname}]` : '[IMAGE]');
-    prisma.searchQueryLog.create({
-      data: {
-        query: logQuery,
-        normalizedQuery: logQuery.toLowerCase().trim(),
-        userId: options.userId || null,
-        resultCount: result.products.length,
-        isVisual: true,
-        hasResults: result.products.length > 0,
-      },
-    }).catch(err => {
-      console.warn('[VisualSearch] Failed to log query to SearchQueryLog:', err);
-    });
+    // 5. Log anonymized analytics asynchronously (never blocks response)
+    this.logSearchAsync(file, options.textQuery, options.userId, result.products.length);
+
+    if (options.requestId || process.env.NODE_ENV !== 'test') {
+      console.log(
+        `[VisualSearch] req=${options.requestId || '-'} mode=${result.metadata.matchMode} results=${result.products.length} totalMs=${totalMs}`
+      );
+    }
 
     return result;
+  }
+
+  private logSearchAsync(
+    file: Express.Multer.File | undefined,
+    textQuery: string | undefined,
+    userId: string | undefined,
+    resultCount: number
+  ): void {
+    // Do not persist user filenames into logs; store a generic anonymized marker
+    const logQuery = textQuery?.trim() || (file ? '[IMAGE_UPLOAD]' : '[IMAGE]');
+    prisma.searchQueryLog
+      .create({
+        data: {
+          query: logQuery,
+          normalizedQuery: logQuery.toLowerCase().trim(),
+          userId: userId || null,
+          resultCount,
+          isVisual: true,
+          hasResults: resultCount > 0,
+        },
+      })
+      .catch(() => {});
   }
 
   /**
@@ -149,10 +209,9 @@ export class VisualSearchService {
   }
 
   /**
-   * Cleans up expired temporary visual search uploads (older than 24 hours).
+   * Retained for compatibility — visual search no longer persists customer photos to storage.
    */
   async cleanupExpiredUploads(): Promise<number> {
-    console.log('[VisualSearch] Expiring temporary visual search uploads...');
     return 0;
   }
 }

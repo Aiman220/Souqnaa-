@@ -7,7 +7,7 @@ import { searchService } from './search.service';
 import { deliveryServiceabilityService } from '../../services/delivery/delivery-serviceability.service';
 import { visualSearchService } from './visual/visual-search.service';
 import { catalogVisualIndexService } from './visual/catalog-visual-index.service';
-import { validateImageBuffer } from './visual/image-hasher.util';
+import { validateAndInspectImageBuffer, DEFAULT_MAX_IMAGE_BYTES } from './visual/image-hasher.util';
 import { AppError } from '../../middleware/error.middleware';
 import {
   searchLimiter,
@@ -22,18 +22,69 @@ import { RecommendationEventType } from '../recommendations/types/recommendation
 
 const router = Router();
 
-// Multer configured for visual search images (max 10MB, memory buffer)
+// Multer configured for visual search images (max 10MB, single file in memory).
+// Actual format verification is strictly performed on buffer magic bytes + Sharp decode
+// so valid JPEG/PNG/WebP uploads sent with `application/octet-stream` from mobile clients
+// are NOT erroneously rejected before inspection.
 const visualUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB limit
-  fileFilter: (req, file, cb) => {
-    if (file.mimetype.startsWith('image/')) {
-      cb(null, true);
-    } else {
-      cb(new AppError('Only image files (JPEG, PNG, WebP) are supported for visual search', 400));
-    }
-  },
+  limits: { fileSize: DEFAULT_MAX_IMAGE_BYTES, files: 1 },
 });
+
+function handleVisualUpload(req: Request, res: Response, next: NextFunction): void {
+  visualUpload.single('image')(req, res, (err: any) => {
+    if (!err) {
+      next();
+      return;
+    }
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        next(
+          new AppError(
+            'حجم الصورة يتجاوز الحد الأقصى المسموح به (10 ميجابايت)',
+            413,
+            'IMAGE_TOO_LARGE',
+            undefined,
+            {
+              ar: 'حجم الصورة يتجاوز الحد الأقصى المسموح به (10 ميجابايت).',
+              en: 'Image size exceeds the maximum allowed limit (10MB).',
+            }
+          )
+        );
+        return;
+      }
+      if (err.code === 'LIMIT_UNEXPECTED_FILE' || err.code === 'LIMIT_FILE_COUNT') {
+        next(
+          new AppError(
+            'يرجى رفع صورة واحدة فقط في حقل image',
+            400,
+            'INVALID_UPLOAD_FIELD',
+            undefined,
+            {
+              ar: 'يرجى رفع صورة واحدة فقط في حقل image.',
+              en: 'Please upload a single image file in the "image" field.',
+            }
+          )
+        );
+        return;
+      }
+      next(
+        new AppError(
+          'تعذر معالجة الصورة المرفوعة',
+          400,
+          'IMAGE_UPLOAD_ERROR',
+          undefined,
+          {
+            ar: 'تعذر معالجة الصورة المرفوعة. يرجى المحاولة بصورة أخرى.',
+            en: 'Failed to process uploaded image. Please try another photo.',
+          }
+        )
+      );
+      return;
+    }
+    next(err);
+  });
+}
 
 // Stricter rate limiter specifically for visual search to protect computation & storage
 const visualSearchWindowMs = 60 * 1000;
@@ -246,21 +297,59 @@ router.post(
   '/visual',
   visualSearchLimiter,
   optionalAuth,
-  visualUpload.single('image'),
+  handleVisualUpload,
   async (req: Request, res: Response, next: NextFunction) => {
+    const reqStart = performance.now();
+    const requestId = (req as any).requestId || (req.headers['x-request-id'] as string) || undefined;
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClose);
+
     try {
       const file = req.file;
-      const { textQuery, categoryId, minPrice, maxPrice, inStock, limit } = req.body;
+      const { textQuery, categoryId, minPrice, maxPrice, inStock, limit, page } = req.body || {};
 
       if (!file && (!textQuery || String(textQuery).trim().length === 0)) {
-        throw new AppError('An image or text description is required for visual search', 400);
+        throw new AppError(
+          'يرجى اختيار صورة أو إدخال وصف نصي للبحث بالصورة',
+          400,
+          'IMAGE_REQUIRED',
+          undefined,
+          {
+            ar: 'يرجى اختيار صورة أو إدخال وصف نصي للبحث بالصورة.',
+            en: 'An image or text description is required for visual search.',
+          }
+        );
       }
 
-      // Validate magic bytes to prevent MIME spoofing
+      // Strictly validate magic bytes, decodability, and dimension limits
+      let validateMs = 0;
       if (file) {
-        const validation = validateImageBuffer(file.buffer);
+        const vStart = performance.now();
+        const validation = await validateAndInspectImageBuffer(file.buffer, DEFAULT_MAX_IMAGE_BYTES);
+        validateMs = Math.round((performance.now() - vStart) * 10) / 10;
         if (!validation.isValid) {
-          throw new AppError(validation.error || 'Invalid or malformed image file', 400);
+          const isTooLarge = validation.errorCode === 'IMAGE_TOO_LARGE';
+          throw new AppError(
+            validation.error || 'Invalid or malformed image file',
+            isTooLarge ? 413 : 400,
+            validation.errorCode || 'INVALID_IMAGE',
+            undefined,
+            {
+              ar: isTooLarge
+                ? 'حجم الصورة يتجاوز الحد الأقصى المسموح به (10 ميجابايت).'
+                : 'صيغة الصورة غير مدعومة أو الملف تالف. يرجى استخدام صورة بصيغة JPEG أو PNG أو WebP.',
+              en: validation.error || 'Unsupported or corrupted image file. Please use JPEG, PNG, or WebP.',
+            }
+          );
+        }
+        // Normalize trusted MIME type from actual file signature
+        if (validation.mimeType) {
+          file.mimetype = validation.mimeType;
         }
       }
 
@@ -285,6 +374,11 @@ router.post(
         throw new AppError('Minimum price cannot exceed maximum price', 400);
       }
 
+      const rawLimit = limit !== undefined && String(limit).trim() !== '' ? parseInt(String(limit), 10) : 24;
+      const parsedLimit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 50) : 24;
+      const rawPage = page !== undefined && String(page).trim() !== '' ? parseInt(String(page), 10) : 1;
+      const parsedPage = Number.isFinite(rawPage) ? Math.max(rawPage, 1) : 1;
+
       const destination = await deliveryServiceabilityService.resolveCustomerDestination(req);
       const isCityDiscoveryActive = await RemoteConfigService.getInstance().isFeatureActive('city_based_product_discovery', {
         userId: req.user?.userId,
@@ -294,12 +388,13 @@ router.post(
         if (!destination.isSupported) {
           return ResponseUtil.success(res, {
             queryId: `vs_${Date.now()}`,
-            provider: 'VisualSearchService',
+            provider: 'RuleBasedVisualSearchProvider',
             detectedTags: [],
             suggestedCategories: [],
+            bestMatch: null,
             similarProducts: [],
             products: [],
-            metadata: { unsupportedLocation: true },
+            metadata: { unsupportedLocation: true, imageProvided: Boolean(file), matchMode: 'VISUAL' },
           });
         }
         const ids = await deliveryServiceabilityService.getServiceableStoreIds(destination);
@@ -307,12 +402,13 @@ router.post(
         if (serviceableStoreIds.length === 0) {
           return ResponseUtil.success(res, {
             queryId: `vs_${Date.now()}`,
-            provider: 'VisualSearchService',
+            provider: 'RuleBasedVisualSearchProvider',
             detectedTags: [],
             suggestedCategories: [],
+            bestMatch: null,
             similarProducts: [],
             products: [],
-            metadata: { emptyServiceableStores: true },
+            metadata: { emptyServiceableStores: true, imageProvided: Boolean(file), matchMode: 'VISUAL' },
           });
         }
       }
@@ -324,14 +420,37 @@ router.post(
         maxPrice: parsedMaxPrice,
         inStock: inStock === 'true' || inStock === true,
         userId: req.user?.userId,
-        limit: limit ? parseInt(String(limit), 10) : 24,
+        limit: parsedLimit,
+        page: parsedPage,
         serviceableStoreIds,
         cityId: destination?.canonicalCityId || destination?.cityId,
+        requestId,
+        signal: abortController.signal,
       });
 
+      if (abortController.signal.aborted || res.writableEnded) {
+        return;
+      }
+
+      const totalElapsedMs = Math.round((performance.now() - reqStart) * 10) / 10;
+      visualResult.metadata = {
+        ...(visualResult.metadata || {}),
+        timingMs: {
+          validateMs,
+          ...(visualResult.metadata?.timingMs || {}),
+          totalMs: totalElapsedMs,
+        },
+      };
+      res.setHeader('X-Visual-Search-Time-Ms', String(totalElapsedMs));
+
       ResponseUtil.success(res, visualResult);
-    } catch (error) {
+    } catch (error: any) {
+      if (error?.message === 'VISUAL_SEARCH_ABORTED' || abortController.signal.aborted) {
+        return;
+      }
       next(error);
+    } finally {
+      res.off('close', onClose);
     }
   }
 );

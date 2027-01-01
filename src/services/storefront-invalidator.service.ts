@@ -145,6 +145,10 @@ export class StorefrontInvalidatorService {
       } catch (_) {}
     } else {
       try {
+        const { catalogVisualIndexService } = await import('../modules/search/visual/catalog-visual-index.service');
+        catalogVisualIndexService.removeProduct(productId);
+      } catch (_) {}
+      try {
         const { prisma } = await import('../database/prisma');
         prisma.productFeature.deleteMany({ where: { productId } }).catch(() => {});
       } catch (_) {}

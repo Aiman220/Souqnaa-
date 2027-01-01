@@ -327,7 +327,13 @@ async function runSearchTests() {
     if (sampleProductImage) {
       const imgBuffer = await (catalogVisualIndexService as any).fetchImageBuffer(sampleProductImage.url);
       if (imgBuffer) {
-        const visualMatch = await visualSearchService.executeVisualSearch(imgBuffer, {
+        const mockFile = {
+          buffer: imgBuffer,
+          mimetype: 'image/jpeg',
+          originalname: 'sample.jpg',
+          size: imgBuffer.length,
+        } as Express.Multer.File;
+        const visualMatch = await visualSearchService.executeVisualSearch(mockFile, {
           limit: 5,
         });
         assert(visualMatch.queryId.startsWith('vs_'), 'Visual search returns audit queryId');
@@ -353,9 +359,15 @@ async function runSearchTests() {
       },
     }).png().toBuffer();
 
-    const emptyMatch = await visualSearchService.executeVisualSearch(unrelatedImage, {
-      limit: 5,
-    });
+    const emptyMatch = await visualSearchService.executeVisualSearch(
+      {
+        buffer: unrelatedImage,
+        mimetype: 'image/png',
+        originalname: 'unrelated.png',
+        size: unrelatedImage.length,
+      } as Express.Multer.File,
+      { limit: 5 }
+    );
     assert(
       emptyMatch.products.length < 5,
       'Does not artificially pad results with fake products when threshold not met'
