@@ -973,7 +973,7 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlagSeedDefinition[] = [
   },
   {
     key: 'city_based_product_discovery',
-    enabled: true,
+    enabled: false, // Sensitive default: disabled on fresh installs until explicitly enabled by admin
     displayNameAr: 'استكشاف المنتجات ونطاق التوصيل حسب المدينة',
     displayNameEn: 'City-Based Product Discovery & Delivery Serviceability',
     descriptionAr: 'حصر استكشاف المنتجات وعمليات التوصيل في المناطق العشر المدعومة حصراً في اليمن مع التحقق الصارم من أهلية توصيل البائع',

@@ -10,6 +10,7 @@ import { authenticate, optionalAuth, authorize } from '../../middleware/auth.mid
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
 import { TaxEngine } from './tax.service';
+import { remoteConfigService } from '../remote-config/remote-config.service';
 import {
   CreateTaxRuleDto,
   UpdateTaxRuleDto,
@@ -147,10 +148,40 @@ publicRouter.get('/rules', optionalAuth, async (req: Request, res: Response, nex
 publicRouter.get('/config', optionalAuth, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const config = await TaxEngine.getEffectiveTaxConfiguration();
+    let taxFeatures: Record<string, boolean> | null = null;
+    try {
+      const resolved = await remoteConfigService.getResolvedConfig({
+        userId: req.user?.userId,
+      });
+      taxFeatures = resolved.features || {};
+    } catch {
+      taxFeatures = null;
+    }
+
+    const effectiveTaxEnabled = taxFeatures
+      ? config.taxEnabled && taxFeatures['tax_engine_enabled'] !== false
+      : config.taxEnabled;
+    const effectiveTaxInclusivePrices = taxFeatures
+      ? effectiveTaxEnabled &&
+        config.taxInclusivePrices &&
+        taxFeatures['tax_inclusive_prices'] === true
+      : effectiveTaxEnabled && config.taxInclusivePrices;
+    const effectiveTaxOnShippingEnabled = taxFeatures
+      ? effectiveTaxEnabled &&
+        config.taxOnShippingEnabled &&
+        taxFeatures['tax_on_shipping_enabled'] === true
+      : effectiveTaxEnabled && config.taxOnShippingEnabled;
+    const effectiveTaxOnPlatformFeesEnabled = taxFeatures
+      ? effectiveTaxEnabled &&
+        config.taxOnPlatformFeesEnabled &&
+        taxFeatures['tax_on_platform_fees_enabled'] === true
+      : effectiveTaxEnabled && config.taxOnPlatformFeesEnabled;
+
     return ResponseUtil.success(res, {
-      taxEnabled: config.taxEnabled,
-      taxInclusivePrices: config.taxInclusivePrices,
-      taxOnShippingEnabled: config.taxOnShippingEnabled,
+      taxEnabled: effectiveTaxEnabled,
+      taxInclusivePrices: effectiveTaxInclusivePrices,
+      taxOnShippingEnabled: effectiveTaxOnShippingEnabled,
+      taxOnPlatformFeesEnabled: effectiveTaxOnPlatformFeesEnabled,
       defaultRate: config.defaultRate,
       currency: config.currency,
       discountTreatment: config.discountTreatment,

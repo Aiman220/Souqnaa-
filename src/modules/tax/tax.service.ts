@@ -106,23 +106,33 @@ export class TaxEngine {
   ): Promise<TaxCalculationResult> {
     const config = await this.getEffectiveTaxConfiguration();
 
-    // Check Remote Config feature flag override
+    // Check Remote Config feature flag overrides (master tax_engine_enabled gates all sub-flags)
     let isTaxEngineActive = config.taxEnabled;
+    let isTaxOnShippingFlagActive = config.taxOnShippingEnabled;
+    let isTaxOnPlatformFeesFlagActive = config.taxOnPlatformFeesEnabled;
+    let isTaxInclusiveFlagActive = config.taxInclusivePrices;
     try {
-      const isFeatureActive = await remoteConfigService.isFeatureActive('tax_engine_enabled', {
+      const resolved = await remoteConfigService.getResolvedConfig({
         userId: input.customerId,
       });
-      if (!isFeatureActive) {
+      const features = resolved.features || {};
+      if (features['tax_engine_enabled'] === false) {
         isTaxEngineActive = false;
       }
+      isTaxOnShippingFlagActive =
+        isTaxEngineActive && features['tax_on_shipping_enabled'] === true;
+      isTaxOnPlatformFeesFlagActive =
+        isTaxEngineActive && features['tax_on_platform_fees_enabled'] === true;
+      isTaxInclusiveFlagActive =
+        isTaxEngineActive && features['tax_inclusive_prices'] === true;
     } catch {
-      // Keep DB config if remoteConfig throws
+      // Keep DB config if remoteConfig throws (DB defaults for sensitive tax flags are false)
     }
 
     const currency = input.currency || config.currency || 'YER';
     const roundingStrategy = config.roundingStrategy;
     const discountTreatment = config.discountTreatment;
-    const priceIncludesTax = config.taxInclusivePrices;
+    const priceIncludesTax = config.taxInclusivePrices && isTaxInclusiveFlagActive;
 
     // Fast-path: Taxation disabled
     if (!isTaxEngineActive) {
@@ -278,7 +288,7 @@ export class TaxEngine {
     let orderShippingTax = 0;
     const shippingAmount = TaxMath.nonNegative(input.shippingAmount || 0);
 
-    if (config.taxOnShippingEnabled && shippingAmount > 0) {
+    if (config.taxOnShippingEnabled && isTaxOnShippingFlagActive && shippingAmount > 0) {
       // Resolve default tax rule for shipping
       const defaultRule = await prisma.taxRule.findFirst({
         where: { targetType: TaxTargetType.DEFAULT, active: true },
@@ -310,7 +320,7 @@ export class TaxEngine {
     // Step 4: Fees Tax Treatment
     let orderPlatformFeeTax = 0;
     const platformFee = TaxMath.nonNegative(input.platformFee || 0);
-    if (config.taxOnPlatformFeesEnabled && platformFee > 0) {
+    if (config.taxOnPlatformFeesEnabled && isTaxOnPlatformFeesFlagActive && platformFee > 0) {
       orderPlatformFeeTax = TaxMath.calculateExclusiveTax(
         platformFee,
         config.defaultRate,

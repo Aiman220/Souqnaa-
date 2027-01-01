@@ -724,7 +724,33 @@ export class RemoteConfigService {
     const effectiveDetails: Record<string, EffectiveFeatureFlag> = {};
     let resolvedWalletProviders: Record<string, WalletProviderConfig> = { ...DEFAULT_WALLET_PROVIDERS };
 
-    const parsedFlags = flags.map((f) => {
+    // Merge any missing default flag definitions without ever overriding existing DB records
+    const existingKeys = new Set(flags.map((f) => f.key));
+    const fallbackTimestamp = new Date(0);
+    const missingDefaultFlags = DEFAULT_FEATURE_FLAGS
+      .filter((def) => !existingKeys.has(def.key))
+      .map((def) => ({
+        key: def.key,
+        enabled: def.enabled,
+        displayNameAr: def.displayNameAr,
+        displayNameEn: def.displayNameEn,
+        descriptionAr: def.descriptionAr || null,
+        descriptionEn: def.descriptionEn || null,
+        maintenanceMessageAr: def.maintenanceMessageAr || null,
+        maintenanceMessageEn: def.maintenanceMessageEn || null,
+        isSensitive: def.isSensitive,
+        rolloutPercentage: def.rolloutPercentage,
+        startDate: null,
+        endDate: null,
+        platforms: def.platforms,
+        dependencies: def.dependencies,
+        metadata: def.metadata || {},
+        configVersion: 1,
+        updatedAt: fallbackTimestamp,
+      }));
+    const mergedFlags = [...flags, ...missingDefaultFlags];
+
+    const parsedFlags = mergedFlags.map((f) => {
       let platforms: string[] = ['android', 'ios', 'web'];
       let dependencies: string[] = [];
       let metadata: Record<string, any> = {};
