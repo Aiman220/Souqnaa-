@@ -23,6 +23,202 @@ import {
   RECOMMENDATION_PRODUCT_INCLUDE,
 } from '../utils/product-availability.util';
 
+export const MIN_SIMILAR_PRODUCTS = 2;
+export const SIMILAR_BACKFILL_MIN = 4;
+export const TARGET_SIMILAR_PRODUCTS = 10;
+
+export function selectSimilarAnchorCandidates(params: {
+  viewedProductIds: string[];
+  refProductId?: string;
+  favoriteCategoryIds: string[];
+  hydratedProducts: any[];
+  diversifiedPopular: Array<{ productId: string; product?: any }>;
+  diversifiedForYou: Array<{ productId: string; product?: any }>;
+  newArrivals: any[];
+  cartSet: Set<string>;
+  storeIdSet: Set<string> | null;
+  excludedStoreIdSet: Set<string> | null;
+  maxCandidates?: number;
+}): string[] {
+  const {
+    viewedProductIds,
+    refProductId,
+    favoriteCategoryIds,
+    hydratedProducts,
+    diversifiedPopular,
+    diversifiedForYou,
+    newArrivals,
+    cartSet,
+    storeIdSet,
+    excludedStoreIdSet,
+    maxCandidates = 6,
+  } = params;
+
+  // Build in-memory category / sibling availability counts from already-hydrated products
+  // so non-personalized anchor tiers prefer categories with >= 2 genuine alternatives.
+  const catCounts = new Map<string, number>();
+  const parentCounts = new Map<string, number>();
+  const seenCounted = new Set<string>();
+  for (const p of hydratedProducts) {
+    if (!p?.id || seenCounted.has(p.id) || cartSet.has(p.id)) continue;
+    if (!isProductAvailable(p, storeIdSet, excludedStoreIdSet)) continue;
+    seenCounted.add(p.id);
+    if (p.categoryId) {
+      catCounts.set(p.categoryId, (catCounts.get(p.categoryId) || 0) + 1);
+    }
+    const parentId = p.category?.parentId;
+    if (parentId) {
+      parentCounts.set(parentId, (parentCounts.get(parentId) || 0) + 1);
+    }
+  }
+
+  const estimatePeers = (prod: any): number => {
+    if (!prod) return 0;
+    const isSelfCounted = prod.id && seenCounted.has(prod.id) ? 1 : 0;
+    const sameCat = prod.categoryId ? (catCounts.get(prod.categoryId) || 0) - isSelfCounted : 0;
+    const parentId = prod.category?.parentId;
+    const sameParent = parentId ? (parentCounts.get(parentId) || 0) - isSelfCounted : 0;
+    return Math.max(sameCat, sameParent);
+  };
+
+  const ordered: string[] = [];
+  const seenAnchors = new Set<string>();
+  const pushUnique = (id?: string) => {
+    if (!id || seenAnchors.has(id) || ordered.length >= maxCandidates) return;
+    seenAnchors.add(id);
+    ordered.push(id);
+  };
+
+  // Tier 1: Personalized 2nd viewed product (distinct from BECAUSE_YOU_VIEWED)
+  pushUnique(viewedProductIds[1]);
+
+  // Tier 2: Favorite category anchor (preferring items with known peers)
+  if (favoriteCategoryIds.length > 0) {
+    const favPool = hydratedProducts
+      .filter(
+        (p) =>
+          p?.id &&
+          p.id !== refProductId &&
+          p.categoryId === favoriteCategoryIds[0] &&
+          isProductAvailable(p, storeIdSet, excludedStoreIdSet)
+      )
+      .sort((a, b) => estimatePeers(b) - estimatePeers(a));
+    if (favPool.length > 0) {
+      pushUnique(favPool[0].id);
+    }
+  }
+
+  // Tier 3: Non-personalized pool (prefer categories distinct from #1 new arrival,
+  // and within each group prefer anchors with >= 2 estimated peers)
+  const leadCatId = newArrivals[0]?.categoryId;
+  const sortByPeerRichness = (items: Array<{ productId: string; product?: any }>) =>
+    [...items].sort((a, b) => {
+      const aDiff = a.product?.categoryId !== leadCatId ? 1 : 0;
+      const bDiff = b.product?.categoryId !== leadCatId ? 1 : 0;
+      const aRich = estimatePeers(a.product) >= MIN_SIMILAR_PRODUCTS ? 1 : 0;
+      const bRich = estimatePeers(b.product) >= MIN_SIMILAR_PRODUCTS ? 1 : 0;
+      if (bRich !== aRich) return bRich - aRich;
+      if (bDiff !== aDiff) return bDiff - aDiff;
+      return estimatePeers(b.product) - estimatePeers(a.product);
+    });
+
+  const nonPersonalizedCandidates = [
+    ...sortByPeerRichness(
+      diversifiedPopular.filter((c) => c.productId !== refProductId)
+    ),
+    ...sortByPeerRichness(
+      diversifiedForYou.filter((c) => c.productId !== refProductId)
+    ),
+  ];
+  for (const c of nonPersonalizedCandidates) {
+    pushUnique(c.productId);
+  }
+
+  // Tier 4: Fallback to 1st viewed item and new arrivals
+  pushUnique(viewedProductIds[0]);
+  const sortedArrivals = [...newArrivals].sort((a, b) => estimatePeers(b) - estimatePeers(a));
+  for (const p of sortedArrivals) {
+    pushUnique(p?.id);
+  }
+
+  return ordered;
+}
+
+export function assembleSimilarProductsForAnchor(params: {
+  anchorId: string;
+  anchorProd: any;
+  similarForHomeRaw: any[];
+  backfillCandidates: any[];
+  cartSet: Set<string>;
+  seenHomeIds: Set<string>;
+  storeIdSet: Set<string> | null;
+  excludedStoreIdSet: Set<string> | null;
+  minProducts?: number;
+  targetProducts?: number;
+}): any[] {
+  const {
+    anchorId,
+    anchorProd,
+    similarForHomeRaw,
+    backfillCandidates,
+    cartSet,
+    seenHomeIds,
+    storeIdSet,
+    excludedStoreIdSet,
+    minProducts = MIN_SIMILAR_PRODUCTS,
+    targetProducts = TARGET_SIMILAR_PRODUCTS,
+  } = params;
+
+  if (!anchorId || !anchorProd) return [];
+
+  const anchorParentId = anchorProd.category?.parentId;
+  const seenIds = new Set<string>();
+  const addUnique = (target: any[], items: any[]) => {
+    for (const p of items) {
+      if (!p?.id || p.id === anchorId || seenIds.has(p.id) || cartSet.has(p.id)) continue;
+      if (!isProductAvailable(p, storeIdSet, excludedStoreIdSet)) continue;
+      seenIds.add(p.id);
+      target.push(p);
+    }
+  };
+
+  const matchingSimilar: any[] = [];
+  addUnique(
+    matchingSimilar,
+    similarForHomeRaw.filter(
+      (p: any) =>
+        p?.categoryId === anchorProd.categoryId ||
+        (anchorParentId && p?.category?.parentId === anchorParentId) ||
+        (p?.similarityScore ?? 0) >= 0.35
+    )
+  );
+
+  // Prioritize same-leaf-category backfill first, then sibling-category backfill.
+  if (matchingSimilar.length < targetProducts && backfillCandidates.length > 0) {
+    const orderedBackfill = [...backfillCandidates]
+      .filter(
+        (p: any) =>
+          p?.categoryId === anchorProd.categoryId ||
+          (anchorParentId && p?.category?.parentId === anchorParentId)
+      )
+      .sort((a: any, b: any) => {
+        const aSameLeaf = a.categoryId === anchorProd.categoryId ? 1 : 0;
+        const bSameLeaf = b.categoryId === anchorProd.categoryId ? 1 : 0;
+        return bSameLeaf - aSameLeaf;
+      });
+    addUnique(matchingSimilar, orderedBackfill);
+  }
+
+  // Preserve cross-section deduplication when enough unseen items exist;
+  // otherwise keep matchingSimilar so the rail stays populated with valid items.
+  const unseenSimilar = matchingSimilar.filter((p) => !seenHomeIds.has(p.id));
+  const finalHomeSimilar = (
+    unseenSimilar.length >= minProducts ? unseenSimilar : matchingSimilar
+  ).slice(0, targetProducts);
+
+  return finalHomeSimilar.length >= minProducts ? finalHomeSimilar : [];
+}
+
 export class RecommendationService {
   private inFlightProductRecs = new Map<
     string,
@@ -210,12 +406,14 @@ export class RecommendationService {
       ? candidateGeneratorService.getTrendingCandidates(60, {
           forceRefresh: context.forceRefresh,
           serviceableStoreIds: context.serviceableStoreIds,
+          excludeStoreIds: context.excludeStoreIds,
           cityId: context.cityId,
         })
       : Promise.resolve([]);
     const popularPromise = candidateGeneratorService.getPopularCandidates(80, {
       forceRefresh: context.forceRefresh,
       serviceableStoreIds: context.serviceableStoreIds,
+      excludeStoreIds: context.excludeStoreIds,
       cityId: context.cityId,
     });
 
@@ -317,12 +515,19 @@ export class RecommendationService {
     }
     const hydratedProducts = Array.from(prefetchedMap.values());
 
-    // 4. Rank all candidate sets concurrently in CPU memory (zero extra DB calls)
+    // 4. Rank all candidate sets concurrently in CPU memory using INDEPENDENT section profiles
     const rankStart = Date.now();
+    const recConfig = recommendationConfigManager.getConfig();
     const [rankedForYou, rankedTrending, rankedPopular] = await Promise.all([
-      recommendationRankerV2.rankCandidates(forYouCandidates, enrichedContext, prefetchedMap),
-      recommendationRankerV2.rankCandidates(trendingCands, enrichedContext, prefetchedMap),
-      recommendationRankerV2.rankCandidates(popularCands, enrichedContext, prefetchedMap),
+      recommendationRankerV2.rankCandidates(forYouCandidates, enrichedContext, prefetchedMap, {
+        profile: 'FOR_YOU',
+      }),
+      recommendationRankerV2.rankCandidates(trendingCands, enrichedContext, prefetchedMap, {
+        profile: 'TRENDING',
+      }),
+      recommendationRankerV2.rankCandidates(popularCands, enrichedContext, prefetchedMap, {
+        profile: 'POPULAR',
+      }),
     ]);
     stageTimingsMs.ranking = Date.now() - rankStart;
 
@@ -449,7 +654,8 @@ export class RecommendationService {
       rankedForYou,
       enrichedContext,
       12,
-      seenHomeIds
+      seenHomeIds,
+      { explorationRatio: recConfig.sectionExplorationRatios.FOR_YOU }
     );
     const forYouMlCount = diversifiedForYou.filter(
       (c) => Array.isArray(c.candidateSources) && c.candidateSources.includes('LIGHTFM')
@@ -515,34 +721,16 @@ export class RecommendationService {
       });
     }
 
-    // ── Section 5: TRENDING NOW (Unseen first; graceful top-up on small catalogs) ──
-    let diversifiedTrending = remoteSettings.trending_products_enabled
+    // ── Section 5: TRENDING NOW (Strict momentum ranking & strict cross-section dedup) ──
+    const diversifiedTrending = remoteSettings.trending_products_enabled
       ? diversityRerankerService.rerankAndDiversify(
           rankedTrending,
           enrichedContext,
           10,
-          seenHomeIds
+          seenHomeIds,
+          { explorationRatio: recConfig.sectionExplorationRatios.TRENDING }
         )
       : [];
-    if (
-      remoteSettings.trending_products_enabled &&
-      diversifiedTrending.length < 4 &&
-      rankedTrending.length > diversifiedTrending.length
-    ) {
-      const fullTrending = diversityRerankerService.rerankAndDiversify(
-        rankedTrending,
-        enrichedContext,
-        10
-      );
-      const existingSet = new Set(diversifiedTrending.map((c) => c.productId));
-      for (const c of fullTrending) {
-        if (diversifiedTrending.length >= Math.min(8, rankedTrending.length)) break;
-        if (!existingSet.has(c.productId)) {
-          diversifiedTrending.push(c);
-          existingSet.add(c.productId);
-        }
-      }
-    }
     if (diversifiedTrending.length > 0) {
       diversifiedTrending.forEach((c) => seenHomeIds.add(c.productId));
       sectionSources['rec_sec_trending'] = 'TRENDING';
@@ -558,39 +746,25 @@ export class RecommendationService {
           product: c.product,
           score: c.finalScore,
           explanation: c.explanation || {
-            reason: 'Trending fast this week',
-            reasonAr: 'من المنتجات الأكثر رواجاً هذا الأسبوع',
+            reason: 'Trending now based on recent activity',
+            reasonAr: 'رائج الآن بناءً على التفاعل الحديث',
             sourceType: 'TRENDING',
           },
-          algorithm: 'trending_burst_decay',
+          algorithm: 'trending_momentum_decay',
         })),
         hasMore: true,
-        algorithm: 'trending_burst_decay',
+        algorithm: 'trending_momentum_decay',
       });
     }
 
-    // ── Section 6: POPULAR PRODUCTS (Unseen first; graceful top-up on small catalogs) ──
-    let diversifiedPopular = diversityRerankerService.rerankAndDiversify(
+    // ── Section 6: POPULAR PRODUCTS (Historical sales & Bayesian rating; strict cross-section dedup) ──
+    const diversifiedPopular = diversityRerankerService.rerankAndDiversify(
       rankedPopular,
       enrichedContext,
       10,
-      seenHomeIds
+      seenHomeIds,
+      { explorationRatio: recConfig.sectionExplorationRatios.POPULAR }
     );
-    if (diversifiedPopular.length < 4 && rankedPopular.length > diversifiedPopular.length) {
-      const fullPopular = diversityRerankerService.rerankAndDiversify(
-        rankedPopular,
-        enrichedContext,
-        10
-      );
-      const existingSet = new Set(diversifiedPopular.map((c) => c.productId));
-      for (const c of fullPopular) {
-        if (diversifiedPopular.length >= Math.min(8, rankedPopular.length)) break;
-        if (!existingSet.has(c.productId)) {
-          diversifiedPopular.push(c);
-          existingSet.add(c.productId);
-        }
-      }
-    }
     if (diversifiedPopular.length > 0) {
       diversifiedPopular.forEach((c) => seenHomeIds.add(c.productId));
       sectionSources['rec_sec_popular'] = 'POPULARITY';
@@ -606,8 +780,8 @@ export class RecommendationService {
           product: c.product,
           score: c.finalScore,
           explanation: c.explanation || {
-            reason: 'Top rated and best selling',
-            reasonAr: 'الأعلى تقييماً والأكثر طلباً',
+            reason: 'Top seller & highly rated',
+            reasonAr: 'من الأكثر مبيعاً والأعلى تقييماً',
             sourceType: 'POPULAR',
           },
           algorithm: 'bayesian_popularity',
@@ -618,39 +792,34 @@ export class RecommendationService {
     }
 
     // ── Section 7: SIMILAR PRODUCTS (Anchored strictly to a real item & its category) ──
-    // Priority: 2nd viewed item (distinct from BECAUSE_YOU_VIEWED), favorite category top item,
-    // top-rated item from a different category than #1 new arrival, or 1st viewed/popular item.
-    let similarAnchorId: string | undefined = viewedProductIds[1];
-    if (!similarAnchorId && userProfile?.favoriteCategories) {
+    // Build an ordered list of candidate anchors that preserves personalization priority
+    // while preferring anchors with enough genuinely available matching products.
+    let favoriteCategoryIds: string[] = [];
+    if (userProfile?.favoriteCategories) {
       try {
         const favCats: Array<{ categoryId: string; score: number }> = JSON.parse(
           userProfile.favoriteCategories
         );
-        if (favCats.length > 0) {
-          const favAnchor = hydratedProducts.find(
-            (p) =>
-              p.id !== refProductId &&
-              p.categoryId === favCats[0].categoryId &&
-              isProductAvailable(p, storeIdSet)
-          );
-          if (favAnchor) similarAnchorId = favAnchor.id;
-        }
+        favoriteCategoryIds = favCats
+          .map((c) => c?.categoryId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0);
       } catch (_) {}
     }
-    if (!similarAnchorId) {
-      const leadCatId = newArrivals[0]?.categoryId;
-      const altPopular =
-        diversifiedPopular.find(
-          (c) => c.productId !== refProductId && c.product?.categoryId !== leadCatId
-        )?.productId ||
-        diversifiedForYou.find(
-          (c) => c.productId !== refProductId && c.product?.categoryId !== leadCatId
-        )?.productId ||
-        diversifiedPopular.find((c) => c.productId !== refProductId)?.productId ||
-        viewedProductIds[0] ||
-        newArrivals[0]?.id;
-      similarAnchorId = altPopular;
-    }
+    const similarAnchorCandidates = remoteSettings.related_products_enabled
+      ? selectSimilarAnchorCandidates({
+          viewedProductIds,
+          refProductId,
+          favoriteCategoryIds,
+          hydratedProducts,
+          diversifiedPopular,
+          diversifiedForYou,
+          newArrivals,
+          cartSet,
+          storeIdSet,
+          excludedStoreIdSet,
+          maxCandidates: 6,
+        })
+      : [];
 
     // ── Section 8: FREQUENTLY BOUGHT TOGETHER (Anchored to cart, view, or popular item) ──
     const fbtAnchorId =
@@ -660,28 +829,8 @@ export class RecommendationService {
       diversifiedForYou[0]?.productId ||
       newArrivals[0]?.id;
 
-    // Fetch anchors and their strictly related/complementary products in parallel
-    const [similarAnchorProd, similarForHomeRaw, fbtAnchorProd, fbtForHomeRaw] = await Promise.all([
-      similarAnchorId
-        ? prefetchedMap.get(similarAnchorId)
-          ? Promise.resolve(prefetchedMap.get(similarAnchorId))
-          : prisma.product.findUnique({
-              where: { id: similarAnchorId },
-              select: {
-                id: true,
-                nameEn: true,
-                nameAr: true,
-                categoryId: true,
-                storeId: true,
-                category: { select: { parentId: true } },
-              },
-            })
-        : Promise.resolve(null),
-      similarAnchorId
-        ? similarAnchorId === refProductId
-          ? Promise.resolve(viewedSimilarRaw)
-          : contentSimilarityService.getSimilarProducts(similarAnchorId, 12).catch(() => [])
-        : Promise.resolve([]),
+    // Fetch FBT anchor & candidates in parallel
+    const [fbtAnchorProd, fbtForHomeRaw] = await Promise.all([
       fbtAnchorId
         ? prefetchedMap.get(fbtAnchorId)
           ? Promise.resolve(prefetchedMap.get(fbtAnchorId))
@@ -704,60 +853,101 @@ export class RecommendationService {
         : Promise.resolve([]),
     ]);
 
-    if (remoteSettings.related_products_enabled && similarAnchorId && similarAnchorProd) {
-      let matchingSimilar = uniqueById(
-        similarForHomeRaw.filter(
+    if (remoteSettings.related_products_enabled && similarAnchorCandidates.length > 0) {
+      let chosenAnchorProd: any = null;
+      let finalHomeSimilar: any[] = [];
+
+      for (const candidateAnchorId of similarAnchorCandidates) {
+        const anchorProd = prefetchedMap.get(candidateAnchorId)
+          ? prefetchedMap.get(candidateAnchorId)
+          : await prisma.product.findUnique({
+              where: { id: candidateAnchorId },
+              select: {
+                id: true,
+                nameEn: true,
+                nameAr: true,
+                categoryId: true,
+                storeId: true,
+                category: { select: { parentId: true } },
+              },
+            });
+        if (!anchorProd) continue;
+
+        const similarForHomeRaw =
+          candidateAnchorId === refProductId
+            ? viewedSimilarRaw
+            : await contentSimilarityService
+                .getSimilarProducts(candidateAnchorId, 12)
+                .catch(() => []);
+
+        const initialValidCount = similarForHomeRaw.filter(
           (p: any) =>
-            p.id !== similarAnchorId &&
+            p?.id &&
+            p.id !== candidateAnchorId &&
             !cartSet.has(p.id) &&
             isProductAvailable(p, storeIdSet, excludedStoreIdSet) &&
-            (p.categoryId === similarAnchorProd.categoryId ||
-              (similarAnchorProd.category?.parentId &&
-                p.category?.parentId === similarAnchorProd.category.parentId) ||
+            (p.categoryId === anchorProd.categoryId ||
+              (anchorProd.category?.parentId &&
+                p.category?.parentId === anchorProd.category.parentId) ||
               (p.similarityScore ?? 0) >= 0.35)
-        )
-      );
+        ).length;
 
-      // Strict same/sibling-category backfill ONLY if < 4 items
-      if (matchingSimilar.length < 4 && similarAnchorProd.categoryId) {
-        const excludeIds = new Set<string>([
-          similarAnchorId,
-          ...matchingSimilar.map((p) => p.id),
-        ]);
-        const catBackfill = await prisma.product.findMany({
-          where: {
-            AND: [
-              activeWhere,
-              { id: { notIn: Array.from(excludeIds) } },
-              {
-                OR: [
-                  { categoryId: similarAnchorProd.categoryId },
-                  ...(similarAnchorProd.category?.parentId
-                    ? [{ category: { parentId: similarAnchorProd.category.parentId } }]
-                    : []),
-                ],
-              },
-            ],
-          },
-          include: RECOMMENDATION_PRODUCT_INCLUDE,
-          orderBy: [{ rating: 'desc' }, { soldCount: 'desc' }],
-          take: 10 - matchingSimilar.length,
+        // Fetch same/sibling-category backfill with generous headroom before
+        // reserved-inventory filtering so fully reserved rows cannot starve the rail.
+        let backfillCandidates: any[] = [];
+        if (initialValidCount < SIMILAR_BACKFILL_MIN && anchorProd.categoryId) {
+          const excludeIds = Array.from(
+            new Set<string>([
+              candidateAnchorId,
+              ...Array.from(cartSet),
+              ...similarForHomeRaw.map((p: any) => p?.id).filter(Boolean),
+            ])
+          );
+          const needed = Math.max(TARGET_SIMILAR_PRODUCTS - initialValidCount, 4);
+          backfillCandidates = await prisma.product.findMany({
+            where: {
+              AND: [
+                activeWhere,
+                { id: { notIn: excludeIds } },
+                {
+                  OR: [
+                    { categoryId: anchorProd.categoryId },
+                    ...(anchorProd.category?.parentId
+                      ? [{ category: { parentId: anchorProd.category.parentId } }]
+                      : []),
+                  ],
+                },
+              ],
+            },
+            include: RECOMMENDATION_PRODUCT_INCLUDE,
+            orderBy: [{ rating: 'desc' }, { soldCount: 'desc' }],
+            take: Math.max(needed * 4, 32),
+          });
+        }
+
+        const assembled = assembleSimilarProductsForAnchor({
+          anchorId: candidateAnchorId,
+          anchorProd,
+          similarForHomeRaw,
+          backfillCandidates,
+          cartSet,
+          seenHomeIds,
+          storeIdSet,
+          excludedStoreIdSet,
         });
-        matchingSimilar.push(
-          ...catBackfill.filter((p) => isProductAvailable(p, storeIdSet, excludedStoreIdSet))
-        );
+
+        if (assembled.length >= MIN_SIMILAR_PRODUCTS) {
+          chosenAnchorProd = anchorProd;
+          finalHomeSimilar = assembled;
+          break;
+        }
       }
 
-      const unseenSimilar = matchingSimilar.filter((p) => !seenHomeIds.has(p.id));
-      const finalHomeSimilar = (
-        unseenSimilar.length >= 2 ? unseenSimilar : matchingSimilar
-      ).slice(0, 10);
-
-      if (finalHomeSimilar.length > 0) {
+      if (chosenAnchorProd && finalHomeSimilar.length >= MIN_SIMILAR_PRODUCTS) {
         finalHomeSimilar.forEach((p) => seenHomeIds.add(p.id));
         sectionSources['rec_sec_similar_products'] = 'CONTENT_BASED';
-        const anchorEn = similarAnchorProd.nameEn || 'Featured Item';
-        const anchorAr = similarAnchorProd.nameAr || 'منتج مميز';
+        const anchorEn = chosenAnchorProd.nameEn || 'Featured Item';
+        const anchorAr = chosenAnchorProd.nameAr || 'منتج مميز';
         sections.push({
           id: 'rec_sec_similar_products',
           type: RecommendationType.SIMILAR_PRODUCTS,

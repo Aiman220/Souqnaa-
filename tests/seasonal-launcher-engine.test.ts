@@ -308,6 +308,40 @@ async function runSeasonalLauncherEngineTests() {
   console.log('  ✓ PASS: Cache invalidated and cleanly re-warmed from PostgreSQL');
 
   // ═════════════════════════════════════════════════════════════════════════════
+  // TEST 7B: ADMIN getBrandingConfig SHOWS BASE ICON (NOT SEASONAL RAMADAN)
+  // ═════════════════════════════════════════════════════════════════════════════
+  console.log('\n7B. Verifying Admin getBrandingConfig preserves base defaultIconId while seasonal ramadan is active...');
+  await remoteConfigService.updateBrandingConfig(
+    {
+      customerAppIcon: 'brand_glossy',
+      defaultIconUrl: 'brand_glossy',
+      platforms: {
+        android: { iconUrl: 'brand_glossy', deepLinkUrl: 'souqnaa://app/open', enabled: true, seasonalEnabled: true, seasonalIconUrl: 'ramadan' },
+        ios: { iconUrl: 'brand_glossy', deepLinkUrl: 'souqnaa://app/open', enabled: true, seasonalEnabled: true, seasonalIconUrl: 'ramadan' },
+        tablet: { iconUrl: '', deepLinkUrl: '', enabled: true },
+        desktop: { iconUrl: '', deepLinkUrl: '', enabled: true },
+        web: { iconUrl: '', deepLinkUrl: '', enabled: true },
+      },
+      seasonalIcon: {
+        enabled: true,
+        name: 'Ramadan Regression Check',
+        iconUrl: 'ramadan',
+        startDate: validStart,
+        endDate: validEnd,
+      },
+    },
+    adminUser,
+    undefined,
+    'CUSTOMER'
+  );
+  const adminBranding = await remoteConfigService.getBrandingConfig('CUSTOMER');
+  assert.strictEqual(adminBranding.customerAppIcon, 'brand_glossy', 'Admin editor sees base icon brand_glossy, not seasonal ramadan');
+  assert.strictEqual(adminBranding.platforms.android.iconUrl, 'brand_glossy');
+  const runtimeResolved = await remoteConfigService.getResolvedConfig({ appType: 'customer', platform: 'android' });
+  assert.strictEqual(runtimeResolved.branding.customerAppIcon, 'ramadan', 'Runtime resolved config still serves active seasonal ramadan');
+  console.log('  ✓ PASS: Admin base icon & runtime seasonal resolution stay strictly separated');
+
+  // ═════════════════════════════════════════════════════════════════════════════
   // TEST 8: CLEAN RESET FOR ALL 4 CONFIGURATIONS
   // ═════════════════════════════════════════════════════════════════════════════
   console.log('\n8. Cleaning up and resetting to default states...');

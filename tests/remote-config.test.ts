@@ -12,6 +12,10 @@
  * - Server-side middleware & endpoint enforcement
  */
 
+if (!process.env.NODE_ENV) {
+  process.env.NODE_ENV = 'test';
+}
+import { assertIsolatedPostgresTarget } from './test-postgres-target';
 import { remoteConfigService } from '../src/modules/remote-config/remote-config.service';
 import { DEFAULT_FEATURE_FLAGS, DEFAULT_WALLET_PROVIDERS } from '../src/modules/remote-config/feature-flags.defaults';
 import { requireFeature, requireWalletProvider } from '../src/modules/remote-config/remote-config.middleware';
@@ -21,6 +25,7 @@ async function runRemoteConfigTests() {
   console.log('🧪 Starting SOUQNAA Remote Configuration & Feature Flags Test Suite...\n');
   let passed = 0;
   let failed = 0;
+  let targetVerified = false;
 
   function assert(condition: boolean, testName: string, detail?: string) {
     if (condition) {
@@ -33,6 +38,10 @@ async function runRemoteConfigTests() {
   }
 
   try {
+    // Hard safety guard: never allow destructive factory resets against non-isolated databases
+    await assertIsolatedPostgresTarget(prisma);
+    targetVerified = true;
+
     // Reset database flags to factory safe defaults before testing
     await remoteConfigService.resetToDefaults({ id: 'test-runner', email: 'test@souqnaa.ye' });
 
@@ -302,22 +311,22 @@ async function runRemoteConfigTests() {
     assert(seasonalResolved.branding.platforms.android.deepLinkUrl === 'souqnaa://ramadan-offers', 'Seasonal deep link overrides android deep link');
 
     // Test approved Customer App Icon persistence & audit trail
-    const orangeBranding = await remoteConfigService.updateBrandingConfig({
-      customerAppIcon: 'orange',
+    const updatedIconBranding = await remoteConfigService.updateBrandingConfig({
+      customerAppIcon: 'brand_glossy',
     }, { id: 'admin-user-1', email: 'admin@souqnaa.ye' });
-    assert(orangeBranding.customerAppIcon === 'orange', 'Customer app icon updated to orange');
+    assert(updatedIconBranding.customerAppIcon === 'brand_glossy', 'Customer app icon updated to brand_glossy');
 
     const customerIconSetting = await prisma.systemSetting.findUnique({
       where: { key: 'customer_app_icon' },
     });
-    assert(customerIconSetting?.value === 'orange', 'customer_app_icon persisted in PostgreSQL SystemSetting');
+    assert(customerIconSetting?.value === 'brand_glossy', 'customer_app_icon persisted in PostgreSQL SystemSetting');
 
     const customerIconAudit = await prisma.featureFlagAuditLog.findFirst({
       where: { featureKey: 'customer_app_icon' },
       orderBy: { createdAt: 'desc' },
     });
     assert(customerIconAudit !== null, 'Audit log recorded for customer_app_icon');
-    assert(customerIconAudit?.newValue === 'orange', 'Audit log new value matches orange');
+    assert(customerIconAudit?.newValue === 'brand_glossy', 'Audit log new value matches brand_glossy');
 
     // Test rejection of invalid customer app icon identifier
     let threwInvalidIcon = false;
@@ -379,10 +388,55 @@ async function runRemoteConfigTests() {
     const resetKuraimi = resetWallets.find(w => w.provider === 'KURAIMI');
     assert(resetKuraimi?.accountNumber === '123456789', 'Reset restored default Kuraimi account number');
 
-  } catch (err) {
+  } catch (err: any) {
     console.error('Unexpected test error:', err);
     failed++;
   } finally {
+    if (targetVerified) {
+      try {
+        await remoteConfigService.updateBrandingConfig(
+          {
+            customerAppIcon: 'default',
+            defaultLogoUrl: '/uploads/branding/souqnaa-logo.png',
+            defaultIconUrl: '/uploads/branding/souqnaa-app-icon.png',
+            defaultDeepLink: 'souqnaa://app/open',
+            platforms: {
+              android: {
+                iconUrl: '/uploads/branding/souqnaa-app-icon.png',
+                splashLogoUrl: '/uploads/branding/souqnaa-logo.png',
+                deepLinkUrl: 'souqnaa://app/open',
+                badgeText: '',
+                enabled: true,
+                seasonalEnabled: false,
+                seasonalIconUrl: '',
+              },
+              ios: {
+                iconUrl: 'default',
+                splashLogoUrl: '/uploads/branding/souqnaa-logo.png',
+                deepLinkUrl: 'souqnaa://app/open',
+                badgeText: '',
+                enabled: true,
+                seasonalEnabled: false,
+                seasonalIconUrl: '',
+              },
+              tablet: { iconUrl: '/uploads/branding/souqnaa-app-icon.png', splashLogoUrl: '/uploads/branding/souqnaa-logo.png', deepLinkUrl: 'souqnaa://app/open', enabled: true },
+              desktop: { iconUrl: '/uploads/branding/souqnaa-app-icon.png', splashLogoUrl: '/uploads/branding/souqnaa-logo.png', deepLinkUrl: 'https://souqnaa.ye/app', enabled: true },
+              web: { iconUrl: '/uploads/branding/souqnaa-app-icon.png', splashLogoUrl: '/uploads/branding/souqnaa-logo.png', deepLinkUrl: 'https://souqnaa.ye', enabled: true },
+            },
+            seasonalIcon: {
+              enabled: false,
+              name: '',
+              iconUrl: '',
+              deepLinkUrl: '',
+              startDate: null,
+              endDate: null,
+            },
+          },
+          { id: 'admin-user-1', email: 'admin@souqnaa.ye' }
+        );
+        remoteConfigService.invalidateCache();
+      } catch (_) {}
+    }
     console.log(`\n========================================`);
     console.log(`Test Results: ${passed} Passed, ${failed} Failed`);
     console.log(`========================================\n`);

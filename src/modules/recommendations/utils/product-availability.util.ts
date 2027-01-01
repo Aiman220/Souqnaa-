@@ -30,7 +30,10 @@ export function getAvailableProductStock(p: any): number {
   }
   if (Array.isArray(p.variants) && p.variants.length > 0) {
     return p.variants.reduce(
-      (sum: number, v: any) => sum + Math.max(0, Number(v?.stockQuantity ?? v?.stock ?? 0)),
+      (sum: number, v: any) =>
+        v?.isActive === false
+          ? sum
+          : sum + Math.max(0, Number(v?.stockQuantity ?? v?.stock ?? 0)),
       0
     );
   }

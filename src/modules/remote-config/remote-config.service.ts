@@ -561,8 +561,9 @@ export class RemoteConfigService {
         endDate: primaryCust.campaignEndAt ? primaryCust.campaignEndAt.toISOString() : null,
       };
       if (custAndroid) {
-        const res = launcherCampaignService.resolveLauncherIcon(custAndroid as any, new Date());
-        branding.customerAppIcon = res.activeIconId;
+        // Keep base/default icon here so Admin branding editor never mistakes an active seasonal icon for the default icon;
+        // getResolvedConfig() & broadcastLauncherIconPush() compute the active resolved icon dynamically.
+        branding.customerAppIcon = custAndroid.defaultIconId || branding.customerAppIcon || 'default';
       }
     }
 
@@ -609,8 +610,7 @@ export class RemoteConfigService {
         endDate: primarySel.campaignEndAt ? primarySel.campaignEndAt.toISOString() : null,
       };
       if (selAndroid) {
-        const res = launcherCampaignService.resolveLauncherIcon(selAndroid as any, new Date());
-        sellerBranding.customerAppIcon = res.activeIconId;
+        sellerBranding.customerAppIcon = selAndroid.defaultIconId || sellerBranding.customerAppIcon || 'seller_default';
       }
     }
 
@@ -1164,12 +1164,8 @@ export class RemoteConfigService {
       },
     });
 
-    // Increment global system configuration version
-    await prisma.systemSetting.upsert({
-      where: { key: 'remote_config_version' },
-      create: { key: 'remote_config_version', value: '2', type: 'number', group: 'remote_config' },
-      update: { value: (newVersion + 1).toString() },
-    });
+    // Increment global system configuration version monotonically
+    const globalConfigVersion = await this.bumpConfigVersion();
 
     // Record audit trail
     const newValue = JSON.stringify({
@@ -1206,7 +1202,7 @@ export class RemoteConfigService {
     });
 
     this.invalidateCache();
-    this.broadcastConfigUpdate({ key, action, version: updated.configVersion });
+    this.broadcastConfigUpdate({ key, action, version: globalConfigVersion });
 
     let platforms = ['android', 'ios', 'web'];
     let dependencies: string[] = [];
@@ -1445,9 +1441,10 @@ export class RemoteConfigService {
       },
     });
 
+    const newVersion = await this.bumpConfigVersion();
     this.invalidateCache();
-    this.broadcastConfigUpdate({ action: 'RESET_FACTORY_DEFAULT' });
-    void this.broadcastLauncherIconPush('CUSTOMER').catch(() => {});
+    this.broadcastConfigUpdate({ action: 'RESET_FACTORY_DEFAULT', version: newVersion });
+    void this.broadcastLauncherIconPush('CUSTOMER', newVersion).catch(() => {});
   }
 
   /**
@@ -1632,18 +1629,8 @@ export class RemoteConfigService {
       console.error('[updateBrandingConfig] Synchronize LauncherIconConfig warning:', err?.message || err);
     }
 
-    // 5. Increment global system configuration version
-    const versionSetting = await prisma.systemSetting.findUnique({
-      where: { key: 'remote_config_version' },
-    });
-    const currentVersion = versionSetting ? parseInt(versionSetting.value, 10) || 1 : 1;
-    const newVersion = currentVersion + 1;
-
-    await prisma.systemSetting.upsert({
-      where: { key: 'remote_config_version' },
-      create: { key: 'remote_config_version', value: '2', type: 'number', group: 'remote_config' },
-      update: { value: newVersion.toString() },
-    });
+    // 5. Increment global system configuration version monotonically
+    const newVersion = await this.bumpConfigVersion();
 
     // 6. Record audit trail
     await prisma.featureFlagAuditLog.create({
@@ -1780,16 +1767,8 @@ export class RemoteConfigService {
       },
     });
 
-    // Increment global system configuration version
-    const versionSetting = await prisma.systemSetting.findUnique({
-      where: { key: 'remote_config_version' },
-    });
-    const currentVersion = versionSetting ? parseInt(versionSetting.value, 10) || 1 : 1;
-    await prisma.systemSetting.upsert({
-      where: { key: 'remote_config_version' },
-      create: { key: 'remote_config_version', value: '2', type: 'number', group: 'remote_config' },
-      update: { value: (currentVersion + 1).toString() },
-    });
+    // Increment global system configuration version monotonically
+    const newVersion = await this.bumpConfigVersion();
 
     // Record audit log
     await prisma.featureFlagAuditLog.create({
@@ -1806,7 +1785,11 @@ export class RemoteConfigService {
     });
 
     this.invalidateCache();
-    this.broadcastConfigUpdate({ key: `platform_wallet_${code}`, action: 'UPDATE_PLATFORM_WALLETS' });
+    this.broadcastConfigUpdate({
+      key: `platform_wallet_${code}`,
+      action: 'UPDATE_PLATFORM_WALLETS',
+      version: newVersion,
+    });
     return updated;
   }
 
@@ -1838,8 +1821,13 @@ export class RemoteConfigService {
       },
     });
 
+    const newVersion = await this.bumpConfigVersion();
     this.invalidateCache();
-    this.broadcastConfigUpdate({ key: 'platform_wallet_accounts', action: 'RESET_PLATFORM_WALLETS' });
+    this.broadcastConfigUpdate({
+      key: 'platform_wallet_accounts',
+      action: 'RESET_PLATFORM_WALLETS',
+      version: newVersion,
+    });
   }
 }
 

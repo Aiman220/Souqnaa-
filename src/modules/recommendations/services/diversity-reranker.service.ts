@@ -10,13 +10,22 @@ export class DiversityRerankerService {
     rankedList: ScoredCandidate[],
     context: RecommendationContext,
     targetCount = 20,
-    excludedProductIds?: Set<string>
+    excludedProductIds?: Set<string>,
+    options?: {
+      explorationRatio?: number;
+    }
   ): ScoredCandidate[] {
     const config = recommendationConfigManager.getConfig();
     const maxConsecutiveSeller = config.diversity.maxConsecutiveSameSeller;
     const maxPerSellerTotal = config.diversity.maxPerSellerTotal;
     const maxConsecutiveCategory = config.diversity.maxConsecutiveSameCategory;
-    const explorationRatio = recommendationConfigManager.getFlag('exploration.enabled') ? config.explorationRatio : 0;
+    const requestedRatio =
+      options?.explorationRatio !== undefined
+        ? Math.max(0, Math.min(1, Number(options.explorationRatio) || 0))
+        : config.explorationRatio;
+    const explorationRatio = recommendationConfigManager.getFlag('exploration.enabled')
+      ? requestedRatio
+      : 0;
 
     const allowedStoreIds = context.serviceableStoreIds ? new Set(context.serviceableStoreIds) : null;
     const excludedStoreIds =
@@ -24,30 +33,39 @@ export class DiversityRerankerService {
         ? new Set(context.excludeStoreIds)
         : null;
 
-    // Filter by business constraints & availability
+    // Filter by business constraints, availability, and strict cross-section exclusions
+    const seenInputIds = new Set<string>();
     const validCandidates = rankedList.filter((c) => {
       const p = c.product;
+      if (!p?.id || seenInputIds.has(p.id)) return false;
       if (!isProductAvailable(p, allowedStoreIds, excludedStoreIds)) return false;
       if (excludedProductIds && excludedProductIds.has(p.id)) return false;
+      seenInputIds.add(p.id);
       return true;
     });
 
     if (validCandidates.length === 0) return [];
 
-    // Separate exploitation vs exploration candidates
-    // Exploration items: fresh products or products from sellers the user hasn't interacted with yet
+    // Separate exploitation vs exploration ONLY when explorationRatio > 0.
+    // When explorationRatio === 0 (e.g. TRENDING / POPULAR), preserve strict rank order
+    // so fresh/newly-arrived products are never artificially injected.
     const exploitationPool: ScoredCandidate[] = [];
     const explorationPool: ScoredCandidate[] = [];
 
-    for (const item of validCandidates) {
-      if (item.freshnessScore > 0.6 || item.candidateSources.includes('NEW_ARRIVALS')) {
-        explorationPool.push({ ...item, isExploration: true });
-      } else {
-        exploitationPool.push(item);
+    if (explorationRatio > 0) {
+      for (const item of validCandidates) {
+        if (item.freshnessScore > 0.6 || item.candidateSources.includes('NEW_ARRIVALS')) {
+          explorationPool.push({ ...item, isExploration: true });
+        } else {
+          exploitationPool.push(item);
+        }
       }
+    } else {
+      exploitationPool.push(...validCandidates);
     }
 
-    const targetExplorationCount = Math.floor(targetCount * explorationRatio);
+    const targetExplorationCount =
+      explorationRatio > 0 ? Math.floor(targetCount * explorationRatio) : 0;
     const targetExploitationCount = targetCount - targetExplorationCount;
 
     const selected: ScoredCandidate[] = [];

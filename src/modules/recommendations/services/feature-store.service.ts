@@ -267,9 +267,15 @@ export class FeatureStoreService {
       trending24hScore += w;
     }
 
-    // Trending compares recent 24h burst to 7d average
+    // Trending compares recent 24h burst to smoothed 7d daily average.
+    // Returns strictly 0 when there is no recent 24h activity (never fabricated).
     const baselineDaily = popularityScore / 7;
-    const trendingScore = baselineDaily > 0 ? (trending24hScore / baselineDaily) : trending24hScore;
+    const trendingScore =
+      trending24hScore <= 0
+        ? 0
+        : baselineDaily > 0
+          ? trending24hScore / Math.max(baselineDaily, 1.0)
+          : Math.log1p(trending24hScore);
 
     const invStock = product.inventory
       ? Math.max(0, (product.inventory.quantity || 0) - (product.inventory.reserved || 0))

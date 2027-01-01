@@ -1,5 +1,56 @@
 import { RecommendationEventType } from '../types/recommendation.types';
 
+export interface RankingWeightVector {
+  personalization: number;
+  behaviorSimilarity: number;
+  popularity: number;
+  trending: number;
+  purchaseAssociation: number;
+  freshness: number;
+  productQuality: number;
+  sellerQuality: number;
+  campaignRelevance: number;
+  priceRelevance: number;
+}
+
+export type HomeSectionRankingProfile = 'FOR_YOU' | 'TRENDING' | 'POPULAR';
+
+/**
+ * Safely clamps invalid/negative weights to 0 and normalizes to sum to 1.0.
+ */
+export function normalizeRankingWeights(
+  weights: RankingWeightVector,
+  fallback?: RankingWeightVector
+): RankingWeightVector {
+  const keys: Array<keyof RankingWeightVector> = [
+    'personalization',
+    'behaviorSimilarity',
+    'popularity',
+    'trending',
+    'purchaseAssociation',
+    'freshness',
+    'productQuality',
+    'sellerQuality',
+    'campaignRelevance',
+    'priceRelevance',
+  ];
+  const cleaned = {} as RankingWeightVector;
+  let total = 0;
+  for (const k of keys) {
+    const raw = Number(weights?.[k]);
+    const val = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    cleaned[k] = val;
+    total += val;
+  }
+  if (total <= 0) {
+    return fallback ? normalizeRankingWeights(fallback) : cleaned;
+  }
+  for (const k of keys) {
+    cleaned[k] = cleaned[k] / total;
+  }
+  return cleaned;
+}
+
 export interface RecommendationConfig {
   eventWeights: Record<RecommendationEventType, number>;
   halfLifeDays: {
@@ -10,18 +61,9 @@ export interface RecommendationConfig {
     purchases: number;
     defaultDays: number;
   };
-  rankingWeights: {
-    personalization: number;
-    behaviorSimilarity: number;
-    popularity: number;
-    trending: number;
-    purchaseAssociation: number;
-    freshness: number;
-    productQuality: number;
-    sellerQuality: number;
-    campaignRelevance: number;
-    priceRelevance: number;
-  };
+  rankingWeights: RankingWeightVector;
+  sectionRankingWeights: Record<HomeSectionRankingProfile, RankingWeightVector>;
+  sectionExplorationRatios: Record<HomeSectionRankingProfile, number>;
   explorationRatio: number;
   diversity: {
     maxConsecutiveSameSeller: number;
@@ -96,6 +138,49 @@ export const defaultRecommendationConfig: RecommendationConfig = {
     sellerQuality: 0.05,
     campaignRelevance: 0.05,
     priceRelevance: 0.05,
+  },
+  sectionRankingWeights: {
+    FOR_YOU: {
+      personalization: 0.34,
+      behaviorSimilarity: 0.22,
+      purchaseAssociation: 0.12,
+      priceRelevance: 0.08,
+      productQuality: 0.07,
+      freshness: 0.06,
+      sellerQuality: 0.05,
+      campaignRelevance: 0.04,
+      popularity: 0.01,
+      trending: 0.01,
+    },
+    TRENDING: {
+      trending: 0.80,
+      productQuality: 0.06,
+      sellerQuality: 0.04,
+      campaignRelevance: 0.04,
+      behaviorSimilarity: 0.04,
+      personalization: 0.02,
+      popularity: 0.00,
+      purchaseAssociation: 0.00,
+      freshness: 0.00,
+      priceRelevance: 0.00,
+    },
+    POPULAR: {
+      popularity: 0.62,
+      productQuality: 0.24,
+      sellerQuality: 0.10,
+      campaignRelevance: 0.02,
+      personalization: 0.02,
+      trending: 0.00,
+      behaviorSimilarity: 0.00,
+      purchaseAssociation: 0.00,
+      freshness: 0.00,
+      priceRelevance: 0.00,
+    },
+  },
+  sectionExplorationRatios: {
+    FOR_YOU: 0.15,
+    TRENDING: 0.0,
+    POPULAR: 0.0,
   },
   explorationRatio: 0.20,
   diversity: {

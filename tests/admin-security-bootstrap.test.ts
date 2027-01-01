@@ -15,6 +15,10 @@
  * 11. Role-Based Access Control Verification across all 5 System Roles
  */
 
+if (!process.env.NODE_ENV) {
+  process.env.NODE_ENV = 'test';
+}
+import { assertIsolatedPostgresTarget } from './test-postgres-target';
 import { prisma } from '../src/database/prisma';
 import { redis } from '../src/database/redis';
 import { PasswordPolicyUtil } from '../src/utils/password-policy.util';
@@ -41,6 +45,9 @@ async function runTestSuite() {
   }
 
   try {
+    // Hard safety guard: never delete bootstrap settings or create test users on non-isolated databases
+    await assertIsolatedPostgresTarget(prisma);
+
     // ─────────────────────────────────────────────────────────────
     // 1. PASSWORD POLICY TESTS
     // ─────────────────────────────────────────────────────────────
