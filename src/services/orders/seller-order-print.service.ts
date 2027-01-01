@@ -343,6 +343,7 @@ export class SellerOrderPrintService {
       KURIMI: { ar: 'الكريمي إكسبرس', en: 'Kuraimi Express' },
       JAWALI: { ar: 'محفظة جوالي', en: 'Jawali' },
       FLOOSAK: { ar: 'فلوسك', en: 'Floosak' },
+      DAFAA: { ar: 'محفظة دفع', en: 'Dafaa Wallet' },
     };
     const paymentMethod = paymentMethodMap[rawMethod] || { ar: rawMethod, en: rawMethod };
 

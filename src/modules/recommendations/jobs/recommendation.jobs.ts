@@ -174,14 +174,18 @@ export class RecommendationJobs {
    * Safe across multiple instances via PostgreSQL scheduler lease.
    */
   static async maybeTriggerAutoTraining(): Promise<{ triggered: boolean; reason: string }> {
+    const skip = (reason: string) => {
+      console.info(`[RecommendationJobs] Auto-train skipped: ${reason}`);
+      return { triggered: false, reason };
+    };
     if (process.env.REC_ML_AUTO_TRAIN_ON_READY === 'false') {
-      return { triggered: false, reason: 'auto_train_disabled' };
+      return skip('auto_train_disabled');
     }
     if (!pythonBridgeService.isEnabled()) {
-      return { triggered: false, reason: 'ml_disabled' };
+      return skip('ml_disabled');
     }
     if (!mlArtifactStoreService.isDurableStoreConfigured()) {
-      return { triggered: false, reason: 'durable_store_not_configured' };
+      return skip('durable_store_not_configured');
     }
 
     const minUsers = Math.max(1, parseInt(process.env.REC_EVAL_MIN_USERS || '50', 10) || 50);
@@ -205,23 +209,20 @@ export class RecommendationJobs {
 
     const distinctUsers = userGroups.length;
     if (distinctUsers < minUsers || totalProductEvents < minEvents) {
-      return {
-        triggered: false,
-        reason: `below_threshold:users=${distinctUsers}/${minUsers},events=${totalProductEvents}/${minEvents}`,
-      };
+      return skip(`below_threshold:users=${distinctUsers}/${minUsers},events=${totalProductEvents}/${minEvents}`);
     }
 
     if (activeModel?.trainedAt) {
       const ageMs = Date.now() - new Date(activeModel.trainedAt).getTime();
       if (ageMs < retrainIntervalHours * 3600 * 1000) {
-        return { triggered: false, reason: 'active_model_fresh' };
+        return skip('active_model_fresh');
       }
     }
 
     const leaseTtlSec = Math.max(3600, Math.floor((retrainIntervalHours / 4) * 3600));
     const lease = await QueueService.acquireSchedulerLease('rec:ml-auto-train', leaseTtlSec);
     if (!lease.acquired) {
-      return { triggered: false, reason: 'lease_held' };
+      return skip('lease_held');
     }
 
     const ok = await pythonBridgeService.runOfflineTrainingScript('train_and_promote.py');

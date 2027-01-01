@@ -544,6 +544,7 @@ function getPaymentMethodLabelAr(method: string): string {
     ONECASH: 'ون كاش',
     JAWALI: 'جوالي',
     JAIB: 'جيب',
+    DAFAA: 'محفظة دفع',
     CREDIT_CARD: 'بطاقة بنكية',
     MADA: 'مدى',
     APPLE_PAY: 'Apple Pay',

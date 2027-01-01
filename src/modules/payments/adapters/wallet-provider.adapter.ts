@@ -265,6 +265,17 @@ export class MobileMoneyAdapter extends BaseYemeniWalletAdapter {
 }
 
 /**
+ * 13. محفظة دفع
+ */
+export class DafaaAdapter extends BaseYemeniWalletAdapter {
+  code = 'DAFAA';
+  nameAr = 'محفظة دفع';
+  nameEn = 'Dafaa Wallet';
+  merchantWalletNumber = '771000999';
+  merchantAccountName = 'سوقناا - دفع';
+}
+
+/**
  * Central Registry of Yemeni Wallet Adapters
  */
 export class WalletProviderRegistry {
@@ -284,6 +295,7 @@ export class WalletProviderRegistry {
     const easy = new EasyPayAdapter();
     const shamil = new ShamilMoneyAdapter();
     const mobile = new MobileMoneyAdapter();
+    const dafaa = new DafaaAdapter();
 
     // Canonical registrations
     this.adapters.set('KURAIMI', kuraimi);
@@ -298,6 +310,7 @@ export class WalletProviderRegistry {
     this.adapters.set('EASY_PAY', easy);
     this.adapters.set('SHAMIL_MONEY', shamil);
     this.adapters.set('MOBILE_MONEY', mobile);
+    this.adapters.set('DAFAA', dafaa);
 
     // Aliases & legacy codes
     this.adapters.set('HASEB', kuraimi);
@@ -314,6 +327,9 @@ export class WalletProviderRegistry {
     this.adapters.set('SHAMIL', shamil);
     this.adapters.set('MOBILE', mobile);
     this.adapters.set('MOBILEMONEY', mobile);
+    this.adapters.set('DAFA', dafaa);
+    this.adapters.set('DAFAA_WALLET', dafaa);
+    this.adapters.set('DAFA_WALLET', dafaa);
     this.adapters.set('YEMEN', yemen);
     this.adapters.set('QUTAIBI', yemen);
   }
@@ -352,6 +368,7 @@ export class WalletProviderRegistry {
       'EASY_PAY',
       'SHAMIL_MONEY',
       'MOBILE_MONEY',
+      'DAFAA',
     ];
     return canonicalCodes.map((code) => {
       const a = this.adapters.get(code)!;

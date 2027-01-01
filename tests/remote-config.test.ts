@@ -209,15 +209,16 @@ async function runRemoteConfigTests() {
     // Since electronic_wallet_providers is disabled, kuraimiActive should be false
     assert(!kuraimiActive, 'Wallet provider inactive while parent electronic_wallet_providers is disabled');
 
-    // Verify all 12 wallet providers exist in defaults
+    // Verify all 13 wallet providers exist in defaults
     const defaultWalletKeys = Object.keys(DEFAULT_WALLET_PROVIDERS);
-    assert(defaultWalletKeys.length === 12, `All 12 wallet providers configured (actual: ${defaultWalletKeys.length})`);
+    assert(defaultWalletKeys.length === 13, `All 13 wallet providers configured (actual: ${defaultWalletKeys.length})`);
     assert(!!DEFAULT_WALLET_PROVIDERS['YEMEN_WALLET'], 'Wallet provider YEMEN_WALLET exists');
     assert(!!DEFAULT_WALLET_PROVIDERS['SABA_CASH'], 'Wallet provider SABA_CASH exists');
     assert(!!DEFAULT_WALLET_PROVIDERS['PAYS'], 'Wallet provider PAYS exists');
     assert(!!DEFAULT_WALLET_PROVIDERS['EASY_PAY'], 'Wallet provider EASY_PAY exists');
     assert(!!DEFAULT_WALLET_PROVIDERS['SHAMIL_MONEY'], 'Wallet provider SHAMIL_MONEY exists');
     assert(!!DEFAULT_WALLET_PROVIDERS['MOBILE_MONEY'], 'Wallet provider MOBILE_MONEY exists');
+    assert(!!DEFAULT_WALLET_PROVIDERS['DAFAA'], 'Wallet provider DAFAA exists');
 
     // Test updating an individual wallet provider
     const updatedFlag = await remoteConfigService.updateWalletProvider(
@@ -333,7 +334,7 @@ async function runRemoteConfigTests() {
     // --- 11. Platform Wallet Accounts Configuration & Audit ---
     console.log('\n--- 11. Platform Wallet Accounts Configuration & Audit ---');
     const allPlatformWallets = await remoteConfigService.getPlatformWalletAccounts(undefined, true);
-    assert(allPlatformWallets.length === 13, `Platform wallet accounts count is 13 (got ${allPlatformWallets.length})`);
+    assert(allPlatformWallets.length === 14, `Platform wallet accounts count is 14 (got ${allPlatformWallets.length})`);
 
     const kuraimiAcc = allPlatformWallets.find(w => w.provider === 'KURAIMI');
     assert(kuraimiAcc !== undefined, 'Kuraimi platform account exists');

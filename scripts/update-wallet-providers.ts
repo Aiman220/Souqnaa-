@@ -3,7 +3,7 @@ import { DEFAULT_WALLET_PROVIDERS } from '../src/modules/remote-config/feature-f
 import { remoteConfigService } from '../src/modules/remote-config/remote-config.service';
 
 async function updateAllWalletProviders() {
-  console.log('Seeding all 12 Yemeni digital wallet providers into database...');
+  console.log('Seeding all 13 Yemeni digital wallet providers into database...');
 
   const flag = await prisma.featureFlag.findUnique({
     where: { key: 'electronic_wallet_providers' },
@@ -24,7 +24,7 @@ async function updateAllWalletProviders() {
     ...(currentMeta.providers || {}),
   };
 
-  // Ensure all 12 providers are present and properly structured
+  // Ensure all 13 providers are present and properly structured
   for (const [code, prov] of Object.entries(DEFAULT_WALLET_PROVIDERS)) {
     if (!mergedProviders[code]) {
       mergedProviders[code] = prov;
@@ -42,13 +42,13 @@ async function updateAllWalletProviders() {
     where: { key: 'electronic_wallet_providers' },
     data: {
       metadata: JSON.stringify(currentMeta),
-      descriptionAr: 'التحكم العام والتفصيلي بجميع المحافظ الإلكترونية اليمنية (12 محفظة: حاسب، جوالي، جيب، ون كاش، فلوسك، كاش، محفظة اليمن، سبأ كاش، بيس، إيزي، شامل موني، موبيل موني)',
-      descriptionEn: 'Comprehensive control over all 12 Yemeni digital wallet transfer channels',
+      descriptionAr: 'التحكم العام والتفصيلي بجميع المحافظ الإلكترونية اليمنية (13 محفظة: حاسب، جوالي، جيب، ون كاش، فلوسك، كاش، محفظة اليمن، سبأ كاش، بيس، إيزي، شامل موني، موبيل موني، دفع)',
+      descriptionEn: 'Comprehensive control over all 13 Yemeni digital wallet transfer channels',
     },
   });
 
   remoteConfigService.invalidateCache();
-  console.log('✓ Successfully updated database with all 12 wallet providers:');
+  console.log('✓ Successfully updated database with all 13 wallet providers:');
   const count = Object.keys(mergedProviders).length;
   console.log(`Total wallet providers: ${count}`);
   for (const [code, prov] of Object.entries(mergedProviders)) {

@@ -308,6 +308,77 @@ class TestMLPipeline(unittest.TestCase):
             self.assertEqual(cand['modelVersion'], 'model_cand_reject_test')
             self.assertFalse(cand['promoted'])
 
+    def test_export_cli_stderr_json_parsing_and_bucket_guard(self):
+        """CLI JSON error payloads on stderr must be preserved and prohibited buckets blocked."""
+        from training import export_model
+
+        parsed_stderr = export_model._parse_cli_json_output(
+            '',
+            'Warning: note\n{"ok": false, "reason": "durable_store_not_configured"}\n',
+        )
+        self.assertFalse(parsed_stderr['ok'])
+        self.assertEqual(parsed_stderr['reason'], 'durable_store_not_configured')
+
+        parsed_stdout_noise = export_model._parse_cli_json_output(
+            '{"ok": true, "storageUri": "s3://souqnaa-ml-production/private/ml-models/m/model.pkl"}\nDone',
+            '',
+        )
+        self.assertTrue(parsed_stdout_noise['ok'])
+
+        self.assertFalse(export_model._is_bucket_allowed('sogana', 'production', True))
+        self.assertFalse(export_model._is_bucket_allowed('souqnaa-ml-staging', 'production', True))
+        self.assertFalse(export_model._is_bucket_allowed('souqnaa-ml-production', 'staging', True))
+        self.assertTrue(export_model._is_bucket_allowed('souqnaa-ml-production', 'production', True))
+        self.assertTrue(export_model._is_bucket_allowed('souqnaa-ml-staging', 'staging', True))
+
+    def test_upload_failure_recorded_in_latest_candidate_json(self):
+        """If durable upload raises after gate passes, latest_candidate.json must record the real failure."""
+        from training import train_and_promote
+
+        with tempfile.TemporaryDirectory() as tmp_models:
+            def fake_train(model_version, epochs=25, output_dir=None):
+                os.makedirs(output_dir, exist_ok=True)
+                with open(os.path.join(output_dir, f'{model_version}.pkl'), 'wb') as f:
+                    f.write(b'fake')
+                with open(os.path.join(output_dir, 'metadata.json'), 'w', encoding='utf-8') as f:
+                    json.dump({'modelVersion': model_version}, f)
+
+            def fake_eval(models_dir=None):
+                report = {
+                    'status': 'EVALUATED_HOLDOUT',
+                    'evaluationSufficiencyStatus': 'SUFFICIENT',
+                    'sufficiencyPassed': True,
+                    'sufficiencyReasons': [],
+                    'pairOverlapCount': 0,
+                    'beatsPopularityNDCG10': True,
+                    'NDCG@10': 0.55,
+                }
+                with open(os.path.join(models_dir, 'evaluation_metrics.json'), 'w', encoding='utf-8') as f:
+                    json.dump(report, f)
+                return report
+
+            dummy_df = pd.DataFrame([{'user_id': 'u1', 'product_id': 'p1', 'weight': 1.0}])
+            with mock.patch.object(train_and_promote, 'MODELS_DIR', tmp_models), \
+                    mock.patch.object(train_and_promote, 'build_dataset', return_value=(dummy_df, dummy_df)), \
+                    mock.patch.object(train_and_promote, 'build_features'), \
+                    mock.patch.object(train_and_promote, 'train_similarity'), \
+                    mock.patch.object(train_and_promote, 'train_lightfm', side_effect=fake_train), \
+                    mock.patch.object(train_and_promote, 'run_evaluation', side_effect=fake_eval), \
+                    mock.patch.object(
+                        train_and_promote,
+                        'register_staged_model',
+                        side_effect=RuntimeError('durable artifact upload failed (AccessDenied)'),
+                    ):
+                with self.assertRaises(RuntimeError):
+                    train_and_promote.run_pipeline(model_version='model_cand_upload_fail')
+
+            with open(os.path.join(tmp_models, 'latest_candidate.json'), 'r', encoding='utf-8') as f:
+                cand = json.load(f)
+            self.assertEqual(cand['modelVersion'], 'model_cand_upload_fail')
+            self.assertFalse(cand['promoted'])
+            self.assertIn('upload_or_promote_failed:', cand['gateReason'])
+            self.assertIn('AccessDenied', cand['gateReason'])
+
 
 if __name__ == '__main__':
     unittest.main()

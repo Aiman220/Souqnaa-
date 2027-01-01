@@ -587,7 +587,9 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       pmUpper === 'PAYS' ||
       pmUpper === 'EASY_PAY' ||
       pmUpper === 'SHAMIL_MONEY' ||
-      pmUpper === 'MOBILE_MONEY'
+      pmUpper === 'MOBILE_MONEY' ||
+      pmUpper === 'DAFAA' ||
+      pmUpper === 'DAFA'
     ) {
       mappedPaymentMethod = PaymentMethodType.YEMENI_WALLET;
     }

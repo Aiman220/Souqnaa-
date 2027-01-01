@@ -10,6 +10,20 @@
 
 import fs from 'fs';
 import path from 'path';
+import dotenv from 'dotenv';
+
+// Load backend .env when running compiled dist/scripts/ml-artifact-cli.js locally.
+// override: false ensures platform-injected env vars (e.g. Render) always take precedence.
+for (const envCandidate of [
+  path.resolve(__dirname, '../.env'),
+  path.resolve(__dirname, '../../.env'),
+]) {
+  if (fs.existsSync(envCandidate)) {
+    dotenv.config({ path: envCandidate, override: false });
+    break;
+  }
+}
+
 import { mlArtifactStoreService } from '../src/modules/recommendations/services/ml-artifact-store.service';
 
 async function main() {

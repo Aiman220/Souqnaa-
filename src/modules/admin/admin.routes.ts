@@ -14,6 +14,7 @@ import {
   OrderStatus,
   SellerOrderStatus,
   PaymentStatus,
+  PaymentMethodType,
   CancellationRequestStatus,
   ReturnRequestStatus,
   DeliveryZoneType,
@@ -1573,29 +1574,85 @@ router.put('/stores/:id', async (req: Request, res: Response, next: NextFunction
 // ==============================================================================
 router.get('/products', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 20;
-    const search = (req.query.search as string) || '';
-    const categoryId = req.query.categoryId as string;
-    const status = req.query.status as string;
+    const rawPage = parseInt(req.query.page as string, 10);
+    const rawLimit = parseInt(req.query.limit as string, 10);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+    const search = ((req.query.search as string) || '').trim();
+    const categoryId = ((req.query.categoryId as string) || '').trim();
+    const status = ((req.query.status as string) || '').trim().toLowerCase();
+    const sortBy = ((req.query.sortBy as string) || 'newest').trim().toLowerCase();
 
     const where: any = {};
     if (status === 'active') where.isActive = true;
-    if (status === 'suspended') where.isActive = false;
-    if (status === 'reported') where.reports = { some: {} };
+    else if (status === 'suspended') where.isActive = false;
+    else if (status === 'reported') where.reports = { some: {} };
+    else if (status === 'pending_reports') where.reports = { some: { status: 'PENDING' } };
+    else if (status === 'out_of_stock') {
+      where.OR = [
+        { inventory: null },
+        { inventory: { quantity: { lte: 0 } } },
+      ];
+    } else if (status === 'low_stock') {
+      where.inventory = { quantity: { gt: 0, lte: 5 } };
+    }
 
     if (search) {
-      where.OR = [
+      const searchOr = [
         { id: search },
         { nameAr: { contains: search, mode: 'insensitive' } },
         { nameEn: { contains: search, mode: 'insensitive' } },
         { sku: { contains: search, mode: 'insensitive' } },
         { store: { name: { contains: search, mode: 'insensitive' } } },
       ];
+      if (where.OR) {
+        where.AND = [{ OR: where.OR }, { OR: searchOr }];
+        delete where.OR;
+      } else {
+        where.OR = searchOr;
+      }
     }
-    if (categoryId && categoryId.length > 0) where.categoryId = categoryId;
+    if (categoryId.length > 0) where.categoryId = categoryId;
 
-    const [total, products] = await Promise.all([
+    let orderBy: any = { createdAt: 'desc' };
+    switch (sortBy) {
+      case 'price_asc':
+        orderBy = { price: 'asc' };
+        break;
+      case 'price_desc':
+        orderBy = { price: 'desc' };
+        break;
+      case 'stock_asc':
+        orderBy = { inventory: { quantity: 'asc' } };
+        break;
+      case 'stock_desc':
+        orderBy = { inventory: { quantity: 'desc' } };
+        break;
+      case 'most_reported':
+        orderBy = { reports: { _count: 'desc' } };
+        break;
+      case 'most_ordered':
+        orderBy = { orderItems: { _count: 'desc' } };
+        break;
+      case 'top_rated':
+        orderBy = { rating: 'desc' };
+        break;
+      default:
+        orderBy = { createdAt: 'desc' };
+        break;
+    }
+
+    const [
+      total,
+      products,
+      totalAll,
+      activeCount,
+      suspendedCount,
+      reportedCount,
+      pendingReportsCount,
+      outOfStockCount,
+      lowStockCount,
+    ] = await Promise.all([
       prisma.product.count({ where }),
       prisma.product.findMany({
         where,
@@ -1608,8 +1665,17 @@ router.get('/products', async (req: Request, res: Response, next: NextFunction) 
           inventory: { select: { quantity: true, lowStockAlert: true, reserved: true } },
           _count: { select: { productReviews: true, orderItems: true, reports: true } },
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy,
       }),
+      prisma.product.count(),
+      prisma.product.count({ where: { isActive: true } }),
+      prisma.product.count({ where: { isActive: false } }),
+      prisma.product.count({ where: { reports: { some: {} } } }),
+      prisma.product.count({ where: { reports: { some: { status: 'PENDING' } } } }),
+      prisma.product.count({
+        where: { OR: [{ inventory: null }, { inventory: { quantity: { lte: 0 } } }] },
+      }),
+      prisma.product.count({ where: { inventory: { quantity: { gt: 0, lte: 5 } } } }),
     ]);
 
     const formattedProducts = products.map((p) => {
@@ -1621,6 +1687,7 @@ router.get('/products', async (req: Request, res: Response, next: NextFunction) 
         stock: p.inventory ? Math.max(0, p.inventory.quantity - (p.inventory.reserved || 0)) : 0,
         totalStock: p.inventory?.quantity ?? 0,
         reservedStock: p.inventory?.reserved ?? 0,
+        lowStockAlert: p.inventory?.lowStockAlert ?? 5,
         reportsCount: p._count?.reports ?? 0,
         reviewsCount: p._count?.productReviews ?? p.reviewCount ?? 0,
         ordersCount: p._count?.orderItems ?? 0,
@@ -1630,6 +1697,15 @@ router.get('/products', async (req: Request, res: Response, next: NextFunction) 
     ResponseUtil.success(res, {
       products: formattedProducts,
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      summary: {
+        total: totalAll,
+        activeCount,
+        suspendedCount,
+        reportedCount,
+        pendingReportsCount,
+        outOfStockCount,
+        lowStockCount,
+      },
     });
   } catch (error) {
     next(error);
@@ -1910,30 +1986,48 @@ router.post('/products/:id/suspend', async (req: Request, res: Response, next: N
 router.put('/products/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
-    const { nameAr, nameEn, price, stock, categoryId, isActive } = req.body;
+    const { nameAr, nameEn, descriptionAr, sku, price, stock, lowStockAlert, categoryId, isActive } = req.body;
     if (price !== undefined) parseNonNegativeMoney(price, 'Product price');
+    if (stock !== undefined) {
+      const parsedStock = Number(stock);
+      if (!Number.isInteger(parsedStock) || parsedStock < 0) {
+        throw new AppError('قيمة المخزون يجب أن تكون رقماً صحيحاً غير سالب', 400);
+      }
+    }
+    if (lowStockAlert !== undefined) {
+      const parsedAlert = Number(lowStockAlert);
+      if (!Number.isInteger(parsedAlert) || parsedAlert < 0) {
+        throw new AppError('حد تنبيه انخفاض المخزون يجب أن يكون رقماً صحيحاً غير سالب', 400);
+      }
+    }
+
+    const inventoryData: { quantity?: number; lowStockAlert?: number } = {};
+    if (stock !== undefined) inventoryData.quantity = Number(stock);
+    if (lowStockAlert !== undefined) inventoryData.lowStockAlert = Number(lowStockAlert);
 
     const [updated] = await Promise.all([
       prisma.product.update({
         where: { id },
         data: {
-          ...(nameAr ? { nameAr } : {}),
-          ...(nameEn ? { nameEn } : {}),
+          ...(nameAr !== undefined && String(nameAr).trim() ? { nameAr: String(nameAr).trim() } : {}),
+          ...(nameEn !== undefined ? { nameEn: String(nameEn).trim() } : {}),
+          ...(descriptionAr !== undefined ? { descriptionAr: String(descriptionAr).trim() } : {}),
+          ...(sku !== undefined ? { sku: String(sku).trim() || null } : {}),
           ...(price !== undefined ? { price: parseNonNegativeMoney(price, 'Product price') } : {}),
           ...(categoryId ? { categoryId } : {}),
-          ...(isActive !== undefined ? { isActive: Boolean(isActive) } : {}),
+          ...(isActive !== undefined ? { isActive: Boolean(isActive), isSuspended: !Boolean(isActive) } : {}),
         },
       }),
-      stock !== undefined
+      Object.keys(inventoryData).length > 0
         ? prisma.inventory.upsert({
             where: { productId: id },
-            create: { productId: id, quantity: Number(stock) },
-            update: { quantity: Number(stock) },
+            create: { productId: id, quantity: inventoryData.quantity ?? 0, lowStockAlert: inventoryData.lowStockAlert ?? 5 },
+            update: inventoryData,
           })
         : Promise.resolve(null),
     ]);
 
-    await logAdminAction(req.user?.userId, 'PRODUCT_UPDATED', 'products', { id, nameAr, price, stock }, req);
+    await logAdminAction(req.user?.userId, 'PRODUCT_UPDATED', 'products', { id, nameAr, sku, price, stock, lowStockAlert, isActive }, req);
     StorefrontInvalidatorService.onProductMutation({
       productId: id,
       slug: updated.slug,
@@ -2158,8 +2252,12 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
     if (rawPaymentStatus && rawPaymentStatus !== 'ALL' && (Object.values(PaymentStatus) as string[]).includes(rawPaymentStatus)) {
       where.payment = { ...(where.payment || {}), status: rawPaymentStatus as PaymentStatus };
     }
-    if (paymentMethod && paymentMethod.toUpperCase() !== 'ALL') {
-      where.payment = { ...(where.payment || {}), method: paymentMethod as any };
+    if (
+      paymentMethod &&
+      paymentMethod.toUpperCase() !== 'ALL' &&
+      (Object.values(PaymentMethodType) as string[]).includes(paymentMethod.toUpperCase())
+    ) {
+      where.payment = { ...(where.payment || {}), method: paymentMethod.toUpperCase() as PaymentMethodType };
     }
     if (hasWalletProof) {
       where.payment = { ...(where.payment || {}), walletTransactionRef: { not: null } };
@@ -2224,7 +2322,34 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
       where.OR = orConditions;
     }
 
-    const [total, orders] = await Promise.all([
+    const sortBy = ((req.query.sortBy as string) || 'newest').trim().toLowerCase();
+    let orderBy: any = { createdAt: 'desc' };
+    switch (sortBy) {
+      case 'oldest':
+        orderBy = { createdAt: 'asc' };
+        break;
+      case 'amount_desc':
+        orderBy = { total: 'desc' };
+        break;
+      case 'amount_asc':
+        orderBy = { total: 'asc' };
+        break;
+      default:
+        orderBy = { createdAt: 'desc' };
+        break;
+    }
+
+    const [
+      total,
+      orders,
+      totalAll,
+      pendingCount,
+      inProgressCount,
+      deliveredCount,
+      cancelledCount,
+      pendingCancellationsCount,
+      pendingReturnsCount,
+    ] = await Promise.all([
       prisma.order.count({ where }),
       prisma.order.findMany({
         where,
@@ -2241,13 +2366,51 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
           payment: true,
           deliveryMethod: true,
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy,
       }),
+      prisma.order.count(),
+      prisma.order.count({ where: { status: OrderStatus.PENDING } }),
+      prisma.order.count({
+        where: {
+          status: {
+            in: [
+              OrderStatus.CONFIRMED,
+              OrderStatus.PROCESSING,
+              OrderStatus.READY_TO_SHIP,
+              OrderStatus.SHIPPED,
+            ],
+          },
+        },
+      }),
+      prisma.order.count({ where: { status: OrderStatus.DELIVERED } }),
+      prisma.order.count({
+        where: {
+          status: {
+            in: [
+              OrderStatus.CANCELLED_BY_CUSTOMER,
+              OrderStatus.CANCELLED_BY_SELLER,
+              OrderStatus.REJECTED_BY_SELLER,
+              OrderStatus.CANCELLED_BY_ADMIN,
+            ],
+          },
+        },
+      }),
+      prisma.cancellationRequest.count({ where: { status: CancellationRequestStatus.PENDING } }),
+      prisma.returnRequest.count({ where: { status: ReturnRequestStatus.PENDING } }),
     ]);
 
     ResponseUtil.success(res, {
       orders: orders.map((order) => attachSignedOrderPaymentReceipt(req, order)),
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      summary: {
+        total: totalAll,
+        pendingCount,
+        inProgressCount,
+        deliveredCount,
+        cancelledCount,
+        pendingCancellationsCount,
+        pendingReturnsCount,
+      },
     });
   } catch (error) {
     next(error);
@@ -3300,14 +3463,22 @@ router.post('/orders/:id/cancel', async (req: Request, res: Response, next: Next
 // GET /cancellations — List cancellation requests
 router.get('/cancellations', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 20;
-    const status = req.query.status as CancellationRequestStatus;
+    const rawPage = parseInt(req.query.page as string, 10);
+    const rawLimit = parseInt(req.query.limit as string, 10);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+    const rawStatus = (req.query.status as string | undefined)?.trim().toUpperCase();
 
     const where: any = {};
-    if (status) where.status = status;
+    if (
+      rawStatus &&
+      rawStatus !== 'ALL' &&
+      (Object.values(CancellationRequestStatus) as string[]).includes(rawStatus)
+    ) {
+      where.status = rawStatus as CancellationRequestStatus;
+    }
 
-    const [total, cancellations] = await Promise.all([
+    const [total, cancellations, pendingCount, approvedCount, rejectedCount, totalAll] = await Promise.all([
       prisma.cancellationRequest.count({ where }),
       prisma.cancellationRequest.findMany({
         where,
@@ -3316,8 +3487,12 @@ router.get('/cancellations', async (req: Request, res: Response, next: NextFunct
         include: {
           order: {
             select: {
+              id: true,
               orderNumber: true,
+              displayOrderNumber: true,
+              status: true,
               total: true,
+              payment: { select: { status: true, method: true } },
               user: { select: { id: true, firstName: true, lastName: true, phone: true } },
             },
           },
@@ -3329,11 +3504,21 @@ router.get('/cancellations', async (req: Request, res: Response, next: NextFunct
         },
         orderBy: { createdAt: 'desc' },
       }),
+      prisma.cancellationRequest.count({ where: { status: CancellationRequestStatus.PENDING } }),
+      prisma.cancellationRequest.count({ where: { status: CancellationRequestStatus.APPROVED } }),
+      prisma.cancellationRequest.count({ where: { status: CancellationRequestStatus.REJECTED } }),
+      prisma.cancellationRequest.count(),
     ]);
 
     ResponseUtil.success(res, {
       cancellations,
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      summary: {
+        totalCount: totalAll,
+        pendingCount,
+        approvedCount,
+        rejectedCount,
+      },
     });
   } catch (error) {
     next(error);
@@ -3452,14 +3637,22 @@ router.post('/cancellations/:id/reject', async (req: Request, res: Response, nex
 // GET /returns — List return requests
 router.get('/returns', requirePermission('disputes:resolve'), async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 20;
-    const status = req.query.status as ReturnRequestStatus;
+    const rawPage = parseInt(req.query.page as string, 10);
+    const rawLimit = parseInt(req.query.limit as string, 10);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+    const rawStatus = (req.query.status as string | undefined)?.trim().toUpperCase();
 
     const where: any = {};
-    if (status) where.status = status;
+    if (
+      rawStatus &&
+      rawStatus !== 'ALL' &&
+      (Object.values(ReturnRequestStatus) as string[]).includes(rawStatus)
+    ) {
+      where.status = rawStatus as ReturnRequestStatus;
+    }
 
-    const [total, returns] = await Promise.all([
+    const [total, returns, pendingCount, approvedCount, rejectedCount, completedCount, totalAll] = await Promise.all([
       prisma.returnRequest.count({ where }),
       prisma.returnRequest.findMany({
         where,
@@ -3468,8 +3661,12 @@ router.get('/returns', requirePermission('disputes:resolve'), async (req: Reques
         include: {
           order: {
             select: {
+              id: true,
               orderNumber: true,
+              displayOrderNumber: true,
+              status: true,
               total: true,
+              payment: { select: { status: true, method: true } },
               user: { select: { id: true, firstName: true, lastName: true, phone: true } },
             },
           },
@@ -3481,11 +3678,23 @@ router.get('/returns', requirePermission('disputes:resolve'), async (req: Reques
         },
         orderBy: { createdAt: 'desc' },
       }),
+      prisma.returnRequest.count({ where: { status: ReturnRequestStatus.PENDING } }),
+      prisma.returnRequest.count({ where: { status: ReturnRequestStatus.APPROVED } }),
+      prisma.returnRequest.count({ where: { status: ReturnRequestStatus.REJECTED } }),
+      prisma.returnRequest.count({ where: { status: ReturnRequestStatus.COMPLETED } }),
+      prisma.returnRequest.count(),
     ]);
 
     ResponseUtil.success(res, {
       returns,
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      summary: {
+        totalCount: totalAll,
+        pendingCount,
+        approvedCount,
+        rejectedCount,
+        completedCount,
+      },
     });
   } catch (error) {
     next(error);

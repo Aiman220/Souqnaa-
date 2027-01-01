@@ -80,6 +80,8 @@ training_state = {
     "lastRunAt": None,
     "lastStatus": "idle",
     "lastPromoted": False,
+    "lastCandidateVersion": None,
+    "lastError": None,
 }
 _stop_scheduler = threading.Event()
 
@@ -108,6 +110,21 @@ def _is_valid_version(version: str) -> bool:
 def _generate_candidate_version(prefix: str = "model_cand") -> str:
     stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
     return f"{prefix}_{stamp}_{uuid.uuid4().hex[:6]}"
+
+
+def _parse_cli_json_output(stdout_text: str, stderr_text: str) -> dict:
+    for stream_text in (stdout_text or "", stderr_text or ""):
+        lines = [ln.strip() for ln in stream_text.splitlines() if ln.strip()]
+        for line in reversed(lines):
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    continue
+    err_snippet = (stderr_text or stdout_text or "").strip().replace("\n", " ")[:160]
+    return {"ok": False, "reason": f"cli_error:{err_snippet}" if err_snippet else "empty_cli_output"}
 
 
 def _maybe_fetch_durable_artifact_via_cli() -> bool:
@@ -144,8 +161,7 @@ def _maybe_fetch_durable_artifact_via_cli() -> bool:
             text=True,
             timeout=60,
         )
-        lines = (proc.stdout or "").strip().splitlines()
-        payload = json.loads(lines[-1]) if lines else {"ok": False, "reason": "empty_cli_output"}
+        payload = _parse_cli_json_output(proc.stdout, proc.stderr)
         if proc.returncode == 0 and payload.get("ok") is True:
             model_load_state["artifactStorageType"] = "s3_r2_private"
             model_load_state["lastSuccessfulDownloadAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -404,6 +420,7 @@ def _run_background_retrain():
         training_state["lastStatus"] = result.get("status", "UNKNOWN")
         training_state["lastPromoted"] = bool(result.get("promoted", False))
         training_state["lastCandidateVersion"] = candidate_version
+        training_state["lastError"] = None if result.get("promoted") else str(result.get("gateReason") or "not_promoted")
         if result.get("promoted"):
             _maybe_fetch_durable_artifact_via_cli()
             load_active_model(preserve_last_good=True)
@@ -417,6 +434,8 @@ def _run_background_retrain():
         training_state["lastRunAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         training_state["lastStatus"] = f"ERROR: {str(e)[:120]}"
         training_state["lastPromoted"] = False
+        training_state["lastCandidateVersion"] = candidate_version
+        training_state["lastError"] = str(e)[:160]
         print(f"[FastAPI] Background retrain error: {e}")
     finally:
         training_state["running"] = False
@@ -502,6 +521,10 @@ async def health_check():
         "sufficiencyStatus": model_load_state["sufficiencyStatus"],
         "trainingRunning": training_state["running"],
         "lastTrainingStatus": training_state["lastStatus"],
+        "lastTrainingAt": training_state["lastRunAt"],
+        "lastTrainingPromoted": training_state["lastPromoted"],
+        "lastCandidateVersion": training_state["lastCandidateVersion"],
+        "lastTrainingError": training_state["lastError"],
     }
 
 

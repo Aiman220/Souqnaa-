@@ -154,12 +154,18 @@ def run_pipeline(
             }
 
         # Separate registration (STAGED + durable upload/verify) from production promotion
-        reg = register_staged_model(
-            allow_synthetic=False,
-            require_durable_store=True,
-            models_dir=candidate_dir,
-        )
-        promote_res = promote_model(reg["modelVersion"], require_durable_store=True)
+        try:
+            reg = register_staged_model(
+                allow_synthetic=False,
+                require_durable_store=True,
+                models_dir=candidate_dir,
+            )
+            promote_res = promote_model(reg["modelVersion"], require_durable_store=True)
+        except Exception as upload_or_promote_exc:
+            summary_record["promoted"] = False
+            summary_record["gateReason"] = f"upload_or_promote_failed:{str(upload_or_promote_exc)[:160]}"
+            _write_latest_candidate_status(summary_record)
+            raise
         promoted = bool(promote_res.get("promoted", False))
         if promoted:
             os.makedirs(MODELS_DIR, exist_ok=True)

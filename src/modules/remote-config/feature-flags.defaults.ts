@@ -417,6 +417,13 @@ export const DEFAULT_WALLET_PROVIDERS: Record<string, WalletProviderConfig> = {
     enabled: true,
     order: 12,
   },
+  DAFAA: {
+    code: 'DAFAA',
+    nameAr: 'محفظة دفع',
+    nameEn: 'Dafaa Wallet',
+    enabled: true,
+    order: 13,
+  },
 };
 
 export const DEFAULT_PLATFORM_WALLETS: PlatformWalletAccountConfig[] = [
@@ -625,6 +632,23 @@ export const DEFAULT_PLATFORM_WALLETS: PlatformWalletAccountConfig[] = [
     supportedChannels: ['CHECKOUT', 'CUSTOMER_DEPOSIT', 'SELLER_DEPOSIT'],
   },
   {
+    provider: 'DAFAA',
+    nameAr: 'محفظة دفع',
+    nameEn: 'Dafaa Wallet',
+    accountNumber: '771000999',
+    phoneNumber: '771000999',
+    holderName: 'منصة سوقناا للتجارة الإلكترونية',
+    instructionsAr: 'حول لحساب محفظة دفع وأدخل رقم الحوالة أدناه.',
+    instructionsEn: 'Transfer via Dafaa Wallet app to the platform number above.',
+    badge: 'محفظة دفع 💳',
+    minDeposit: 500,
+    maxDeposit: 5000000,
+    currency: 'YER',
+    isActive: true,
+    order: 13,
+    supportedChannels: ['CHECKOUT', 'CUSTOMER_DEPOSIT', 'SELLER_DEPOSIT'],
+  },
+  {
     provider: 'BANK_TRANSFER',
     nameAr: 'تحويل بنكي مباشر (IBAN / سويفت)',
     nameEn: 'Direct Bank Transfer',
@@ -638,7 +662,7 @@ export const DEFAULT_PLATFORM_WALLETS: PlatformWalletAccountConfig[] = [
     maxDeposit: 50000000,
     currency: 'YER',
     isActive: true,
-    order: 13,
+    order: 14,
     supportedChannels: ['CUSTOMER_DEPOSIT', 'SELLER_DEPOSIT'],
   },
 ];
@@ -1102,8 +1126,8 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlagSeedDefinition[] = [
     enabled: false, // Fail-safe default for financial feature
     displayNameAr: 'مزودو المحافظ الإلكترونية اليمنية',
     displayNameEn: 'Electronic Wallet Providers',
-    descriptionAr: 'التحكم العام والتفصيلي بجميع المحافظ الإلكترونية اليمنية (12 محفظة: حاسب، جوالي، جيب، ون كاش، فلوسك، كاش، محفظة اليمن، سبأ كاش، بيس، إيزي، شامل موني، موبيل موني)',
-    descriptionEn: 'Comprehensive control over all 12 Yemeni digital wallet transfer channels',
+    descriptionAr: 'التحكم العام والتفصيلي بجميع المحافظ الإلكترونية اليمنية (13 محفظة: حاسب، جوالي، جيب، ون كاش، فلوسك، كاش، محفظة اليمن، سبأ كاش، بيس، إيزي، شامل موني، موبيل موني، دفع)',
+    descriptionEn: 'Comprehensive control over all 13 Yemeni digital wallet transfer channels',
     isSensitive: true,
     rolloutPercentage: 100,
     platforms: ['android', 'ios', 'web'],

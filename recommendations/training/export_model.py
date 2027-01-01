@@ -57,6 +57,35 @@ def _compute_sha256(file_path: str) -> str:
     return hasher.hexdigest()
 
 
+def _parse_cli_json_output(stdout_text: str, stderr_text: str) -> dict:
+    """Extracts the last valid JSON object from stdout or stderr (never swallows real errors)."""
+    for stream_text in (stdout_text or '', stderr_text or ''):
+        lines = [ln.strip() for ln in stream_text.splitlines() if ln.strip()]
+        for line in reversed(lines):
+            if line.startswith('{') and line.endswith('}'):
+                try:
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    continue
+    err_snippet = (stderr_text or stdout_text or '').strip().replace('\n', ' ')[:160]
+    return {'ok': False, 'reason': f'cli_error:{err_snippet}' if err_snippet else 'empty_cli_output'}
+
+
+def _is_bucket_allowed(bucket: str, env_name: str, strict: bool) -> bool:
+    b = (bucket or '').strip().lower()
+    if not b:
+        return False
+    if strict and b == 'sogana':
+        return False
+    if env_name == 'staging' and (b == 'sogana' or b == 'souqnaa-ml-production' or b.endswith('-production') or b.endswith('-prod')):
+        return False
+    if env_name == 'production' and (b == 'souqnaa-ml-staging' or b.endswith('-staging') or (strict and b == 'sogana')):
+        return False
+    return True
+
+
 def _upload_to_durable_store(models_dir: str) -> dict:
     """
     Uploads model binary + metadata + evaluation report to the private S3/R2 store
@@ -69,10 +98,11 @@ def _upload_to_durable_store(models_dir: str) -> dict:
     cmd = ['node', cli_js, 'upload', models_dir]
     try:
         proc = subprocess.run(cmd, cwd=backend_root, capture_output=True, text=True, timeout=120)
-        stdout = (proc.stdout or '').strip().splitlines()
-        payload = json.loads(stdout[-1]) if stdout else {'ok': False, 'reason': 'empty_cli_output'}
+        payload = _parse_cli_json_output(proc.stdout, proc.stderr)
         if proc.returncode != 0 and payload.get('ok'):
             payload['ok'] = False
+        if proc.returncode != 0 and not payload.get('reason'):
+            payload['reason'] = f'cli_exit_{proc.returncode}'
         return payload
     except Exception as e:
         return {'ok': False, 'reason': f'upload_bridge_error:{str(e)[:120]}'}
@@ -129,23 +159,38 @@ def register_staged_model(
     if require_durable_store is None:
         require_durable_store = os.getenv('REC_ML_REQUIRE_DURABLE_STORE', 'true').lower() == 'true'
 
+    env_name = (
+        os.getenv('REC_ML_ENVIRONMENT')
+        or os.getenv('APP_ENV')
+        or os.getenv('NODE_ENV')
+        or 'development'
+    ).strip().lower()
     strict_isolation = (
-        os.getenv('REC_ML_ENVIRONMENT', os.getenv('APP_ENV', '')).strip().lower() == 'staging'
+        (os.getenv('REC_ML_ENVIRONMENT') or os.getenv('APP_ENV') or '').strip().lower() == 'staging'
         or os.getenv('REC_ML_STRICT_STORAGE_ISOLATION', '').strip().lower() == 'true'
     )
     if strict_isolation:
         storage_provider = os.getenv('REC_ML_STORAGE_PROVIDER', '').strip().lower()
+        target_bucket = os.getenv('REC_ML_S3_BUCKET', '').strip()
         durable_configured = (
             storage_provider in ('s3', 'r2')
             and bool(os.getenv('REC_ML_S3_ACCESS_KEY_ID', '').strip())
             and bool(os.getenv('REC_ML_S3_SECRET_ACCESS_KEY', '').strip())
             and bool(os.getenv('REC_ML_S3_ENDPOINT', '').strip())
-            and bool(os.getenv('REC_ML_S3_BUCKET', '').strip())
+            and _is_bucket_allowed(target_bucket, env_name, True)
         )
     else:
         storage_provider = os.getenv('REC_ML_STORAGE_PROVIDER', os.getenv('STORAGE_PROVIDER', 'local')).strip().lower()
+        target_bucket = (
+            os.getenv('REC_ML_S3_BUCKET')
+            or os.getenv('AWS_S3_BUCKET')
+            or os.getenv('R2_BUCKET')
+            or ''
+        ).strip()
         durable_configured = storage_provider in ('s3', 'r2') and bool(
-            os.getenv('REC_ML_S3_ACCESS_KEY_ID') or os.getenv('AWS_ACCESS_KEY_ID')
+            os.getenv('REC_ML_S3_ACCESS_KEY_ID')
+            or os.getenv('AWS_ACCESS_KEY_ID')
+            or os.getenv('R2_ACCESS_KEY_ID')
         )
 
     artifact_path = local_artifact_path
