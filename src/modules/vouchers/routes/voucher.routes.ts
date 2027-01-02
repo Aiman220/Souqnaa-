@@ -10,6 +10,7 @@ import { VoucherCalculationService } from '../services/voucher-calculation.servi
 import { VoucherRecommendationService } from '../services/voucher-recommendation.service';
 import { VoucherValidationService } from '../services/voucher-validation.service';
 import { TaxMath } from '../../tax/tax.math';
+import { requireEmergencyModule } from '../../emergency-operations/emergency-operations.middleware';
 import {
   CartEvaluationItem,
   VoucherErrorCode,
@@ -166,7 +167,7 @@ router.get('/:id', optionalAuth, async (req: Request, res: Response, next: NextF
 });
 
 // POST /api/v1/vouchers/:id/claim — Collect a voucher
-router.post('/:id/claim', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+router.post('/:id/claim', authenticate, requireEmergencyModule('PROMOTIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { claimSource } = req.body;
     const claimed = await VoucherClaimService.claimVoucher({
@@ -297,7 +298,7 @@ router.post('/recommend-best', optionalAuth, async (req: Request, res: Response,
 });
 
 // POST /api/v1/vouchers/apply — Apply voucher to user's cart
-router.post('/apply', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+router.post('/apply', authenticate, requireEmergencyModule('PROMOTIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { code } = req.body;
     if (!code) throw new AppError('رمز القسيمة مطلوب', 400);

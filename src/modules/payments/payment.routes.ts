@@ -10,6 +10,7 @@ import { financialLimiter, checkoutLimiter } from '../../middleware/rate-limiter
 import { UrlSecurityUtil } from '../../utils/url-security.util';
 import { idempotencyMiddleware } from '../../middleware/idempotency.middleware';
 import { requireProviderVerifiedPayment } from './payment-confirmation.util';
+import { requireEmergencyModule } from '../emergency-operations/emergency-operations.middleware';
 
 const router = Router();
 
@@ -18,6 +19,7 @@ router.post(
   '/:orderId/intent',
   authenticate,
   financialLimiter,
+  requireEmergencyModule('PAYMENTS'),
   requireFeature('online_payment', 'عمليات الدفع الإلكتروني معطلة حالياً لأسباب الصيانة التشغيلية.'),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -50,6 +52,7 @@ router.post(
   '/:orderId/confirm',
   authenticate,
   financialLimiter,
+  requireEmergencyModule('PAYMENTS'),
   requireFeature('online_payment', 'عمليات الدفع الإلكتروني معطلة حالياً لأسباب الصيانة التشغيلية.'),
   async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -94,6 +97,7 @@ router.post(
   authenticate,
   idempotencyMiddleware,
   financialLimiter,
+  requireEmergencyModule('PAYMENTS'),
   requireFeature('electronic_wallet_providers', 'الدفع عبر المحافظ الإلكترونية معطل حالياً.'),
   async (req: Request, res: Response, next: NextFunction) => {
     try {

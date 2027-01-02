@@ -14,6 +14,7 @@ import {
   createSharedRateLimitStore,
   sendRateLimitResponse,
 } from '../../middleware/rate-limiter.middleware';
+import { requireEmergencyModule } from '../emergency-operations/emergency-operations.middleware';
 
 const router = Router();
 
@@ -287,6 +288,7 @@ router.post(
   '/items/:itemId/reserve',
   authenticate,
   reservationLimiter,
+  requireEmergencyModule('PROMOTIONS'),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const itemId = String(req.params.itemId);

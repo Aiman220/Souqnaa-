@@ -26,6 +26,7 @@ import { CustomerCodEligibilityService } from '../payments/customer-cod-eligibil
 import { TaxMath } from '../tax/tax.math';
 import { FinancialAdjustmentService } from '../financial-adjustments/financial-adjustment.service';
 import { AnalyticsCacheService } from '../analytics/services/analytics-cache.service';
+import { assertEmergencyModuleOperational } from '../emergency-operations/emergency-operations.middleware';
 
 /**
  * Valid transitions for Seller Orders / Orders based on current status.
@@ -326,6 +327,23 @@ export class OrderStateMachine {
         `لا يمكن تحويل حالة الطلب من [${currentStatus}] إلى [${targetStatusStr}]`,
         422
       );
+    }
+
+    if (
+      changedByRole === 'SELLER' &&
+      currentStatus === 'PENDING' &&
+      ['CONFIRMED', 'PROCESSING', 'READY_TO_SHIP', 'DELIVERED'].includes(targetStatusStr)
+    ) {
+      await assertEmergencyModuleOperational('SELLER_ORDER_ACCEPTANCE');
+    }
+    if (['PROCESSING', 'READY_TO_SHIP'].includes(targetStatusStr)) {
+      await assertEmergencyModuleOperational('ORDER_PROCESSING');
+    }
+    if (
+      targetStatusStr === 'SHIPPED' ||
+      (targetStatusStr === 'DELIVERED' && changedByRole !== 'CUSTOMER')
+    ) {
+      await assertEmergencyModuleOperational('ORDER_FULFILLMENT');
     }
 
     const isCancellationOrRejection =
@@ -1349,6 +1367,23 @@ export class OrderStateMachine {
         `لا يمكن تحويل حالة الطلب من [${currentStatus}] إلى [${targetStatusStr}]`,
         422
       );
+    }
+
+    if (
+      changedByRole === 'SELLER' &&
+      currentStatus === 'PENDING' &&
+      ['CONFIRMED', 'PROCESSING', 'READY_TO_SHIP', 'DELIVERED'].includes(targetStatusStr)
+    ) {
+      await assertEmergencyModuleOperational('SELLER_ORDER_ACCEPTANCE');
+    }
+    if (['PROCESSING', 'READY_TO_SHIP'].includes(targetStatusStr)) {
+      await assertEmergencyModuleOperational('ORDER_PROCESSING');
+    }
+    if (
+      targetStatusStr === 'SHIPPED' ||
+      (targetStatusStr === 'DELIVERED' && changedByRole !== 'CUSTOMER')
+    ) {
+      await assertEmergencyModuleOperational('ORDER_FULFILLMENT');
     }
 
     const isCancellationOrRejection =

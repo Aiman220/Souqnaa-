@@ -5,6 +5,7 @@ import { campaignService } from '../services/campaign.service';
 import { prisma } from '../../../database/prisma';
 import { deliveryServiceabilityService } from '../../../services/delivery/delivery-serviceability.service';
 import { RemoteConfigService } from '../../remote-config/remote-config.service';
+import { emergencyOperationsService } from '../../emergency-operations/emergency-operations.service';
 
 const router = Router();
 router.use(optionalAuth);
@@ -26,6 +27,18 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
 
     if (type) {
       where.campaignType = String(type).toUpperCase();
+    }
+
+    const [displayEval, promoEval] = await Promise.all([
+      emergencyOperationsService.evaluateAccess('ANNOUNCEMENTS_DISPLAY'),
+      emergencyOperationsService.evaluateAccess('PROMOTIONS'),
+    ]);
+
+    if (!displayEval.allowed && String(type || '').toUpperCase() === 'ANNOUNCEMENT') {
+      return ResponseUtil.success(res, { items: [], total: 0, emergencySuppressed: true });
+    }
+    if (!promoEval.allowed && String(type || '').toUpperCase() !== 'ANNOUNCEMENT') {
+      return ResponseUtil.success(res, { items: [], total: 0, emergencySuppressed: true });
     }
 
     const campaigns = await prisma.campaign.findMany({

@@ -13,6 +13,7 @@ import { CartAbandonmentJob } from './services/jobs/cart-abandonment.job';
 import { SellerReserveScheduler } from './services/jobs/seller-reserve.job';
 import { LauncherCampaignScheduler } from './services/jobs/launcher-campaign.job';
 import { LegalPublishScheduler } from './services/jobs/legal-publish.job';
+import { EmergencyOperationsScheduler } from './services/jobs/emergency-operations.job';
 import { QueueService } from './services/jobs/queue.service';
 import { prisma } from './database/prisma';
 import { redis } from './database/redis';
@@ -87,6 +88,12 @@ const startServer = async () => {
     // Initialize Dynamic Legal CMS Scheduled Publication Worker
     LegalPublishScheduler.start(60 * 1000);
 
+    // Initialize Emergency Operations Scheduled Suspension & Restoration Worker
+    EmergencyOperationsScheduler.init().catch((err) => {
+      console.warn('[EmergencyOps] Init warning:', err?.message);
+    });
+    EmergencyOperationsScheduler.start(30 * 1000);
+
     // Start PostgreSQL durable background job workers & hourly housekeeping
     QueueService.startWorkers();
 
@@ -125,6 +132,7 @@ const startServer = async () => {
       SellerReserveScheduler.stop();
       LauncherCampaignScheduler.stop();
       LegalPublishScheduler.stop();
+      EmergencyOperationsScheduler.stop();
       RecommendationJobs.stop();
       await QueueService.stopWorkers();
 

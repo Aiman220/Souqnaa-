@@ -7,6 +7,8 @@ import { SocketService } from '../../services/websocket/socket.service';
 import { supportedAreasService } from '../locations/supported-areas.service';
 import { launcherCampaignService } from './launcher-campaign.service';
 import { fcmPushProvider } from '../notifications/providers/push.provider';
+import { emergencyOperationsService } from '../emergency-operations/emergency-operations.service';
+import { ResolvedEmergencyPayload } from '../emergency-operations/emergency-operations.types';
 import {
   AppBrandingConfig,
   APPROVED_CUSTOMER_APP_ICONS,
@@ -66,6 +68,7 @@ export interface ResolvedRemoteConfigResponse {
   walletProviders: Record<string, WalletProviderConfig>;
   branding: AppBrandingConfig;
   platformWallets: PlatformWalletAccountConfig[];
+  emergency?: ResolvedEmergencyPayload;
 }
 
 export class RemoteConfigService {
@@ -658,7 +661,12 @@ export class RemoteConfigService {
         return `${c.applicationType}_${c.platform}:${c.publishedVersion}:${c.defaultIconId}:${c.seasonalIconId || ''}:${c.seasonalEnabled}:${resolved.activeIconId}`;
       })
       .join('-');
-    const etag = `W/"souqnaa-config-v${version}-${latestUpdate.getTime()}-${launcherTag}"`;
+    let emergencyVersionTag = 'em1';
+    try {
+      const em = await emergencyOperationsService.getResolvedSnapshot();
+      emergencyVersionTag = `em${em.configVersion}-${em.mode}-${em.affectedModules.length}-${em.regionalRestrictions.length}`;
+    } catch (_) {}
+    const etag = `W/"souqnaa-config-v${version}-${latestUpdate.getTime()}-${launcherTag}-${emergencyVersionTag}"`;
 
     this.memoryCache = {
       flags,
@@ -931,6 +939,11 @@ export class RemoteConfigService {
       .filter(a => a.isActive)
       .sort((a, b) => a.order - b.order);
 
+    let emergencySnapshot: ResolvedEmergencyPayload | undefined;
+    try {
+      emergencySnapshot = await emergencyOperationsService.getResolvedSnapshot();
+    } catch (_) {}
+
     return {
       modified: true,
       configVersion: version,
@@ -941,6 +954,7 @@ export class RemoteConfigService {
       walletProviders: resolvedWalletProviders,
       branding: activeBranding,
       platformWallets: activePlatformWallets,
+      ...(emergencySnapshot ? { emergency: emergencySnapshot } : {}),
     };
   }
 

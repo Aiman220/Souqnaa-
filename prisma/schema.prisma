@@ -8165,5 +8165,179 @@ model LegalDocumentAuditLog {
   @@map("legal_document_audit_logs")
 }
 
+// ==========================================
+// EMERGENCY OPERATIONS CONTROL CENTER
+// Crisis module governance, regional restrictions,
+// scheduled suspension/restoration, and immutable audit trail.
+// ==========================================
+
+enum EmergencyOperationMode {
+  NORMAL
+  PARTIAL_EMERGENCY
+  FULL_SUSPENSION
+}
+
+enum EmergencyModuleStatus {
+  ENABLED
+  TEMPORARILY_PAUSED
+  DISABLED
+  SCHEDULED_RESTORATION
+}
+
+enum EmergencyDisplayMode {
+  BANNER
+  FULL_SCREEN
+}
+
+enum EmergencyRegionalScope {
+  COUNTRY
+  GOVERNORATE
+  CITY
+  DELIVERY_AREA
+}
+
+enum EmergencyScheduleAction {
+  SUSPEND
+  RESTORE
+}
+
+enum EmergencyScheduleStatus {
+  PENDING
+  EXECUTED
+  SKIPPED
+  CANCELLED
+}
+
+model EmergencyGlobalConfig {
+  id                    String                 @id @default("global")
+  mode                  EmergencyOperationMode @default(NORMAL)
+  fullScreenNotice      Boolean                @default(false)
+  bannerEnabled         Boolean                @default(true)
+  titleAr               String?
+  titleEn               String?
+  messageAr             String?                @db.Text
+  messageEn             String?                @db.Text
+  reason                String?                @db.Text
+  expectedRestorationAt DateTime?
+  supportContactLabelAr String?
+  supportContactLabelEn String?
+  supportUrl            String?
+  supportPhone          String?
+  affectedModules       String                 @default("[]") @db.Text
+  configVersion         Int                    @default(1)
+  version               Int                    @default(1)
+  updatedBy             String?
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+
+  @@map("emergency_global_configs")
+}
+
+model EmergencyModuleConfig {
+  id                    String                @id @default(uuid())
+  moduleKey             String                @unique
+  displayNameAr         String
+  displayNameEn         String
+  status                EmergencyModuleStatus @default(ENABLED)
+  displayMode           EmergencyDisplayMode  @default(BANNER)
+  fullScreenNotice      Boolean               @default(false)
+  bannerEnabled         Boolean               @default(true)
+  messageAr             String?               @db.Text
+  messageEn             String?               @db.Text
+  reason                String?               @db.Text
+  expectedRestorationAt DateTime?
+  scheduledSuspendAt    DateTime?
+  scheduledRestoreAt    DateTime?
+  autoRestore           Boolean               @default(true)
+  allowSupportContact   Boolean               @default(true)
+  supportLabelAr        String?
+  supportLabelEn        String?
+  version               Int                   @default(1)
+  updatedBy             String?
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  @@index([status])
+  @@map("emergency_module_configs")
+}
+
+model EmergencyRegionalRestriction {
+  id                    String                 @id @default(uuid())
+  moduleKey             String?
+  scopeType             EmergencyRegionalScope
+  countryId             String?
+  governorateId         String?
+  cityId                String?
+  deliveryAreaId        String?
+  regionNameAr          String?
+  regionNameEn          String?
+  status                EmergencyModuleStatus  @default(TEMPORARILY_PAUSED)
+  displayMode           EmergencyDisplayMode   @default(BANNER)
+  messageAr             String?                @db.Text
+  messageEn             String?                @db.Text
+  reason                String                 @db.Text
+  startsAt              DateTime?
+  expectedRestorationAt DateTime?
+  scheduledRestoreAt    DateTime?
+  autoRestore           Boolean                @default(true)
+  isActive              Boolean                @default(true)
+  version               Int                    @default(1)
+  createdBy             String?
+  updatedBy             String?
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+
+  @@index([isActive, moduleKey, scopeType])
+  @@index([countryId, governorateId, cityId, deliveryAreaId])
+  @@map("emergency_regional_restrictions")
+}
+
+model EmergencySchedule {
+  id                    String                  @id @default(uuid())
+  targetType            String
+  targetKey             String
+  action                EmergencyScheduleAction
+  targetStatus          EmergencyModuleStatus
+  targetMode            EmergencyOperationMode?
+  executeAt             DateTime
+  status                EmergencyScheduleStatus @default(PENDING)
+  reason                String                  @db.Text
+  messageAr             String?                 @db.Text
+  messageEn             String?                 @db.Text
+  expectedRestorationAt DateTime?
+  skipReason            String?                 @db.Text
+  createdBy             String
+  executedAt            DateTime?
+  createdAt             DateTime                @default(now())
+  updatedAt             DateTime                @updatedAt
+
+  @@index([status, executeAt])
+  @@index([targetType, targetKey, status])
+  @@map("emergency_schedules")
+}
+
+model EmergencyAuditLog {
+  id            String   @id @default(uuid())
+  adminId       String
+  adminEmail    String?
+  adminRole     String?
+  action        String
+  targetType    String
+  targetKey     String
+  previousState String   @db.Text
+  newState      String   @db.Text
+  reason        String   @db.Text
+  configVersion Int      @default(1)
+  ipAddress     String?
+  userAgent     String?
+  createdAt     DateTime @default(now())
+
+  @@index([targetType, targetKey, createdAt])
+  @@index([adminId, createdAt])
+  @@index([createdAt])
+  @@map("emergency_audit_logs")
+}
+
+
 
 

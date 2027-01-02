@@ -57,6 +57,10 @@ import { ShippingPromotionReservationEngine } from '../promotions/services/shipp
 import { digitalFulfillmentService } from '../../services/digital/digital-fulfillment.service';
 import { ShippingFundingBreakdown } from '../promotions/universal-shipping-promotion.types';
 import { CartAbandonmentJob } from '../../services/jobs/cart-abandonment.job';
+import {
+  assertEmergencyModuleOperational,
+  requireEmergencyModule,
+} from '../emergency-operations/emergency-operations.middleware';
 
 const router = Router();
 router.use(authenticate);
@@ -64,7 +68,7 @@ router.use(authenticate);
 // ==============================================================================
 // 0. GET AUTHORITATIVE CHECKOUT PAYMENT METHODS (GET /api/v1/orders/checkout-payment-methods)
 // ==============================================================================
-router.get('/checkout-payment-methods', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/checkout-payment-methods', requireEmergencyModule('CHECKOUT'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const evaluationContext = { userId: req.user!.userId };
     const { sellerId, productId } = req.query;
@@ -163,6 +167,8 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
   let firstOrderReservationId: string | null = null;
   let autoCreatedBuyNowReservationId: string | null = null;
   try {
+    await assertEmergencyModuleOperational('CHECKOUT');
+    await assertEmergencyModuleOperational('NEW_ORDER_PLACEMENT');
     const {
       addressId,
       deliveryMethodCode = 'standard',
@@ -557,6 +563,21 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
       }
     }
 
+    // Regional Emergency Operations Check (Country / Governorate / City / Delivery Area)
+    const orderGeo = {
+      countryId: (address as any)?.city?.countryId || null,
+      governorateId: (address as any)?.city?.governorateId || null,
+      cityId: (address as any)?.cityId || null,
+      districtId: (address as any)?.districtId || null,
+      deliveryAreaId: destinationAreaId || (address as any)?.districtId || (address as any)?.cityId || null,
+      cityName: (address as any)?.city?.nameAr || (address as any)?.city?.nameEn || null,
+    };
+    await assertEmergencyModuleOperational('NEW_ORDER_PLACEMENT', orderGeo);
+    await assertEmergencyModuleOperational('CHECKOUT', orderGeo);
+    if (hasPhysicalItems) {
+      await assertEmergencyModuleOperational('DELIVERY_OPERATIONS', orderGeo);
+    }
+
     // Map PaymentMethod
     let mappedPaymentMethod: PaymentMethodType = PaymentMethodType.CASH_ON_DELIVERY;
     const pmUpper = String(paymentMethod || '').toUpperCase();
@@ -614,6 +635,13 @@ router.post('/', checkoutLimiter, async (req: Request, res: Response, next: Next
     }
 
     // 2. Payment Methods Guard
+    if (mappedPaymentMethod !== PaymentMethodType.CASH_ON_DELIVERY) {
+      await assertEmergencyModuleOperational('PAYMENTS', orderGeo);
+    }
+    if (Array.isArray(rawVoucherCodes) && rawVoucherCodes.length > 0) {
+      await assertEmergencyModuleOperational('PROMOTIONS', orderGeo);
+    }
+
     if (mappedPaymentMethod === PaymentMethodType.CASH_ON_DELIVERY) {
       if (isDigitalOnly) {
         throw new AppError(
@@ -4247,7 +4275,7 @@ router.post(['/:id/confirm-delivery', '/:id/confirm-received', '/:id/received'],
 // 6.5. MOCK PAYMENT CONFIRMATION (POST /api/v1/orders/:id/mock-pay)
 // Dev/testing only — strictly forbidden in production.
 // ==============================================================================
-router.post('/:id/mock-pay', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/:id/mock-pay', requireEmergencyModule('PAYMENTS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     if (process.env.NODE_ENV === 'production') {
       throw new AppError('عمليات الدفع التجريبية معطلة في بيئة الإنتاج. يرجى استخدام بوابات الدفع الرسمية.', 403, 'MOCK_PAY_FORBIDDEN_IN_PRODUCTION');

@@ -18,6 +18,7 @@ import crypto from 'crypto';
 import { config } from '../../config';
 import { MembershipEligibilityService } from '../membership/membership-eligibility.service';
 import { resolveClientIp } from '../../utils/client-ip.util';
+import { assertEmergencyModuleOperational } from '../emergency-operations/emergency-operations.middleware';
 
 export class AuthController {
   private static sanitizeUser(user: any, extra: Record<string, any> = {}) {
@@ -73,6 +74,11 @@ export class AuthController {
 
       const cleanPhone = (phone && typeof phone === 'string' && phone.trim().length > 0) ? phone.trim() : null;
       const cleanEmail = email.trim().toLowerCase();
+
+      const rawRoleCheck = typeof role === 'string' ? role.toUpperCase() : role;
+      const registrationModule =
+        rawRoleCheck === UserRoleType.SELLER ? 'SELLER_REGISTRATION' : 'CUSTOMER_REGISTRATION';
+      await assertEmergencyModuleOperational(registrationModule);
 
       const existingUser = await prisma.user.findFirst({
         where: {

@@ -11,6 +11,10 @@ import { campaignBadgeService } from '../services/campaign-badge.service';
 import { campaignNotificationService } from '../services/campaign-notification.service';
 import { prisma } from '../../../database/prisma';
 import { AppError } from '../../../middleware/error.middleware';
+import {
+  assertEmergencyModuleOperational,
+  requireEmergencyModule,
+} from '../../emergency-operations/emergency-operations.middleware';
 
 const router = Router();
 router.use(authenticate);
@@ -52,6 +56,8 @@ router.post('/campaigns/check-conflicts', async (req: Request, res: Response, ne
 // POST /api/v1/admin/campaigns
 router.post('/campaigns', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const isAnnouncement = String(req.body?.campaignType || '').toUpperCase() === 'ANNOUNCEMENT';
+    await assertEmergencyModuleOperational(isAnnouncement ? 'ANNOUNCEMENTS_CREATION' : 'PROMOTIONS');
     const user = (req as any).user;
     const campaign = await campaignService.createCampaign({
       ...req.body,
@@ -142,6 +148,12 @@ router.put('/campaigns/:id', async (req: Request, res: Response, next: NextFunct
 // POST /api/v1/admin/campaigns/:id/publish
 router.post('/campaigns/:id/publish', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const existingCampaign = await prisma.campaign.findUnique({
+      where: { id: String(req.params.id) },
+      select: { campaignType: true },
+    });
+    const isAnnouncement = String(existingCampaign?.campaignType || '').toUpperCase() === 'ANNOUNCEMENT';
+    await assertEmergencyModuleOperational(isAnnouncement ? 'ANNOUNCEMENTS_PUBLISHING' : 'PROMOTIONS');
     const user = (req as any).user;
     const approved = await campaignService.approveCampaign(String(req.params.id), user?.userId || 'ADMIN');
     ResponseUtil.success(res, approved, 'تم اعتماد ونشر الحملة بنجاح');
@@ -216,6 +228,12 @@ router.post('/campaigns/:id/pause', async (req: Request, res: Response, next: Ne
 // POST /api/v1/admin/campaigns/:id/resume
 router.post('/campaigns/:id/resume', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const existingCampaign = await prisma.campaign.findUnique({
+      where: { id: String(req.params.id) },
+      select: { campaignType: true },
+    });
+    const isAnnouncement = String(existingCampaign?.campaignType || '').toUpperCase() === 'ANNOUNCEMENT';
+    await assertEmergencyModuleOperational(isAnnouncement ? 'ANNOUNCEMENTS_PUBLISHING' : 'PROMOTIONS');
     const resumed = await campaignService.resumeCampaign(String(req.params.id));
     ResponseUtil.success(res, resumed, 'تم استئناف الحملة بنجاح');
   } catch (error) {
@@ -457,8 +475,11 @@ router.get('/banners', async (req: Request, res: Response, next: NextFunction) =
 });
 
 // POST /api/v1/admin/banners
-router.post('/banners', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/banners', requireEmergencyModule('ANNOUNCEMENTS_CREATION'), async (req: Request, res: Response, next: NextFunction) => {
   try {
+    if (req.body?.isActive === true || String(req.body?.status || '').toUpperCase() === 'ACTIVE') {
+      await assertEmergencyModuleOperational('ANNOUNCEMENTS_PUBLISHING');
+    }
     const user = (req as any).user;
     const banner = await bannerService.createBanner({
       ...req.body,
@@ -471,7 +492,7 @@ router.post('/banners', async (req: Request, res: Response, next: NextFunction) 
 });
 
 // POST /api/v1/admin/banners/approve-all
-router.post('/banners/approve-all', async (_req: Request, res: Response, next: NextFunction) => {
+router.post('/banners/approve-all', requireEmergencyModule('ANNOUNCEMENTS_PUBLISHING'), async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const pending = await prisma.promotionalBanner.findMany({
       where: { status: 'SUBMITTED' },
@@ -542,7 +563,7 @@ router.delete('/banners/:id', async (req: Request, res: Response, next: NextFunc
 });
 
 // POST /api/v1/admin/banners/:id/publish
-router.post('/banners/:id/publish', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/banners/:id/publish', requireEmergencyModule('ANNOUNCEMENTS_PUBLISHING'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const approved = await bannerService.approveBanner(String(req.params.id));
     ResponseUtil.success(res, approved, 'تم نشر البانر بنجاح');
@@ -562,7 +583,7 @@ router.post('/banners/:id/pause', async (req: Request, res: Response, next: Next
 });
 
 // POST /api/v1/admin/banners/:id/approve
-router.post('/banners/:id/approve', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/banners/:id/approve', requireEmergencyModule('ANNOUNCEMENTS_PUBLISHING'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const approved = await bannerService.approveBanner(String(req.params.id));
     ResponseUtil.success(res, approved, 'تمت الموافقة على البانر');
@@ -572,7 +593,7 @@ router.post('/banners/:id/approve', async (req: Request, res: Response, next: Ne
 });
 
 // POST /api/v1/admin/banners/:id/resume
-router.post('/banners/:id/resume', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/banners/:id/resume', requireEmergencyModule('ANNOUNCEMENTS_PUBLISHING'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const approved = await bannerService.approveBanner(String(req.params.id));
     ResponseUtil.success(res, approved, 'تمت إعادة تفعيل البانر');
@@ -582,7 +603,7 @@ router.post('/banners/:id/resume', async (req: Request, res: Response, next: Nex
 });
 
 // POST /api/v1/admin/banners/:id/reactivate
-router.post('/banners/:id/reactivate', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/banners/:id/reactivate', requireEmergencyModule('ANNOUNCEMENTS_PUBLISHING'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const approved = await bannerService.approveBanner(String(req.params.id));
     ResponseUtil.success(res, approved, 'تمت إعادة تفعيل البانر');

@@ -97,6 +97,10 @@ import {
 } from './modules/seller-performance/seller-performance.routes';
 import integrityRoutes from './modules/integrity/integrity.routes';
 import { legalPublicRoutes, legalAdminRoutes } from './modules/legal/legal.routes';
+import {
+  emergencyPublicRoutes,
+  emergencyAdminRoutes,
+} from './modules/emergency-operations/emergency-operations.routes';
 
 export const createApp = (): Application => {
   const app = express();
@@ -846,6 +850,10 @@ export const createApp = (): Application => {
   // Dynamic Legal Document CMS (Privacy Policy, Terms & Conditions, Acceptance Tracking)
   app.use(`${p}/legal`, legalPublicRoutes);
   app.use(`${p}/admin/legal`, legalAdminRoutes);
+
+  // Emergency Operations Control Center
+  app.use(`${p}/emergency`, emergencyPublicRoutes);
+  app.use(`${p}/admin/emergency-operations`, emergencyAdminRoutes);
 
   // 404 Route handler — do NOT echo raw req.originalUrl to avoid reflected path info leakage
   app.use((req: Request, res: Response) => {

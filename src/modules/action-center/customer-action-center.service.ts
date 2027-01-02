@@ -15,6 +15,7 @@ import { VoucherService } from '../vouchers/voucher.service';
 import { VoucherClaimService } from '../vouchers/services/voucher-claim.service';
 import { remoteConfigService } from '../remote-config/remote-config.service';
 import { AppError } from '../../middleware/error.middleware';
+import { emergencyOperationsService } from '../emergency-operations/emergency-operations.service';
 
 export class CustomerActionCenterService {
   private static readonly DEFAULT_MAX_ITEMS = 3;
@@ -575,6 +576,11 @@ export class CustomerActionCenterService {
     const actions: CustomerAction[] = [];
 
     try {
+      const displayEval = await emergencyOperationsService.evaluateAccess('ANNOUNCEMENTS_DISPLAY');
+      if (!displayEval.allowed) {
+        return [];
+      }
+
       const announcements = await prisma.customerActionAnnouncement.findMany({
         where: {
           isActive: true,

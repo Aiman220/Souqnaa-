@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../../database/prisma';
 import { ResponseUtil } from '../../utils/response.util';
 import { AppError } from '../../middleware/error.middleware';
+import { assertEmergencyModuleOperational } from '../emergency-operations/emergency-operations.middleware';
 
 export class AdminActionCenterController {
   public static async getAnnouncements(
@@ -69,6 +70,11 @@ export class AdminActionCenterController {
         throw new AppError('Title and description in both Arabic and English are required', 400);
       }
 
+      await assertEmergencyModuleOperational('ANNOUNCEMENTS_CREATION');
+      if (isActive !== false) {
+        await assertEmergencyModuleOperational('ANNOUNCEMENTS_PUBLISHING');
+      }
+
       const announcement = await prisma.customerActionAnnouncement.create({
         data: {
           titleAr,
@@ -124,6 +130,10 @@ export class AdminActionCenterController {
       });
       if (!existing) {
         throw new AppError('Announcement not found', 404);
+      }
+
+      if (req.body?.isActive === true && !existing.isActive) {
+        await assertEmergencyModuleOperational('ANNOUNCEMENTS_PUBLISHING');
       }
 
       const updated = await prisma.customerActionAnnouncement.update({

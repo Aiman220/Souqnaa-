@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { prisma } from '../../../database/prisma';
 import { AuthStateService, DEFAULT_SESSION_TTL_SECONDS } from '../auth-state.service';
+import { assertEmergencyModuleOperational } from '../../emergency-operations/emergency-operations.middleware';
 import { JwtUtil } from '../../../utils/jwt.util';
 import { AppError } from '../../../middleware/error.middleware';
 import { UserRoleType, SellerStatus, MembershipStatus, MembershipAuditChangeType } from '@prisma/client';
@@ -293,6 +294,11 @@ export class SocialAuthenticationService {
     }
 
     // 5. Account Creation (Transactional & Idempotent)
+    await assertEmergencyModuleOperational(
+      input.applicationType === SocialAccountType.SELLER
+        ? 'SELLER_REGISTRATION'
+        : 'CUSTOMER_REGISTRATION'
+    );
     const randomPassword = crypto.randomBytes(32).toString('hex') + 'A1!@';
     const passwordHash = await bcrypt.hash(randomPassword, 10);
 

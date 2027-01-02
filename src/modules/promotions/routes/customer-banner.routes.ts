@@ -9,6 +9,7 @@ import { CustomerEvaluationContext } from '../services/targeting.service';
 import { placementService } from '../services/placement.service';
 import { deliveryServiceabilityService } from '../../../services/delivery/delivery-serviceability.service';
 import { RemoteConfigService } from '../../remote-config/remote-config.service';
+import { emergencyOperationsService } from '../../emergency-operations/emergency-operations.service';
 
 const router = Router();
 router.use(optionalAuth);
@@ -40,6 +41,15 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
     const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
     const bypassCache = req.query.nocache === 'true' || req.headers['cache-control'] === 'no-cache';
 
+    const displayEval = await emergencyOperationsService.evaluateAccess('ANNOUNCEMENTS_DISPLAY');
+    if (!displayEval.allowed) {
+      return ResponseUtil.success(res, {
+        banners: [],
+        emergencySuppressed: true,
+        localizedMessage: { ar: displayEval.messageAr, en: displayEval.messageEn },
+      });
+    }
+
     const result = await bannerRecommendationService.getEligibleBannersForPlacement(
       placementKey,
       context,
@@ -60,6 +70,15 @@ router.get('/placements/:placementKey', async (req: Request, res: Response, next
     const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
     const bypassCache = req.query.nocache === 'true' || req.headers['cache-control'] === 'no-cache';
 
+    const displayEval = await emergencyOperationsService.evaluateAccess('ANNOUNCEMENTS_DISPLAY');
+    if (!displayEval.allowed) {
+      return ResponseUtil.success(res, {
+        banners: [],
+        emergencySuppressed: true,
+        localizedMessage: { ar: displayEval.messageAr, en: displayEval.messageEn },
+      });
+    }
+
     const result = await bannerRecommendationService.getEligibleBannersForPlacement(
       placementKey,
       context,
@@ -77,6 +96,19 @@ router.get('/home', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const context = extractClientContext(req);
     const bypassCache = req.query.nocache === 'true' || req.headers['cache-control'] === 'no-cache';
+
+    const displayEval = await emergencyOperationsService.evaluateAccess('ANNOUNCEMENTS_DISPLAY');
+    if (!displayEval.allowed) {
+      return ResponseUtil.success(res, {
+        hero: { banners: [] },
+        secondary: { banners: [] },
+        voucherStrip: { banners: [] },
+        flashSale: { banners: [] },
+        emergencySuppressed: true,
+        localizedMessage: { ar: displayEval.messageAr, en: displayEval.messageEn },
+        serverTime: new Date().toISOString(),
+      });
+    }
 
     const [hero, secondary, voucherStrip, flashSale] = await Promise.all([
       bannerRecommendationService.getEligibleBannersForPlacement('HOME_HERO', context, { limit: 10, bypassCache }),

@@ -53,6 +53,7 @@ import { SellerWithdrawalService } from '../withdrawals/seller-withdrawal.servic
 import { recommendationService } from '../recommendations/services/recommendation.service';
 import { StorefrontInvalidatorService } from '../../services/storefront-invalidator.service';
 import { CustomerCodEligibilityService } from '../payments/customer-cod-eligibility.service';
+import { requireEmergencyModule } from '../emergency-operations/emergency-operations.middleware';
 import { broadcastCategoryUpdate } from '../categories/category.routes';
 import { parseNonNegativeMoney, parseYERAmount } from '../../utils/non-negative-money.util';
 import { TaxMath } from '../tax/tax.math';
@@ -5058,7 +5059,7 @@ router.get('/withdrawals', requirePermission('finance:view'), async (req: Reques
   }
 });
 
-router.post('/withdrawals/:id/approve', requirePermission('finance:withdrawals'), async (req: Request, res: Response, next: NextFunction) => {
+router.post('/withdrawals/:id/approve', requirePermission('finance:withdrawals'), requireEmergencyModule('WITHDRAWALS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
     const { adminNote } = req.body;
@@ -5097,7 +5098,7 @@ router.post('/withdrawals/:id/approve', requirePermission('finance:withdrawals')
   }
 });
 
-router.post('/withdrawals/:id/complete', requirePermission('finance:withdrawals'), async (req: Request, res: Response, next: NextFunction) => {
+router.post('/withdrawals/:id/complete', requirePermission('finance:withdrawals'), requireEmergencyModule('WITHDRAWALS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
     const { referenceId, externalRef, proofImageUrl, adminNote } = req.body;
@@ -5337,7 +5338,7 @@ router.get('/customer-withdrawals', requirePermission('finance:view'), async (re
 });
 
 // POST /api/v1/admin/customer-withdrawals/:id/approve
-router.post('/customer-withdrawals/:id/approve', requirePermission('finance:withdrawals'), async (req: Request, res: Response, next: NextFunction) => {
+router.post('/customer-withdrawals/:id/approve', requirePermission('finance:withdrawals'), requireEmergencyModule('WITHDRAWALS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = req.params.id as string;
     const { adminNote } = req.body;
@@ -5378,7 +5379,7 @@ router.post('/customer-withdrawals/:id/approve', requirePermission('finance:with
 });
 
 // POST /api/v1/admin/customer-withdrawals/:id/complete
-router.post('/customer-withdrawals/:id/complete', requirePermission('finance:withdrawals'), async (req: Request, res: Response, next: NextFunction) => {
+router.post('/customer-withdrawals/:id/complete', requirePermission('finance:withdrawals'), requireEmergencyModule('WITHDRAWALS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = req.params.id as string;
     const { proofImageUrl, externalRef, adminNote } = req.body;
@@ -6425,7 +6426,7 @@ router.get('/notifications/campaigns', async (req: Request, res: Response, next:
   }
 });
 
-router.post('/notifications/broadcast', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/notifications/broadcast', requireEmergencyModule('ANNOUNCEMENTS_PUBLISHING'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const {
       titleAr,

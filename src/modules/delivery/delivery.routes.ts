@@ -12,6 +12,11 @@ import { interGovernorateTrackingService } from '../../services/delivery/inter-g
 import { deliveryContextConfigService } from '../../services/delivery/delivery-context-config.service';
 import { TaxMath } from '../tax/tax.math';
 import { parseYERAmount } from '../../utils/non-negative-money.util';
+import {
+  assertEmergencyModuleOperational,
+  requireEmergencyModule,
+  resolveGeoFromAddressId,
+} from '../emergency-operations/emergency-operations.middleware';
 
 const router = Router();
 
@@ -120,7 +125,7 @@ router.get('/time-slots', async (req: Request, res: Response, next: NextFunction
  * Validates whether a specific slot is available on a given date.
  * Does NOT reserve the slot.
  */
-router.post('/validate-slot', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+router.post('/validate-slot', authenticate, requireEmergencyModule('DELIVERY_OPERATIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { timeSlotId, deliveryDate } = req.body;
     if (!timeSlotId || !deliveryDate) throw new AppError('timeSlotId and deliveryDate are required', 400);
@@ -167,10 +172,12 @@ router.post('/calculate', async (req: Request, res: Response, next: NextFunction
     }
 
     let targetCityId = cityId;
-    if (addressId && !targetCityId) {
-      const address = await prisma.address.findUnique({ where: { id: addressId } });
-      if (address) targetCityId = address.cityId;
+    let resolvedGeo: any = targetCityId ? { cityId: targetCityId } : undefined;
+    if (addressId) {
+      resolvedGeo = await resolveGeoFromAddressId(String(addressId));
+      if (!targetCityId && resolvedGeo?.cityId) targetCityId = resolvedGeo.cityId;
     }
+    await assertEmergencyModuleOperational('DELIVERY_OPERATIONS', resolvedGeo);
 
     const method = await prisma.deliveryMethod.findFirst({
       where: { code: deliveryMethodCode, isActive: true },
@@ -236,6 +243,14 @@ router.post('/quote', authenticate, async (req: Request, res: Response, next: Ne
     } = req.body;
 
     let isDigitalOnly = Boolean(req.body.isDigitalOnly);
+
+    if (!isDigitalOnly) {
+      const quoteGeo = await resolveGeoFromAddressId(customerAddressId ? String(customerAddressId) : undefined);
+      await assertEmergencyModuleOperational('DELIVERY_OPERATIONS', {
+        ...(quoteGeo || {}),
+        ...(destinationAreaId ? { deliveryAreaId: String(destinationAreaId) } : {}),
+      });
+    }
 
     if (!Array.isArray(sellerOrders) || sellerOrders.length === 0) {
       throw new AppError('sellerOrders must be a non-empty array of { sellerId, storeId }', 400);
@@ -590,7 +605,7 @@ router.get('/tracking/:trackingNumber', async (req: Request, res: Response, next
  * POST /api/v1/delivery/tracking/:trackingNumber/checkpoint
  * Updates checkpoint (requires authentication: Carrier, Hub Staff, Seller, or Admin).
  */
-router.post('/tracking/:trackingNumber/checkpoint', authenticate, async (req: Request, res: Response, next: NextFunction) => {
+router.post('/tracking/:trackingNumber/checkpoint', authenticate, requireEmergencyModule('DELIVERY_OPERATIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const trackingNumber = String(req.params.trackingNumber || '');
     const {

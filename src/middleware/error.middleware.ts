@@ -51,7 +51,40 @@ export const errorHandler = (
     return;
   }
 
-  // 2. Custom AppError or any error with explicit statusCode
+  // 2. Emergency Operations Blocked Error (HTTP 503 with full localized & recovery metadata)
+  if (err && err.emergencyDetails) {
+    const ev = err.emergencyDetails;
+    res.status(503).json({
+      success: false,
+      error: {
+        code: ev.reasonCode,
+        moduleKey: ev.moduleKey,
+        status: ev.effectiveStatus,
+        mode: ev.mode,
+        displayMode: ev.displayMode,
+        fullScreenNotice: ev.fullScreenNotice,
+        bannerEnabled: ev.bannerEnabled,
+        message: ev.messageAr,
+        localizedMessage: {
+          ar: ev.messageAr,
+          en: ev.messageEn,
+        },
+        expectedRestorationAt: ev.expectedRestorationAt || undefined,
+        allowSupportContact: ev.allowSupportContact,
+        supportContact: {
+          labelAr: ev.supportContactLabelAr,
+          labelEn: ev.supportContactLabelEn,
+          url: ev.supportUrl,
+          phone: ev.supportPhone,
+        },
+        regionalRestriction: ev.matchedRegionalRestriction || undefined,
+        requestId: requestId || 'system',
+      },
+    });
+    return;
+  }
+
+  // 3. Custom AppError or any error with explicit statusCode
   if (err instanceof AppError || (err && typeof err.statusCode === 'number')) {
     const statusCode = err.statusCode || 400;
     const msg = err.messageAr || err.message || 'Error';

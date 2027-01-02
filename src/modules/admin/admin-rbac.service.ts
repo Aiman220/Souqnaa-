@@ -119,6 +119,10 @@ export const SYSTEM_PERMISSIONS: PermissionDefinition[] = [
   { action: 'roles:manage', description: 'إدارة الأدوار ومصفوفة الصلاحيات (RBAC)' },
   { action: 'feature_flags:manage', description: 'التحكم عن بعد وميزات النظام (Feature Flags & Remote Config)' },
   { action: 'app_management:manage', description: 'إدارة إصدارات التطبيقات، التحديث الإجباري ووضع الصيانة' },
+  { action: 'emergency:view', description: 'عرض لوحة عمليات الطوارئ وسجل التدقيق غير القابل للتعديل' },
+  { action: 'emergency:manage', description: 'إدارة قيود الوحدات والمناطق وجدولة الطوارئ' },
+  { action: 'emergency:mode_control', description: 'تفعيل أو إيقاف وضع الطوارئ الجزئي أو التعليق الشامل للعمليات الحرجة' },
+  { action: 'emergency:restore', description: 'استعادة الوحدات والقيود الإقليمية بعد انتهاء الأزمة' },
 
   // Administrator Governance
   { action: 'admins:view', description: 'عرض قائمة مسؤولي ومشرفي النظام' },

@@ -15,6 +15,7 @@ import {
   deliverQueuedAdminWorkflowNotifications,
 } from '../notifications/services/admin-workflow-notification.service';
 import { NotificationCategory } from '../notifications/notification.types';
+import { requireEmergencyModule } from '../emergency-operations/emergency-operations.middleware';
 
 const router = Router();
 router.use(authenticate);
@@ -241,7 +242,7 @@ router.get('/providers', async (req: Request, res: Response, next: NextFunction)
 // AR-2.5: Integrity evidence required (policy=WALLET_WITHDRAWAL, mode=soft).
 // VERIFIED → proceeds. UNAVAILABLE → proceeds with elevated risk score.
 // REJECTED / INVALID → 403. EXPIRED → 401 retryable.
-router.post('/withdraw', financialLimiter, requireIntegrity('WALLET_WITHDRAWAL'), async (req: Request, res: Response, next: NextFunction) => {
+router.post('/withdraw', financialLimiter, requireEmergencyModule('WITHDRAWALS'), requireIntegrity('WALLET_WITHDRAWAL'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = req.user!.userId;
     const { savedWalletId, amount } = req.body;

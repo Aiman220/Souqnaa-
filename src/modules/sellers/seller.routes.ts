@@ -56,6 +56,10 @@ import {
   enqueueAdminWorkflowEventInTransaction,
   deliverQueuedAdminWorkflowNotifications,
 } from '../notifications/services/admin-workflow-notification.service';
+import {
+  assertEmergencyModuleOperational,
+  requireEmergencyModule,
+} from '../emergency-operations/emergency-operations.middleware';
 
 const router = Router();
 router.use(authenticate, requireSeller);
@@ -726,7 +730,7 @@ router.get('/me/onboarding-status', async (req: Request, res: Response, next: Ne
 // POST /api/v1/sellers/me/onboarding
 // Step 1: Store & Address Setup
 // Step 2: Business & Identity Registration
-router.post('/me/onboarding', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/me/onboarding', requireEmergencyModule('SELLER_REGISTRATION'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const seller = await getSeller(req.user!.userId);
     const {
@@ -907,7 +911,7 @@ router.get('/me/store', async (req: Request, res: Response, next: NextFunction) 
   }
 });
 
-router.post('/me/store', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/me/store', requireEmergencyModule('SELLER_REGISTRATION'), requireEmergencyModule('SELLER_OPERATIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const seller = await getSeller(req.user!.userId);
     const { name, description, logo, cover } = req.body;
@@ -931,7 +935,7 @@ router.post('/me/store', async (req: Request, res: Response, next: NextFunction)
   }
 });
 
-router.patch('/me/store', async (req: Request, res: Response, next: NextFunction) => {
+router.patch('/me/store', requireEmergencyModule('SELLER_OPERATIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const seller = await getSeller(req.user!.userId);
     const store = seller.stores[0];
@@ -2147,7 +2151,7 @@ router.get('/user/:userId/products/:id', async (req: Request, res: Response, nex
 });
 
 // ── POST Endpoints ───────────────────────────────────────────────────────────
-router.post('/me/products', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/me/products', requireEmergencyModule('SELLER_OPERATIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const product = await createSellerProduct(req.user!.userId, req.body);
     ResponseUtil.created(res, product, 'تم إضافة المنتج والمتغيرات بنجاح');
@@ -2170,7 +2174,7 @@ router.post('/user/:userId/products', async (req: Request, res: Response, next: 
 });
 
 // ── PATCH Endpoints ──────────────────────────────────────────────────────────
-router.patch('/me/products/:id', async (req: Request, res: Response, next: NextFunction) => {
+router.patch('/me/products/:id', requireEmergencyModule('SELLER_OPERATIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const updated = await updateSellerProduct(req.user!.userId, String(req.params.id), req.body);
     ResponseUtil.success(res, updated, 'تم تعديل المنتج بنجاح');
@@ -2193,7 +2197,7 @@ router.patch('/user/:userId/products/:id', async (req: Request, res: Response, n
 });
 
 // ── DELETE Endpoints ─────────────────────────────────────────────────────────
-router.delete('/me/products/:id', async (req: Request, res: Response, next: NextFunction) => {
+router.delete('/me/products/:id', requireEmergencyModule('SELLER_OPERATIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     await deleteSellerProduct(req.user!.userId, String(req.params.id));
     ResponseUtil.success(res, null, 'تم حذف المنتج بنجاح');
@@ -2269,7 +2273,7 @@ router.get('/me/inventory', async (req: Request, res: Response, next: NextFuncti
   }
 });
 
-router.post('/me/inventory/adjust', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/me/inventory/adjust', requireEmergencyModule('SELLER_OPERATIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const seller = await getSeller(req.user!.userId);
     const { productId, quantity } = req.body;
@@ -4383,7 +4387,7 @@ router.get('/me/withdrawals', async (req: Request, res: Response, next: NextFunc
 });
 
 // ── POST /me/withdrawals ────────────────────────────────────────────────────────
-router.post('/me/withdrawals', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/me/withdrawals', requireEmergencyModule('WITHDRAWALS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const seller = await getSeller(req.user!.userId);
     const { amount, savedWalletId, walletProvider, walletNumber, holderName, bankName, iban, accountName } = req.body;
@@ -4928,7 +4932,7 @@ router.get('/me/coupons', async (req: Request, res: Response, next: NextFunction
   }
 });
 
-router.post('/me/coupons', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/me/coupons', requireEmergencyModule('SELLER_OPERATIONS'), requireEmergencyModule('PROMOTIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const seller = await getSeller(req.user!.userId);
     const store = seller.stores[0];
@@ -4957,7 +4961,7 @@ router.post('/me/coupons', async (req: Request, res: Response, next: NextFunctio
   }
 });
 
-router.patch('/me/coupons/:id', async (req: Request, res: Response, next: NextFunction) => {
+router.patch('/me/coupons/:id', requireEmergencyModule('SELLER_OPERATIONS'), requireEmergencyModule('PROMOTIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const seller = await getSeller(req.user!.userId);
     const storeIds = seller.stores.map((s) => s.id);
@@ -5494,7 +5498,7 @@ router.get('/me/flash-sales', async (req: Request, res: Response, next: NextFunc
   }
 });
 
-router.post('/me/flash-sales/:flashSaleId/products', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/me/flash-sales/:flashSaleId/products', requireEmergencyModule('SELLER_OPERATIONS'), requireEmergencyModule('PROMOTIONS'), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const seller = await getSeller(req.user!.userId);
     const storeIds = seller.stores.map((s) => s.id);

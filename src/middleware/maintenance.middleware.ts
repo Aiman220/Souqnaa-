@@ -68,6 +68,8 @@ export const maintenanceMiddleware = async (
     path.startsWith('/api/v1/app/config') ||
     path.startsWith('/api/v1/app/version-policy') ||
     path.startsWith('/api/v1/admin/app') ||
+    path.startsWith('/api/v1/emergency') ||
+    path.startsWith('/api/v1/admin/emergency-operations') ||
     path.includes('/config/maintenance') ||
     path.includes('/maintenance')
   ) {
