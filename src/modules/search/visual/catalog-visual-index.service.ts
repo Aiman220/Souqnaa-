@@ -6,6 +6,7 @@ import {
   extractVisualFeatures,
   calculateColorDistance,
   calculateHistogramSimilarity,
+  calculateCosineSimilarity,
   popcount32,
   validateImageBuffer,
   DEFAULT_MAX_IMAGE_BYTES,
@@ -17,6 +18,23 @@ const MAX_FEATURE_CACHE_ENTRIES = 2000;
 const FEATURE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const localFeatureCache = new Map<string, { value: VisualFeatureVector; expiresAt: number }>();
 
+/**
+ * Evidence-based v3 matching thresholds calibrated from real SOUQNAA catalog
+ * pairwise separation (max wrong-product combo = 0.716, max wrong-product HOG = 0.786).
+ */
+export const VISUAL_MATCH_THRESHOLDS = {
+  exactMaxDist: 1,
+  exactMaxFgColor: 28,
+  exactMinHog: 0.96,
+  similarMinHog: 0.84,
+  similarMinCombo: 0.75,
+  relatedMinCombo: 0.73,
+  relatedMinHog: 0.79,
+  relatedMaxStructDist: 26,
+  structMatchMaxDist: 18,
+  minFgRatioForColor: 0.04,
+} as const;
+
 function getCachedFeature(cacheKey: string): VisualFeatureVector | null {
   const entry = localFeatureCache.get(cacheKey);
   if (!entry) return null;
@@ -24,7 +42,6 @@ function getCachedFeature(cacheKey: string): VisualFeatureVector | null {
     localFeatureCache.delete(cacheKey);
     return null;
   }
-  // Refresh LRU recency
   localFeatureCache.delete(cacheKey);
   localFeatureCache.set(cacheKey, entry);
   return entry.value;
@@ -84,15 +101,23 @@ export interface ProductVisualIndexEntry {
   productId: string;
   imageUrl: string;
   features: VisualFeatureVector;
-  // Pre-parsed typed words for ultra-fast (<3ms per 10k images) linear comparison
+  // Pre-parsed typed arrays for ultra-fast linear scan
   dHashHi: number;
   dHashLo: number;
+  dHashFlipHi: number;
+  dHashFlipLo: number;
   centerHi: number;
   centerLo: number;
+  centerFlipHi: number;
+  centerFlipLo: number;
   aHashHi: number;
   aHashLo: number;
   dHash256Words: Uint32Array;
   colorHistArr?: Float32Array;
+  grayHistArr?: Float32Array;
+  hogArr?: Float32Array;
+  hogFlipArr?: Float32Array;
+  hogCenterArr?: Float32Array;
 }
 
 export interface VisualMatchResult {
@@ -102,6 +127,23 @@ export interface VisualMatchResult {
   matchedImageUrl: string;
   isExactMatch: boolean;
   matchType: 'EXACT' | 'SIMILAR' | 'RELATED';
+  method?: string;
+}
+
+export interface CandidateDiagnostic {
+  productId: string;
+  score: number;
+  combo: number;
+  hogSim: number;
+  hsvSim: number;
+  grayHistSim: number;
+  dFull: number;
+  dCenter: number;
+  dA: number;
+  fgColorDist: number;
+  accepted: boolean;
+  matchType: 'EXACT' | 'SIMILAR' | 'RELATED' | 'REJECTED';
+  rejectReason?: string;
 }
 
 export interface VisualIndexStatus {
@@ -122,13 +164,11 @@ function buildIndexEntry(
   features: VisualFeatureVector
 ): ProductVisualIndexEntry {
   const [dHashHi, dHashLo] = parseHexWordPair(features.dHash);
+  const [dHashFlipHi, dHashFlipLo] = parseHexWordPair(features.dHashFlip || features.dHash);
   const [centerHi, centerLo] = parseHexWordPair(features.centerDHash || features.dHash);
+  const [centerFlipHi, centerFlipLo] = parseHexWordPair(features.centerDHashFlip || features.centerDHash || features.dHash);
   const [aHashHi, aHashLo] = parseHexWordPair(features.aHash);
   const dHash256Words = parseHexWords8(features.dHash256);
-  const colorHistArr =
-    features.colorHist && features.colorHist.length === 27
-      ? Float32Array.from(features.colorHist)
-      : undefined;
 
   return {
     productId,
@@ -136,19 +176,28 @@ function buildIndexEntry(
     features,
     dHashHi,
     dHashLo,
+    dHashFlipHi,
+    dHashFlipLo,
     centerHi,
     centerLo,
+    centerFlipHi,
+    centerFlipLo,
     aHashHi,
     aHashLo,
     dHash256Words,
-    colorHistArr,
+    colorHistArr: features.colorHist?.length === 18 ? Float32Array.from(features.colorHist) : undefined,
+    grayHistArr: features.grayHist?.length === 8 ? Float32Array.from(features.grayHist) : undefined,
+    hogArr: features.hog?.length === 128 ? Float32Array.from(features.hog) : undefined,
+    hogFlipArr: features.hogFlip?.length === 128 ? Float32Array.from(features.hogFlip) : undefined,
+    hogCenterArr: features.hogCenter?.length === 128 ? Float32Array.from(features.hogCenter) : undefined,
   };
 }
 
 /**
- * Service that indexes real product images directly from Cloudflare R2 storage & catalog URLs,
- * allowing real visual similarity matching with zero mock data.
- * Features are cached in a bounded in-memory LRU cache to minimize CPU & bandwidth overhead.
+ * Indexes real eligible product images (ProductImage + unique ProductVariant images)
+ * from Cloudflare R2 storage & catalog URLs, supporting exact SHA-256 matches,
+ * aspect-preserving perceptual hashes (including mirror invariance), adaptive-foreground
+ * HSV/luminance histograms, and L2-normalized HOG edge-orientation similarity.
  */
 export class CatalogVisualIndexService {
   private index: ProductVisualIndexEntry[] = [];
@@ -158,15 +207,12 @@ export class CatalogVisualIndexService {
   private indexingPromise: Promise<void> | null = null;
   private errorCount = 0;
   private lastError: string | null = null;
-  private readonly CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes in-memory cache
+  private readonly CACHE_TTL_MS = 15 * 60 * 1000;
 
   getIndexVersion(): number {
     return this.lastIndexedAt;
   }
 
-  /**
-   * Status reporter for Admin search diagnostics.
-   */
   getStatus(): VisualIndexStatus {
     const uniqueProducts = new Set(this.index.map(i => i.productId)).size;
     return {
@@ -188,18 +234,12 @@ export class CatalogVisualIndexService {
       const sha = entry.features.sha256;
       if (!sha) continue;
       const bucket = map.get(sha);
-      if (bucket) {
-        bucket.push(entry);
-      } else {
-        map.set(sha, [entry]);
-      }
+      if (bucket) bucket.push(entry);
+      else map.set(sha, [entry]);
     }
     this.sha256Map = map;
   }
 
-  /**
-   * Resolves a product image URL into a storage key if it belongs to SOUQNAA storage / R2 / CDN.
-   */
   private resolveStorageKey(url: string): string | null {
     const trimmed = (url || '').trim();
     if (!trimmed) return null;
@@ -213,9 +253,7 @@ export class CatalogVisualIndexService {
       trimmed.includes('staging-assets.souqnaa.com/')
     ) {
       const cleaned = storageService.cleanKey(trimmed);
-      if (cleaned && !cleaned.includes('..')) {
-        return cleaned;
-      }
+      if (cleaned && !cleaned.includes('..')) return cleaned;
     }
 
     if (
@@ -224,9 +262,7 @@ export class CatalogVisualIndexService {
       trimmed.startsWith('sogana/products/')
     ) {
       const cleaned = storageService.cleanKey(trimmed);
-      if (cleaned && !cleaned.includes('..')) {
-        return cleaned;
-      }
+      if (cleaned && !cleaned.includes('..')) return cleaned;
     }
 
     if (trimmed.includes('/products/') && !trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
@@ -237,12 +273,8 @@ export class CatalogVisualIndexService {
     return null;
   }
 
-  /**
-   * Helper to fetch an image buffer from R2 storage, local upload mirror, or safe external URL.
-   */
   private async fetchImageBuffer(url: string): Promise<Buffer | null> {
     try {
-      // 1. First resolve SOUQNAA storage keys (R2 + local disk fallback inside storageService)
       const storageKey = this.resolveStorageKey(url);
       if (storageKey) {
         try {
@@ -251,11 +283,10 @@ export class CatalogVisualIndexService {
             return buffer;
           }
         } catch {
-          // Fall through to HTTP fetch if URL is an accessible CDN/public URL
+          // Fall through to HTTP fetch if public URL is reachable
         }
       }
 
-      // 2. External public HTTP/HTTPS URL with SSRF protection, size bound & timeout
       if (url.startsWith('http://') || url.startsWith('https://')) {
         let parsed: URL;
         try {
@@ -263,9 +294,7 @@ export class CatalogVisualIndexService {
         } catch {
           return null;
         }
-        if (isBlockedExternalHost(parsed.hostname)) {
-          return null;
-        }
+        if (isBlockedExternalHost(parsed.hostname)) return null;
 
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 4000);
@@ -291,15 +320,11 @@ export class CatalogVisualIndexService {
         }
       }
     } catch {
-      // Individual image fetch failures are handled safely without crashing indexing
+      // Individual fetch failures are non-fatal
     }
     return null;
   }
 
-  /**
-   * Builds or refreshes the visual feature index from real database & storage product images.
-   * Concurrent callers await the same in-flight promise so cold-start searches never see an empty index.
-   */
   async ensureIndex(forceRefresh = false): Promise<void> {
     const now = Date.now();
     if (!forceRefresh && this.index.length > 0 && now - this.lastIndexedAt < this.CACHE_TTL_MS) {
@@ -313,27 +338,51 @@ export class CatalogVisualIndexService {
     this.isIndexing = true;
     const runPromise = (async () => {
       try {
-        console.log('[VisualIndex] Refreshing product image visual index from storage and database...');
-        const images = await prisma.productImage.findMany({
-          where: {
-            product: {
-              isActive: true,
-              isSuspended: false,
-              store: { isActive: true },
-              category: { isActive: true },
+        console.log('[VisualIndex] Refreshing v3 visual index (ProductImage + Variant images)...');
+        const eligibilityWhere = {
+          isActive: true,
+          isSuspended: false,
+          store: { isActive: true },
+          category: { isActive: true },
+        };
+
+        const [productImages, variantImages] = await Promise.all([
+          prisma.productImage.findMany({
+            where: { product: eligibilityWhere },
+            select: { productId: true, url: true },
+          }),
+          prisma.productVariant.findMany({
+            where: {
+              image: { not: null },
+              product: eligibilityWhere,
             },
-          },
-          select: {
-            productId: true,
-            url: true,
-          },
-        });
+            select: { productId: true, image: true },
+          }),
+        ]);
+
+        // Deduplicate (productId, url) pairs
+        const seen = new Set<string>();
+        const allImages: Array<{ productId: string; url: string }> = [];
+        for (const img of productImages) {
+          if (!img.url) continue;
+          const k = `${img.productId}::${img.url}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          allImages.push({ productId: img.productId, url: img.url });
+        }
+        for (const vi of variantImages) {
+          if (!vi.image) continue;
+          const k = `${vi.productId}::${vi.image}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          allImages.push({ productId: vi.productId, url: vi.image });
+        }
 
         const newIndex: ProductVisualIndexEntry[] = [];
         const batchSize = 8;
 
-        for (let i = 0; i < images.length; i += batchSize) {
-          const batch = images.slice(i, i + batchSize);
+        for (let i = 0; i < allImages.length; i += batchSize) {
+          const batch = allImages.slice(i, i + batchSize);
           await Promise.all(
             batch.map(async img => {
               try {
@@ -368,7 +417,7 @@ export class CatalogVisualIndexService {
         this.rebuildSha256Map();
         this.lastIndexedAt = Date.now();
         console.log(
-          `[VisualIndex] Indexed ${newIndex.length} product images (${new Set(newIndex.map(e => e.productId)).size} products).`
+          `[VisualIndex] Indexed v${VISUAL_FEATURE_VERSION}: ${newIndex.length} images (${new Set(newIndex.map(e => e.productId)).size} products).`
         );
       } catch (err: any) {
         this.errorCount++;
@@ -384,9 +433,6 @@ export class CatalogVisualIndexService {
     return runPromise;
   }
 
-  /**
-   * Re-indexes a single product's images (called when product images change).
-   */
   async indexProduct(productId: string): Promise<void> {
     try {
       const product = await prisma.product.findFirst({
@@ -400,22 +446,26 @@ export class CatalogVisualIndexService {
         select: {
           id: true,
           images: { select: { productId: true, url: true } },
+          variants: { where: { image: { not: null } }, select: { image: true } },
         },
       });
 
-      // Remove existing entries for this product
       this.index = this.index.filter(e => e.productId !== productId);
 
       if (product) {
-        for (const img of product.images) {
+        const urls = new Set<string>();
+        for (const img of product.images) if (img.url) urls.add(img.url);
+        for (const v of product.variants) if (v.image) urls.add(v.image);
+
+        for (const url of urls) {
           try {
-            const buffer = await this.fetchImageBuffer(img.url);
+            const buffer = await this.fetchImageBuffer(url);
             if (!buffer || buffer.length === 0) continue;
             const features = await extractVisualFeatures(buffer);
-            this.index.push(buildIndexEntry(img.productId, img.url, features));
+            this.index.push(buildIndexEntry(product.id, url, features));
             const urlHash = `${VISUAL_FEATURE_VERSION}:${crypto
               .createHash('sha256')
-              .update(img.url)
+              .update(url)
               .digest('hex')}`;
             setCachedFeature(urlHash, features);
           } catch (imgErr: any) {
@@ -432,9 +482,6 @@ export class CatalogVisualIndexService {
     }
   }
 
-  /**
-   * Removes a deleted or deactivated product from the visual index.
-   */
   removeProduct(productId: string): void {
     const before = this.index.length;
     this.index = this.index.filter(e => e.productId !== productId);
@@ -444,12 +491,6 @@ export class CatalogVisualIndexService {
     }
   }
 
-  /**
-   * Compares the uploaded query image against indexed catalog product images.
-   * Supports exact SHA-256 matches, re-encoded/resized/cropped images (dHash + centerDHash + dHash256),
-   * and lighting/angle/background variations (aHash + foreground 27-bin color histogram).
-   * Returns ranked product matches with honest EXACT / SIMILAR / RELATED classification.
-   */
   async findVisuallySimilarProducts(
     queryBuffer: Buffer,
     options?: {
@@ -457,12 +498,14 @@ export class CatalogVisualIndexService {
       limit?: number;
       signal?: AbortSignal;
       skipEnsureIndex?: boolean;
+      collectDiagnostics?: boolean;
     }
   ): Promise<{
     matches: VisualMatchResult[];
     queryFeatures: VisualFeatureVector;
     preprocessMs: number;
     matchMs: number;
+    topDiagnostics?: CandidateDiagnostic[];
   }> {
     if (!options?.skipEnsureIndex) {
       await this.ensureIndex();
@@ -478,7 +521,9 @@ export class CatalogVisualIndexService {
 
     const tMatchStart = performance.now();
     const limit = Math.min(Math.max(options?.limit || 24, 1), 200);
+    const collectDiag = Boolean(options?.collectDiagnostics);
     const scoredProducts = new Map<string, VisualMatchResult>();
+    const diagByProduct = collectDiag ? new Map<string, CandidateDiagnostic>() : null;
 
     // Fast path: exact SHA-256 binary matches
     if (queryFeatures.sha256) {
@@ -492,164 +537,236 @@ export class CatalogVisualIndexService {
             matchedImageUrl: entry.imageUrl,
             isExactMatch: true,
             matchType: 'EXACT',
+            method: 'SHA256_EXACT',
+          });
+          diagByProduct?.set(entry.productId, {
+            productId: entry.productId,
+            score: 15000,
+            combo: 1,
+            hogSim: 1,
+            hsvSim: 1,
+            grayHistSim: 1,
+            dFull: 0,
+            dCenter: 0,
+            dA: 0,
+            fgColorDist: 0,
+            accepted: true,
+            matchType: 'EXACT',
           });
         }
       }
     }
 
-    // Pre-parse query descriptor integers once outside the loop
+    // Pre-parse query descriptors once
     const [qDHashHi, qDHashLo] = parseHexWordPair(queryFeatures.dHash);
     const [qCenterHi, qCenterLo] = parseHexWordPair(queryFeatures.centerDHash || queryFeatures.dHash);
     const [qAHashHi, qAHashLo] = parseHexWordPair(queryFeatures.aHash);
     const qDHash256Words = parseHexWords8(queryFeatures.dHash256);
-    const qHist =
-      queryFeatures.colorHist && queryFeatures.colorHist.length === 27
-        ? Float32Array.from(queryFeatures.colorHist)
-        : undefined;
+    const qHsv = queryFeatures.colorHist?.length === 18 ? Float32Array.from(queryFeatures.colorHist) : undefined;
+    const qGrayH = queryFeatures.grayHist?.length === 8 ? Float32Array.from(queryFeatures.grayHist) : undefined;
+    const qHog = queryFeatures.hog?.length === 128 ? Float32Array.from(queryFeatures.hog) : undefined;
+    const qHogCenter = queryFeatures.hogCenter?.length === 128 ? Float32Array.from(queryFeatures.hogCenter) : undefined;
+    const isSolidQuery = queryFeatures.fgRatio < VISUAL_MATCH_THRESHOLDS.minFgRatioForColor && (!qHog || qHog.every(v => v === 0));
 
     for (let i = 0; i < this.index.length; i++) {
       const entry = this.index[i];
-
-      // Already matched via exact SHA-256
       const existingExact = scoredProducts.get(entry.productId);
-      if (existingExact && existingExact.score >= 15000) {
-        continue;
+      if (existingExact && existingExact.score >= 15000) continue;
+
+      // 1. Mirror-invariant 64-bit structural Hamming distances (0..64)
+      const dFullRaw =
+        popcount32((qDHashHi ^ entry.dHashHi) >>> 0) + popcount32((qDHashLo ^ entry.dHashLo) >>> 0);
+      const dFullFlip =
+        popcount32((qDHashHi ^ entry.dHashFlipHi) >>> 0) + popcount32((qDHashLo ^ entry.dHashFlipLo) >>> 0);
+      const dFull = dFullRaw < dFullFlip ? dFullRaw : dFullFlip;
+
+      const dCenterRaw =
+        popcount32((qCenterHi ^ entry.centerHi) >>> 0) + popcount32((qCenterLo ^ entry.centerLo) >>> 0);
+      const dCenterFlip =
+        popcount32((qCenterHi ^ entry.centerFlipHi) >>> 0) + popcount32((qCenterLo ^ entry.centerFlipLo) >>> 0);
+      const dCenter = dCenterRaw < dCenterFlip ? dCenterRaw : dCenterFlip;
+
+      const bestStructDist = dFull < dCenter ? dFull : dCenter;
+
+      const dA =
+        popcount32((qAHashHi ^ entry.aHashHi) >>> 0) + popcount32((qAHashLo ^ entry.aHashLo) >>> 0);
+
+      // 2. Shape/edge similarity (unsigned HOG — lighting & background resilient)
+      let hogSim = 0;
+      if (qHog && entry.hogArr) {
+        const sOrig = calculateCosineSimilarity(qHog, entry.hogArr);
+        const sFlip = entry.hogFlipArr ? calculateCosineSimilarity(qHog, entry.hogFlipArr) : 0;
+        const sCenter =
+          qHogCenter && entry.hogCenterArr ? calculateCosineSimilarity(qHogCenter, entry.hogCenterArr) : 0;
+        hogSim = Math.max(sOrig, sFlip, sCenter);
       }
 
-      // 1. Native 32-bit Hamming distances (0..64)
-      const fullDist64 =
-        popcount32((qDHashHi ^ entry.dHashHi) >>> 0) +
-        popcount32((qDHashLo ^ entry.dHashLo) >>> 0);
+      // 3. Adaptive-foreground HSV & luminance histogram similarities
+      const hsvSim = qHsv && entry.colorHistArr ? calculateHistogramSimilarity(qHsv, entry.colorHistArr) : 0;
+      const grayHistSim = qGrayH && entry.grayHistArr ? calculateHistogramSimilarity(qGrayH, entry.grayHistArr) : 0;
+      const combo = hogSim * 0.55 + hsvSim * 0.25 + grayHistSim * 0.20;
 
-      const centerDist64 =
-        popcount32((qCenterHi ^ entry.centerHi) >>> 0) +
-        popcount32((qCenterLo ^ entry.centerLo) >>> 0);
-
-      const bestStructDist = fullDist64 < centerDist64 ? fullDist64 : centerDist64;
-
-      const aHashDist =
-        popcount32((qAHashHi ^ entry.aHashHi) >>> 0) +
-        popcount32((qAHashLo ^ entry.aHashLo) >>> 0);
-
-      // Fast multi-signal color histogram similarity (0..1)
-      let histSim = 0;
-      if (qHist && entry.colorHistArr) {
-        histSim = calculateHistogramSimilarity(qHist, entry.colorHistArr);
-      }
-
-      // Multi-signal early pruning: only reject when structure, brightness layout, AND color histogram all disagree
-      if (bestStructDist > 26 && aHashDist > 20 && histSim < 0.72) {
-        continue;
-      }
-
-      // 2. Color distances (0..441.6)
-      const fullColorDist = calculateColorDistance(
-        { avgR: queryFeatures.avgR, avgG: queryFeatures.avgG, avgB: queryFeatures.avgB },
-        { avgR: entry.features.avgR, avgG: entry.features.avgG, avgB: entry.features.avgB }
-      );
       const fgColorDist = calculateColorDistance(
         { avgR: queryFeatures.fgAvgR, avgG: queryFeatures.fgAvgG, avgB: queryFeatures.fgAvgB },
         { avgR: entry.features.fgAvgR, avgG: entry.features.fgAvgG, avgB: entry.features.fgAvgB }
       );
+      const fullColorDist = calculateColorDistance(
+        { avgR: queryFeatures.avgR, avgG: queryFeatures.avgG, avgB: queryFeatures.avgB },
+        { avgR: entry.features.avgR, avgG: entry.features.avgG, avgB: entry.features.avgB }
+      );
 
-      // Guard against solid-color false positives: require decent color match even if dHash is flat (0000000000000000)
-      const isFlatQuery = qDHashHi === 0 && qDHashLo === 0;
-      const isFlatEntry = entry.dHashHi === 0 && entry.dHashLo === 0;
-      if ((isFlatQuery || isFlatEntry) && fgColorDist > 45 && histSim < 0.75) {
+      // Solid/featureless image guard: avoid false positives on blank frames or flat color walls
+      if (isSolidQuery || (entry.features.fgRatio < VISUAL_MATCH_THRESHOLDS.minFgRatioForColor && hogSim < 0.1)) {
+        if (diagByProduct && !diagByProduct.has(entry.productId)) {
+          diagByProduct.set(entry.productId, {
+            productId: entry.productId,
+            score: 0,
+            combo: Number(combo.toFixed(3)),
+            hogSim: Number(hogSim.toFixed(3)),
+            hsvSim: Number(hsvSim.toFixed(3)),
+            grayHistSim: Number(grayHistSim.toFixed(3)),
+            dFull,
+            dCenter,
+            dA,
+            fgColorDist: Number(fgColorDist.toFixed(1)),
+            accepted: false,
+            matchType: 'REJECTED',
+            rejectReason: 'SOLID_OR_FEATURELESS_IMAGE',
+          });
+        }
         continue;
       }
 
-      // 3. Composite similarity score & honest match classification
+      // 4. Evidence-based classification (calibrated from real catalog pairwise separation)
       let score = 0;
       let isExact = false;
       let matchType: 'EXACT' | 'SIMILAR' | 'RELATED' = 'RELATED';
+      let method = 'MULTI_SIGNAL_V3';
+      let accepted = false;
+      let rejectReason: string | undefined;
 
-      if (fullDist64 === 0 && fullColorDist < 25) {
-        score += 10000;
+      if (
+        dFullRaw === 0 &&
+        fullColorDist < 22 &&
+        hogSim >= VISUAL_MATCH_THRESHOLDS.exactMinHog
+      ) {
+        score = 12000 + Math.round(combo * 1500);
         isExact = true;
         matchType = 'EXACT';
-      } else if (fullDist64 <= 3 && fgColorDist < 40) {
-        score += 5500 + (3 - fullDist64) * 650;
-        isExact = fullDist64 <= 1 && fgColorDist < 25;
-        matchType = isExact ? 'EXACT' : 'SIMILAR';
-      } else if (centerDist64 <= 4 && fgColorDist < 45 && histSim >= 0.55) {
-        // Cropped / background-changed exact product match
-        score += 4200 + (4 - centerDist64) * 400;
+        method = 'PERCEPTUAL_EXACT';
+        accepted = true;
+      } else if (
+        bestStructDist <= VISUAL_MATCH_THRESHOLDS.exactMaxDist &&
+        fgColorDist < VISUAL_MATCH_THRESHOLDS.exactMaxFgColor &&
+        hogSim >= VISUAL_MATCH_THRESHOLDS.exactMinHog
+      ) {
+        score = 9500 + Math.round(combo * 1500);
+        isExact = true;
+        matchType = 'EXACT';
+        method = 'PERCEPTUAL_NEAR_EXACT';
+        accepted = true;
+      } else if (
+        hogSim >= VISUAL_MATCH_THRESHOLDS.similarMinHog &&
+        combo >= VISUAL_MATCH_THRESHOLDS.similarMinCombo
+      ) {
+        // Strong shape + color match (handles different background, lighting, 3:4 portrait framing, rotation, flip, zoom!)
+        score = 5000 + Math.round(combo * 3000) + Math.round(hogSim * 1000);
         isExact = false;
         matchType = 'SIMILAR';
-      } else if (bestStructDist <= 10 && (fgColorDist < 95 || histSim >= 0.45)) {
-        score += 2200 + (10 - bestStructDist) * 190;
+        method = 'HOG_ADAPTIVE_FG_SIMILAR';
+        accepted = true;
+      } else if (hogSim >= 0.88 && bestStructDist <= VISUAL_MATCH_THRESHOLDS.structMatchMaxDist) {
+        // Strong shape/edge geometry match across drastically swapped backgrounds
+        score = 4600 + Math.round(hogSim * 2200) + Math.round(combo * 1200);
+        isExact = false;
         matchType = 'SIMILAR';
-      } else if (bestStructDist <= 18 && (fgColorDist < 120 || histSim >= 0.45)) {
-        score += 900 + (18 - bestStructDist) * 85;
-        matchType = 'RELATED';
-      } else if (histSim >= 0.72 && aHashDist <= 22 && fgColorDist < 90) {
-        // Strong angle/rotation-invariant color + brightness match
-        score += 650 + Math.round((histSim - 0.72) * 2000);
-        matchType = 'RELATED';
-      } else {
-        // Too weak visually — skip instead of returning irrelevant noise
-        continue;
-      }
-
-      // 4. High-definition 256-bit dHash bonus (up to 1000 pts) for close structural matches
-      if (fullDist64 <= 18) {
-        let dist256 = 0;
-        for (let w = 0; w < 8; w++) {
-          dist256 += popcount32((qDHash256Words[w] ^ entry.dHash256Words[w]) >>> 0);
-        }
-        const normDist256 = dist256 >> 2; // 0..64 scale
-        if (normDist256 <= 12) {
-          score += (12 - normDist256) * 85;
-        }
-      }
-
-      // 5. Average-hash bonus (lighting/contrast invariance, up to 480 pts)
-      if (aHashDist <= 16) {
-        score += (16 - aHashDist) * 30;
-      }
-
-      // 6. Histogram intersection bonus (angle/rotation invariance, up to 700 pts)
-      if (histSim > 0.35) {
-        score += Math.round((histSim - 0.35) * 1075);
-      }
-
-      // 7. Foreground & full-image color proximity bonuses
-      if (fgColorDist < 65) {
-        score += Math.round((65 - fgColorDist) * 7);
-      }
-      if (fullColorDist < 60) {
-        score += Math.round((60 - fullColorDist) * 4);
-      }
-
-      // 8. Dominant color category bonus
-      if (
-        queryFeatures.dominantColor !== 'other' &&
-        queryFeatures.dominantColor === entry.features.dominantColor
+        method = 'HIGH_HOG_STRUCT_SIMILAR';
+        accepted = true;
+      } else if (bestStructDist <= 10 && (fgColorDist < 85 || hogSim >= 0.72)) {
+        // Strong structural gradient match (e.g., heavily darkened/warm re-lit photo)
+        score = 3500 + (10 - bestStructDist) * 200 + Math.round(hogSim * 1500);
+        isExact = false;
+        matchType = 'SIMILAR';
+        method = 'STRUCTURAL_SIMILAR';
+        accepted = true;
+      } else if (
+        combo >= VISUAL_MATCH_THRESHOLDS.relatedMinCombo &&
+        hogSim >= VISUAL_MATCH_THRESHOLDS.relatedMinHog &&
+        bestStructDist <= VISUAL_MATCH_THRESHOLDS.relatedMaxStructDist
       ) {
-        score += 200;
+        score = 1800 + Math.round(combo * 1500);
+        isExact = false;
+        matchType = 'RELATED';
+        method = 'MULTI_SIGNAL_RELATED';
+        accepted = true;
+      } else if (
+        bestStructDist <= VISUAL_MATCH_THRESHOLDS.structMatchMaxDist &&
+        hogSim >= 0.65 &&
+        (fgColorDist < 100 || hsvSim >= 0.55)
+      ) {
+        score = 1200 + (VISUAL_MATCH_THRESHOLDS.structMatchMaxDist - bestStructDist) * 80 + Math.round(hogSim * 600);
+        isExact = false;
+        matchType = 'RELATED';
+        method = 'STRUCTURAL_RELATED';
+        accepted = true;
+      } else {
+        rejectReason =
+          hogSim < VISUAL_MATCH_THRESHOLDS.relatedMinHog && bestStructDist > VISUAL_MATCH_THRESHOLDS.structMatchMaxDist
+            ? `LOW_SHAPE_AND_STRUCT(hog=${hogSim.toFixed(2)},dBest=${bestStructDist})`
+            : `BELOW_COMBO_THRESHOLD(combo=${combo.toFixed(2)},hog=${hogSim.toFixed(2)},dBest=${bestStructDist})`;
       }
 
-      // 9. Mild aspect ratio penalty only for very different aspect ratios
-      const arDiff = Math.abs(queryFeatures.aspectRatio - entry.features.aspectRatio);
-      if (arDiff > 0.6) {
-        score = Math.max(0, score - Math.round((arDiff - 0.6) * 120));
+      if (accepted) {
+        // Tie-break bonus from 256-bit dHash & aHash & dominant color
+        if (dFullRaw <= 18) {
+          let dist256 = 0;
+          for (let w = 0; w < 8; w++) {
+            dist256 += popcount32((qDHash256Words[w] ^ entry.dHash256Words[w]) >>> 0);
+          }
+          const normDist256 = dist256 >> 2;
+          if (normDist256 <= 12) score += (12 - normDist256) * 60;
+        }
+        if (dA <= 16) score += (16 - dA) * 20;
+        if (
+          queryFeatures.dominantColor !== 'other' &&
+          queryFeatures.dominantColor === entry.features.dominantColor
+        ) {
+          score += 150;
+        }
+
+        const existing = scoredProducts.get(entry.productId);
+        if (!existing || score > existing.score) {
+          scoredProducts.set(entry.productId, {
+            productId: entry.productId,
+            score,
+            distance: bestStructDist,
+            matchedImageUrl: entry.imageUrl,
+            isExactMatch: isExact,
+            matchType,
+            method,
+          });
+        }
       }
 
-      if (score < 450) {
-        continue;
-      }
-
-      const existing = scoredProducts.get(entry.productId);
-      if (!existing || score > existing.score) {
-        scoredProducts.set(entry.productId, {
-          productId: entry.productId,
-          score,
-          distance: bestStructDist,
-          matchedImageUrl: entry.imageUrl,
-          isExactMatch: isExact,
-          matchType,
-        });
+      if (diagByProduct) {
+        const prev = diagByProduct.get(entry.productId);
+        if (!prev || score > prev.score || (!prev.accepted && combo > prev.combo)) {
+          diagByProduct.set(entry.productId, {
+            productId: entry.productId,
+            score,
+            combo: Number(combo.toFixed(3)),
+            hogSim: Number(hogSim.toFixed(3)),
+            hsvSim: Number(hsvSim.toFixed(3)),
+            grayHistSim: Number(grayHistSim.toFixed(3)),
+            dFull,
+            dCenter,
+            dA,
+            fgColorDist: Number(fgColorDist.toFixed(1)),
+            accepted,
+            matchType: accepted ? matchType : 'REJECTED',
+            rejectReason,
+          });
+        }
       }
     }
 
@@ -657,8 +774,14 @@ export class CatalogVisualIndexService {
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
 
+    const topDiagnostics = diagByProduct
+      ? Array.from(diagByProduct.values())
+          .sort((a, b) => (b.score - a.score) || (b.combo - a.combo))
+          .slice(0, 10)
+      : undefined;
+
     const matchMs = Math.round((performance.now() - tMatchStart) * 10) / 10;
-    return { matches: sorted, queryFeatures, preprocessMs, matchMs };
+    return { matches: sorted, queryFeatures, preprocessMs, matchMs, topDiagnostics };
   }
 }
 

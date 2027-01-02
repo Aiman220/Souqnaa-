@@ -41,6 +41,7 @@ export class VisualSearchService {
       cityId?: string;
       requestId?: string;
       signal?: AbortSignal;
+      includeDiagnostics?: boolean;
     }
   ): Promise<VisualSearchResult> {
     const tStart = performance.now();
@@ -122,6 +123,8 @@ export class VisualSearchService {
       page,
       serviceableStoreIds: options.serviceableStoreIds,
       signal: options.signal,
+      requestId: options.requestId,
+      includeDiagnostics: options.includeDiagnostics,
     };
 
     // 3. Execute against active visual search provider

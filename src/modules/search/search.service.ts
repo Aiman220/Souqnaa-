@@ -9,7 +9,10 @@ import {
   getSearchTokensWithAliases,
   findTypoCorrections,
   isTypoMatch,
+  getArabicSearchVariants,
+  isGarbageSearchQuery,
   CANONICAL_VOCABULARY,
+  SMART_KEYWORD_EXPANSIONS,
 } from './utils/arabic-normalizer.util';
 
 export interface SearchParams {
@@ -465,176 +468,428 @@ export class SearchService {
   }
 
   /**
-   * Fast, multi-source autocomplete suggestions with ranking and Redis caching.
+   * Computes a deterministic relevance rank for an autocomplete suggestion candidate.
+   * Priority:
+   * 1. Exact match (+1000)
+   * 2. Normalized prefix match (+600) or word-boundary prefix match (+380)
+   * 3. Substring match (+180) / typo match (+100)
+   * 4. Search frequency boost (up to +150)
+   * 5. Product availability (+120 in stock / -80 out of stock)
+   * 6. Popularity (soldCount, rating, featured)
+   * 7. Smart keyword / type clarity tie-breaker
    */
-  async getSuggestions(query: string, userId?: string, destination?: CustomerDestination | null): Promise<SuggestionItem[]> {
-    const raw = (query || '').trim();
-    if (raw.length === 0) return [];
+  private scoreSuggestionCandidate(
+    candidateText: string,
+    normalizedQuery: string,
+    type: SuggestionItem['type'],
+    opts?: {
+      searchCount?: number;
+      soldCount?: number;
+      rating?: number;
+      isFeatured?: boolean;
+      inStock?: boolean;
+      isTypoCorrection?: boolean;
+      isExpansion?: boolean;
+    }
+  ): number {
+    const normCandidate = normalizeArabic(candidateText);
+    let score = 0;
 
-    const normalized = normalizeArabic(raw);
-    const cacheKey = destination?.cityId
-      ? `search:suggestions:${normalized}:city:${destination.canonicalCityId || destination.cityId}`
-      : `search:suggestions:${normalized}`;
-
-    // Try Redis cache
-    const cached = await redis.getJson<SuggestionItem[]>(cacheKey);
-    if (cached && cached.length > 0) {
-      return cached;
+    if (normCandidate === normalizedQuery) {
+      score += 1000;
+    } else if (normCandidate.startsWith(normalizedQuery)) {
+      score += 600;
+      // Slightly prefer concise completions closest to the prefix
+      score += Math.max(0, 60 - Math.max(0, normCandidate.length - normalizedQuery.length));
+    } else if (normCandidate.split(/\s+/).some(w => w.startsWith(normalizedQuery))) {
+      score += 380;
+    } else if (normCandidate.includes(normalizedQuery)) {
+      score += 180;
+    } else if (opts?.isTypoCorrection) {
+      score += 220;
+    } else if (opts?.isExpansion) {
+      score += 210;
+    } else if (isTypoMatch(normalizedQuery, normCandidate)) {
+      score += 100;
     }
 
-    const suggestions: SuggestionItem[] = [];
-    const seenTexts = new Set<string>();
+    // Search frequency boost (real marketplace demand)
+    if (opts?.searchCount && opts.searchCount > 0) {
+      score += Math.min(opts.searchCount * 8, 150);
+    }
 
-    const addSuggestion = (item: SuggestionItem) => {
-      const lower = item.text.trim().toLowerCase();
-      if (!seenTexts.has(lower) && lower.length > 0) {
-        seenTexts.add(lower);
-        suggestions.push(item);
+    // Availability & popularity signals for products
+    if (type === 'PRODUCT') {
+      if (opts?.inStock === true) {
+        score += 120;
+      } else if (opts?.inStock === false) {
+        score -= 80;
       }
-    };
-
-    // 1. User's Recent Searches (if user is authenticated)
-    if (userId) {
-      const userHistory = await prisma.searchHistory.findMany({
-        where: {
-          userId,
-          query: { contains: raw, mode: 'insensitive' },
-        },
-        orderBy: { updatedAt: 'desc' },
-        take: 3,
-      });
-
-      for (const h of userHistory) {
-        addSuggestion({ text: h.query, type: 'RECENT' });
-      }
+      score += Math.min(opts?.soldCount || 0, 100) * 1.2;
+      score += Math.round((opts?.rating || 0) * 12);
+      if (opts?.isFeatured) score += 40;
+    } else if (type === 'BRAND' || type === 'CATEGORY') {
+      score += 70;
+    } else if (type === 'KEYWORD') {
+      score += opts?.isExpansion ? 95 : 55;
+    } else if (type === 'POPULAR' || type === 'TRENDING') {
+      score += 85;
+    } else if (type === 'RECENT') {
+      score += 140;
     }
 
-    // 2. Typo-corrected suggestion if user typed a misspelling
-    const catalogVocab = await this.getCatalogVocabulary();
-    const typoInfo = findTypoCorrections(raw, catalogVocab);
-    if (typoInfo.hasCorrection && typoInfo.correctedQuery !== normalized) {
-      addSuggestion({
-        text: typoInfo.correctedQuery,
-        type: 'KEYWORD',
-        metadata: { isTypoCorrection: true, original: raw },
-      });
-    }
+    return score;
+  }
 
-    // 3. Matching Brands
-    const brands = await prisma.brand.findMany({
-      where: {
-        isActive: true,
-        OR: [
-          { nameAr: { contains: raw, mode: 'insensitive' } },
-          { nameEn: { contains: raw, mode: 'insensitive' } },
-        ],
-      },
-      select: { id: true, nameAr: true, nameEn: true, slug: true },
-      take: 2,
-    });
+  /**
+   * Collects smart bilingual keyword expansions matching the normalized query prefix or stem.
+   */
+  private getKeywordExpansions(normalizedQuery: string, locale: 'ar' | 'en'): string[] {
+    if (!normalizedQuery || normalizedQuery.length < 1) return [];
+    const results: string[] = [];
+    const isLatinQuery = /^[a-z0-9\s]+$/i.test(normalizedQuery);
 
-    for (const b of brands) {
-      const brandText = b.nameAr || b.nameEn;
-      addSuggestion({
-        text: brandText,
-        type: 'BRAND',
-        id: b.id,
-        metadata: { slug: b.slug },
-      });
-    }
+    for (const [seed, expansions] of Object.entries(SMART_KEYWORD_EXPANSIONS)) {
+      const seedMatches =
+        seed === normalizedQuery ||
+        seed.startsWith(normalizedQuery) ||
+        (normalizedQuery.length >= 2 && normalizedQuery.startsWith(seed));
 
-    // 4. Matching Categories
-    const categories = await prisma.category.findMany({
-      where: {
-        isActive: true,
-        OR: [
-          { nameAr: { contains: raw, mode: 'insensitive' } },
-          { nameEn: { contains: raw, mode: 'insensitive' } },
-        ],
-      },
-      select: { id: true, nameAr: true, nameEn: true, slug: true },
-      take: 2,
-    });
+      if (!seedMatches) continue;
 
-    for (const c of categories) {
-      const catText = c.nameAr || c.nameEn;
-      addSuggestion({
-        text: catText,
-        type: 'CATEGORY',
-        id: c.id,
-        metadata: { slug: c.slug },
-      });
-    }
+      for (const phrase of expansions) {
+        const isPhraseLatin = /^[a-z0-9\s'’-]+$/i.test(phrase);
+        // Prefer phrases matching user's typed script when query has letters, else locale
+        if (isLatinQuery && !isPhraseLatin) continue;
+        if (!isLatinQuery && isPhraseLatin && locale !== 'en') continue;
 
-    // 5. Matching Product Names
-    const productWhere: any = {
-      isActive: true,
-      isSuspended: false,
-      OR: [
-        { nameAr: { contains: raw, mode: 'insensitive' } },
-        { nameEn: { contains: raw, mode: 'insensitive' } },
-      ],
-    };
-
-    const isCityDiscoveryActive = await remoteConfigService.isFeatureActive('city_based_product_discovery', {
-      userId,
-    });
-    let skipProductSuggestions = false;
-    if (isCityDiscoveryActive && destination) {
-      if (!destination.isSupported) {
-        skipProductSuggestions = true;
-      } else {
-        const serviceableStoreIds = await deliveryServiceabilityService.getServiceableStoreIds(destination);
-        if (serviceableStoreIds.size === 0) {
-          skipProductSuggestions = true;
-        } else {
-          productWhere.storeId = { in: Array.from(serviceableStoreIds) };
+        const normPhrase = normalizeArabic(phrase);
+        if (
+          normPhrase.startsWith(normalizedQuery) ||
+          normPhrase.includes(normalizedQuery) ||
+          seed === normalizedQuery
+        ) {
+          results.push(phrase);
         }
       }
     }
 
-    const products = skipProductSuggestions
-      ? []
-      : await prisma.product.findMany({
-          where: productWhere,
-          select: { id: true, nameAr: true, nameEn: true, price: true, slug: true },
-          take: 6,
+    return results;
+  }
+
+  /**
+   * Fast, multi-source autocomplete suggestions with parallel DB queries,
+   * Arabic normalization, smart keyword expansion, deterministic ranking,
+   * and safe per-user separation (user RECENT history is NEVER stored in shared Redis).
+   */
+  async getSuggestions(
+    query: string,
+    userId?: string,
+    destination?: CustomerDestination | null,
+    options?: { limit?: number; locale?: 'ar' | 'en' }
+  ): Promise<SuggestionItem[]> {
+    const raw = (query || '').trim();
+    if (raw.length === 0) return [];
+
+    const maxLimit = Math.min(Math.max(options?.limit ?? 10, 1), 10);
+    const locale: 'ar' | 'en' = options?.locale === 'en' ? 'en' : 'ar';
+    const normalized = normalizeArabic(raw);
+    if (!normalized || /^[^\p{L}\p{N}]+$/u.test(normalized)) return [];
+    if (normalized.length >= 3 && isGarbageSearchQuery(normalized)) return [];
+
+    const cityKey = destination?.cityId
+      ? `:city:${destination.canonicalCityId || destination.cityId}`
+      : '';
+    const cacheKey = `search:suggestions:v2:${locale}:${normalized}${cityKey}`;
+
+    const variants = getArabicSearchVariants(raw);
+    const nameOrConditions = (fields: ('nameAr' | 'nameEn')[]) =>
+      variants.flatMap(v =>
+        fields.map(field => ({ [field]: { contains: v, mode: 'insensitive' as const } }))
+      );
+
+    // Fetch authenticated user's recent searches SEPARATELY (never cached in shared key)
+    const userHistoryPromise = userId
+      ? prisma.searchHistory
+          .findMany({
+            where: {
+              userId,
+              OR: variants.map(v => ({ query: { contains: v, mode: 'insensitive' } })),
+            },
+            orderBy: { updatedAt: 'desc' },
+            take: 3,
+            select: { query: true },
+          })
+          .catch(() => [] as { query: string }[])
+      : Promise.resolve([] as { query: string }[]);
+
+    // Try shared Redis cache first (catalog/keyword suggestions only)
+    const cachedSharedPromise = redis.getJson<SuggestionItem[]>(cacheKey);
+
+    const [userHistory, cachedShared] = await Promise.all([
+      userHistoryPromise,
+      cachedSharedPromise,
+    ]);
+
+    let sharedSuggestions: SuggestionItem[];
+
+    if (cachedShared && Array.isArray(cachedShared) && cachedShared.length > 0) {
+      sharedSuggestions = cachedShared;
+    } else {
+      const productWhere: any = {
+        isActive: true,
+        isSuspended: false,
+        store: { isActive: true },
+        OR: nameOrConditions(['nameAr', 'nameEn']),
+      };
+
+      const isCityDiscoveryActive = await remoteConfigService.isFeatureActive(
+        'city_based_product_discovery',
+        { userId }
+      );
+      let skipProductSuggestions = false;
+      if (isCityDiscoveryActive && destination) {
+        if (!destination.isSupported) {
+          skipProductSuggestions = true;
+        } else {
+          const serviceableStoreIds = await deliveryServiceabilityService.getServiceableStoreIds(destination);
+          if (serviceableStoreIds.size === 0) {
+            skipProductSuggestions = true;
+          } else {
+            productWhere.storeId = { in: Array.from(serviceableStoreIds) };
+          }
+        }
+      }
+
+      const since30Days = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+
+      // Run all catalog & frequency queries in parallel for sub-300ms latency
+      const [catalogVocab, brands, categories, products, frequentLogs] = await Promise.all([
+        this.getCatalogVocabulary(),
+        prisma.brand
+          .findMany({
+            where: {
+              isActive: true,
+              OR: nameOrConditions(['nameAr', 'nameEn']),
+            },
+            select: { id: true, nameAr: true, nameEn: true, slug: true },
+            take: 6,
+          })
+          .catch(() => []),
+        prisma.category
+          .findMany({
+            where: {
+              isActive: true,
+              OR: nameOrConditions(['nameAr', 'nameEn']),
+            },
+            select: { id: true, nameAr: true, nameEn: true, slug: true },
+            take: 6,
+          })
+          .catch(() => []),
+        skipProductSuggestions
+          ? Promise.resolve([])
+          : prisma.product
+              .findMany({
+                where: productWhere,
+                select: {
+                  id: true,
+                  nameAr: true,
+                  nameEn: true,
+                  price: true,
+                  slug: true,
+                  soldCount: true,
+                  rating: true,
+                  isFeatured: true,
+                  inventory: { select: { quantity: true } },
+                  variants: { select: { stockQuantity: true }, take: 5 },
+                },
+                orderBy: [{ soldCount: 'desc' }, { rating: 'desc' }, { isFeatured: 'desc' }],
+                take: 12,
+              })
+              .catch(() => []),
+        prisma.searchQueryLog
+          .groupBy({
+            by: ['normalizedQuery'],
+            where: {
+              createdAt: { gte: since30Days },
+              hasResults: true,
+              isVisual: false,
+              OR: [
+                { normalizedQuery: { startsWith: normalized, mode: 'insensitive' } },
+                { normalizedQuery: { contains: normalized, mode: 'insensitive' } },
+              ],
+            },
+            _count: { id: true },
+            orderBy: { _count: { id: 'desc' } },
+            take: 8,
+          })
+          .catch(() => []),
+      ]);
+
+      const frequencyMap = new Map<string, number>();
+      for (const log of frequentLogs) {
+        const key = normalizeArabic(log.normalizedQuery || '');
+        if (key && !isGarbageSearchQuery(key)) {
+          frequencyMap.set(key, (frequencyMap.get(key) || 0) + (log._count?.id || 0));
+        }
+      }
+
+      const scoredCandidates: { item: SuggestionItem; score: number }[] = [];
+      const seenNormTexts = new Set<string>();
+
+      const pushCandidate = (
+        item: SuggestionItem,
+        opts?: Parameters<SearchService['scoreSuggestionCandidate']>[3]
+      ) => {
+        const cleanText = (item.text || '').trim();
+        if (!cleanText || isGarbageSearchQuery(cleanText)) return;
+        const normKey = normalizeArabic(cleanText);
+        if (!normKey || seenNormTexts.has(normKey)) return;
+        seenNormTexts.add(normKey);
+
+        const freqCount = opts?.searchCount ?? frequencyMap.get(normKey) ?? 0;
+        const score = this.scoreSuggestionCandidate(cleanText, normalized, item.type, {
+          ...opts,
+          searchCount: freqCount,
         });
+        scoredCandidates.push({
+          item: { ...item, text: cleanText },
+          score,
+        });
+      };
 
-    for (const p of products) {
-      const pText = p.nameAr || p.nameEn;
-      addSuggestion({
-        text: pText,
-        type: 'PRODUCT',
-        id: p.id,
-        metadata: { price: p.price, slug: p.slug },
-      });
-    }
+      // A. Typo correction candidate
+      const typoInfo = findTypoCorrections(raw, catalogVocab);
+      if (typoInfo.hasCorrection && typoInfo.correctedQuery !== normalized) {
+        pushCandidate(
+          {
+            text: typoInfo.correctedQuery,
+            type: 'KEYWORD',
+            metadata: { isTypoCorrection: true, original: raw },
+          },
+          { isTypoCorrection: true }
+        );
+      }
 
-    // 6. Vocabulary & Brand Prefix Matching
-    const combinedVocab = [...CANONICAL_VOCABULARY, ...catalogVocab];
-    for (const word of combinedVocab) {
-      const normWord = normalizeArabic(word);
-      if (normWord.startsWith(normalized) || isTypoMatch(normalized, normWord)) {
-        addSuggestion({ text: word, type: 'KEYWORD' });
-        if (suggestions.length >= 10) break;
+      // B. Smart bilingual keyword expansions (e.g. هاتف -> هاتف سامسونج، هاتف آيفون...)
+      const expansions = this.getKeywordExpansions(normalized, locale);
+      for (const phrase of expansions) {
+        pushCandidate(
+          {
+            text: phrase,
+            type: 'KEYWORD',
+            metadata: { isExpansion: true },
+          },
+          { isExpansion: true }
+        );
+      }
+
+      // C. Frequent historical marketplace search queries matching prefix/query
+      for (const log of frequentLogs) {
+        const qText = (log.normalizedQuery || '').trim();
+        if (!qText || isGarbageSearchQuery(qText)) continue;
+        pushCandidate(
+          {
+            text: qText,
+            type: 'POPULAR',
+            metadata: { searchCount: log._count?.id || 0 },
+          },
+          { searchCount: log._count?.id || 0 }
+        );
+      }
+
+      // D. Matching Brands
+      for (const b of brands) {
+        const brandText = locale === 'en' ? (b.nameEn || b.nameAr) : (b.nameAr || b.nameEn);
+        pushCandidate({
+          text: brandText,
+          type: 'BRAND',
+          id: b.id,
+          metadata: { slug: b.slug },
+        });
+      }
+
+      // E. Matching Categories
+      for (const c of categories) {
+        const catText = locale === 'en' ? (c.nameEn || c.nameAr) : (c.nameAr || c.nameEn);
+        pushCandidate({
+          text: catText,
+          type: 'CATEGORY',
+          id: c.id,
+          metadata: { slug: c.slug },
+        });
+      }
+
+      // F. Matching Active & Authorized Products (scored by prefix, availability, popularity)
+      for (const p of products) {
+        const pText = locale === 'en' ? (p.nameEn || p.nameAr) : (p.nameAr || p.nameEn);
+        const variantInStock = Array.isArray(p.variants) && p.variants.some((v: any) => (v.stockQuantity || 0) > 0);
+        const invInStock = (p.inventory?.quantity || 0) > 0;
+        const inStock = variantInStock || invInStock;
+        pushCandidate(
+          {
+            text: pText,
+            type: 'PRODUCT',
+            id: p.id,
+            metadata: { price: p.price, slug: p.slug, inStock },
+          },
+          {
+            soldCount: p.soldCount || 0,
+            rating: p.rating || 0,
+            isFeatured: Boolean(p.isFeatured),
+            inStock,
+          }
+        );
+      }
+
+      // G. Vocabulary prefix & alias matching (fallback & breadth)
+      const combinedVocab = [...CANONICAL_VOCABULARY, ...catalogVocab];
+      const isLatinQuery = /^[a-z0-9\s]+$/i.test(normalized);
+      for (const word of combinedVocab) {
+        const normWord = normalizeArabic(word);
+        if (!normWord || seenNormTexts.has(normWord)) continue;
+        const isWordLatin = /^[a-z0-9\s'’-]+$/i.test(word);
+        if (normWord.startsWith(normalized) || (normalized.length >= 3 && isTypoMatch(normalized, normWord))) {
+          if (isLatinQuery === isWordLatin || scoredCandidates.length < 6) {
+            pushCandidate({ text: word, type: 'KEYWORD' });
+          }
+        }
+        if (scoredCandidates.length >= 30) break;
+      }
+
+      // Sort strictly by computed rank score descending
+      scoredCandidates.sort((a, b) => b.score - a.score);
+
+      sharedSuggestions = scoredCandidates.slice(0, 10).map(c => c.item);
+
+      // Cache ONLY shared non-personal suggestions in Redis for 10 minutes
+      if (sharedSuggestions.length > 0) {
+        await redis.setJson(cacheKey, sharedSuggestions, 600);
       }
     }
 
-    // 7. Aliases & Popular Keywords
-    const tokensWithAliases = getSearchTokensWithAliases(raw, catalogVocab);
-    for (const token of tokensWithAliases) {
-      if (token !== raw && token.length >= 2) {
-        addSuggestion({ text: token, type: 'KEYWORD' });
-      }
+    // Merge authenticated user's RECENT searches cleanly at the front (deduplicated)
+    const merged: SuggestionItem[] = [];
+    const finalSeen = new Set<string>();
+
+    for (const h of userHistory) {
+      const clean = (h.query || '').trim();
+      const norm = normalizeArabic(clean);
+      if (!norm || finalSeen.has(norm) || isGarbageSearchQuery(clean)) continue;
+      finalSeen.add(norm);
+      merged.push({ text: clean, type: 'RECENT' });
+      if (merged.length >= 3) break;
     }
 
-    const finalSuggestions = suggestions.slice(0, 10);
+    for (const item of sharedSuggestions) {
+      const norm = normalizeArabic(item.text);
+      if (!norm || finalSeen.has(norm)) continue;
+      finalSeen.add(norm);
+      merged.push(item);
+      if (merged.length >= maxLimit) break;
+    }
 
-    // Cache in Redis for 10 minutes
-    await redis.setJson(cacheKey, finalSuggestions, 600);
-
-    return finalSuggestions;
+    return merged.slice(0, maxLimit);
   }
 
   /**
@@ -679,27 +934,14 @@ export class SearchService {
       take: 15,
     });
 
-    const isGarbageQuery = (q: string) => {
-      const lower = q.toLowerCase().trim();
-      return (
-        lower.length <= 2 ||
-        /\.(png|jpg|jpeg|webp|gif|svg|bmp)$/i.test(lower) ||
-        lower.startsWith('scaled_') ||
-        lower.startsWith('media_') ||
-        lower.startsWith('img_') ||
-        lower.startsWith('photo_') ||
-        lower.includes('sticker')
-      );
-    };
-
     let trending = logs
       .map(l => l.normalizedQuery)
-      .filter(q => q && !isGarbageQuery(q));
+      .filter(q => q && !isGarbageSearchQuery(q) && q.length > 2);
 
     // Fallback to top bestselling product names if search logs are sparse
     if (trending.length < 5) {
       const topProducts = await prisma.product.findMany({
-        where: { isActive: true },
+        where: { isActive: true, isSuspended: false, store: { isActive: true } },
         orderBy: [{ soldCount: 'desc' }, { rating: 'desc' }],
         select: { nameAr: true, nameEn: true },
         take: 10,
@@ -707,7 +949,7 @@ export class SearchService {
 
       for (const p of topProducts) {
         const title = p.nameAr || p.nameEn;
-        if (title && !trending.includes(title) && !isGarbageQuery(title)) {
+        if (title && !trending.includes(title) && !isGarbageSearchQuery(title)) {
           trending.push(title);
         }
       }
@@ -722,29 +964,108 @@ export class SearchService {
   }
 
   /**
-   * Popular long-term keywords from catalog and historical patterns.
+   * Popular long-term keywords prioritized from real search logs, categories,
+   * brands, and featured/bestselling catalog items. Concise & rotating-hint friendly.
    */
-  async getPopularKeywords(): Promise<string[]> {
-    const cacheKey = 'search:popular:keywords';
+  async getPopularKeywords(locale: 'ar' | 'en' = 'ar'): Promise<string[]> {
+    const safeLocale: 'ar' | 'en' = locale === 'en' ? 'en' : 'ar';
+    const cacheKey = `search:popular:keywords:v2:${safeLocale}`;
     const cached = await redis.getJson<string[]>(cacheKey);
     if (cached && cached.length > 0) {
       return cached;
     }
 
-    const products = await prisma.product.findMany({
-      where: { isActive: true },
-      orderBy: [{ isFeatured: 'desc' }, { soldCount: 'desc' }, { createdAt: 'desc' }],
-      select: { nameAr: true, nameEn: true },
-      take: 10,
-    });
+    const since30Days = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const [topLogs, categories, brands, products] = await Promise.all([
+      prisma.searchQueryLog
+        .groupBy({
+          by: ['normalizedQuery'],
+          where: {
+            createdAt: { gte: since30Days },
+            hasResults: true,
+            isVisual: false,
+          },
+          _count: { id: true },
+          orderBy: { _count: { id: 'desc' } },
+          take: 10,
+        })
+        .catch(() => []),
+      prisma.category
+        .findMany({
+          where: { isActive: true },
+          orderBy: { sortOrder: 'asc' },
+          select: { nameAr: true, nameEn: true },
+          take: 6,
+        })
+        .catch(() => []),
+      prisma.brand
+        .findMany({
+          where: { isActive: true },
+          select: { nameAr: true, nameEn: true },
+          take: 4,
+        })
+        .catch(() => []),
+      prisma.product
+        .findMany({
+          where: { isActive: true, isSuspended: false, store: { isActive: true } },
+          orderBy: [{ isFeatured: 'desc' }, { soldCount: 'desc' }, { createdAt: 'desc' }],
+          select: { nameAr: true, nameEn: true },
+          take: 8,
+        })
+        .catch(() => []),
+    ]);
 
-    const popular = products
-      .map(p => p.nameAr || p.nameEn)
-      .filter(Boolean)
-      .slice(0, 8);
+    const seen = new Set<string>();
+    const popular: string[] = [];
 
-    await redis.setJson(cacheKey, popular, 1800); // 30 minutes
-    return popular;
+    const addKeyword = (term?: string | null) => {
+      if (!term) return;
+      const clean = term.trim().replace(/\s+/g, ' ');
+      if (!clean || clean.length < 2 || clean.length > 36 || isGarbageSearchQuery(clean)) return;
+      const norm = normalizeArabic(clean);
+      if (!norm || seen.has(norm)) return;
+      seen.add(norm);
+      popular.push(clean);
+    };
+
+    // 1. Real frequent searches (matching script preference lightly)
+    for (const log of topLogs) {
+      const q = (log.normalizedQuery || '').trim();
+      const isLatin = /^[a-z0-9\s]+$/i.test(q);
+      if ((safeLocale === 'en' && isLatin) || (safeLocale === 'ar' && !isLatin)) {
+        addKeyword(q);
+      }
+      if (popular.length >= 4) break;
+    }
+
+    // 2. Concise active categories
+    for (const c of categories) {
+      addKeyword(safeLocale === 'en' ? (c.nameEn || c.nameAr) : (c.nameAr || c.nameEn));
+      if (popular.length >= 7) break;
+    }
+
+    // 3. Popular brands
+    for (const b of brands) {
+      addKeyword(safeLocale === 'en' ? (b.nameEn || b.nameAr) : (b.nameAr || b.nameEn));
+      if (popular.length >= 9) break;
+    }
+
+    // 4. Featured/bestselling products (fallback if sparse)
+    for (const p of products) {
+      const rawTitle = safeLocale === 'en' ? (p.nameEn || p.nameAr) : (p.nameAr || p.nameEn);
+      // Keep hint-sized phrasing
+      const concise = rawTitle && rawTitle.length > 32
+        ? rawTitle.split(/\s+/).slice(0, 4).join(' ')
+        : rawTitle;
+      addKeyword(concise);
+      if (popular.length >= 10) break;
+    }
+
+    const result = popular.slice(0, 10);
+    if (result.length > 0) {
+      await redis.setJson(cacheKey, result, 1800); // 30 minutes
+    }
+    return result;
   }
 
   /**

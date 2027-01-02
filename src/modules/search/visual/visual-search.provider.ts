@@ -1,8 +1,8 @@
 import { prisma } from '../../../database/prisma';
 import { formatProductsForClient } from '../../../utils/product-formatter.util';
 import { getSearchTokensWithAliases } from '../utils/arabic-normalizer.util';
-import { catalogVisualIndexService } from './catalog-visual-index.service';
-import { VisualFeatureVector } from './image-hasher.util';
+import { catalogVisualIndexService, CandidateDiagnostic, VISUAL_MATCH_THRESHOLDS } from './catalog-visual-index.service';
+import { VisualFeatureVector, VISUAL_FEATURE_VERSION } from './image-hasher.util';
 
 export interface VisualSearchContext {
   buffer?: Buffer;
@@ -18,6 +18,8 @@ export interface VisualSearchContext {
   page?: number;
   serviceableStoreIds?: string[];
   signal?: AbortSignal;
+  requestId?: string;
+  includeDiagnostics?: boolean;
 }
 
 export interface VisualSearchResult {
@@ -96,13 +98,19 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
     let queryFeatures: VisualFeatureVector | undefined;
     let preprocessMs = 0;
     let matchMs = 0;
+    let topDiagnostics: CandidateDiagnostic[] | undefined;
     let visualMatches: Array<{
       productId: string;
       score: number;
       distance: number;
       isExactMatch: boolean;
       matchType: 'EXACT' | 'SIMILAR' | 'RELATED';
+      method?: string;
     }> = [];
+
+    const diagEnabled =
+      Boolean(context.includeDiagnostics) ||
+      (process.env.VISUAL_SEARCH_DIAGNOSTICS === 'true' && process.env.NODE_ENV !== 'production');
 
     // 1. Real Visual Image Matching against Indexed Catalog Images
     // Fetch a wider candidate pool so downstream visibility/stock/location filters do not starve results
@@ -114,12 +122,14 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
           categoryId: context.categoryId,
           limit: candidateLimit,
           signal: context.signal,
+          collectDiagnostics: diagEnabled,
         }
       );
       visualMatches = visualResult.matches;
       queryFeatures = visualResult.queryFeatures;
       preprocessMs = visualResult.preprocessMs;
       matchMs = visualResult.matchMs;
+      topDiagnostics = visualResult.topDiagnostics;
     }
 
     if (context.signal?.aborted) {
@@ -236,6 +246,12 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
     };
 
     let visualProducts: any[] = [];
+    const dbFilterStats = {
+      candidatesBeforeDb: visualMatches.length,
+      afterVisibilityDb: 0,
+      afterInStock: 0,
+      returnedFinal: 0,
+    };
     if (visualMatches.length > 0) {
       const matchedIds = visualMatches.map(m => m.productId);
       const where: any = {
@@ -243,17 +259,11 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
         id: { in: matchedIds },
       };
 
-      if (context.inStock) {
-        where.OR = [
-          { inventory: { quantity: { gt: 0 } } },
-          { variants: { some: { stockQuantity: { gt: 0 } } } },
-        ];
-      }
-
       const fetchedProducts = await prisma.product.findMany({
         where,
         include: productInclude,
       });
+      dbFilterStats.afterVisibilityDb = fetchedProducts.length;
 
       const productMap = new Map(fetchedProducts.map(p => [p.id, p]));
       for (const m of visualMatches) {
@@ -262,6 +272,7 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
         if (context.inStock && !isProductActuallyInStock(prod)) continue;
         visualProducts.push(prod);
       }
+      dbFilterStats.afterInStock = visualProducts.length;
     }
 
     // 5. Text refinement / explicit text-only query.
@@ -367,6 +378,58 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
     });
 
     const matchMode = hasImage ? (hasText ? 'HYBRID' : 'VISUAL') : 'TEXT';
+    dbFilterStats.returnedFinal = formattedProducts.length;
+
+    const indexStatus = catalogVisualIndexService.getStatus();
+    const metadata: Record<string, any> = {
+      imageProvided: hasImage,
+      mimetype: context.mimetype,
+      matchMode,
+      descriptorVersion: VISUAL_FEATURE_VERSION,
+      totalMatched,
+      page,
+      limit,
+      hasMore: offset + pagedProducts.length < totalMatched,
+      visualMatchesCount: visualProducts.length,
+      textMatchesCount: textProducts.length,
+      hasExactMatch: Boolean(bestMatch),
+      noVisualMatches: hasImage && visualProducts.length === 0,
+      closestDistance: visualMatches[0]?.distance,
+      highestScore: visualMatches[0]?.score,
+      dominantColor: queryFeatures?.dominantColor,
+      timingMs: {
+        preprocessMs,
+        matchMs,
+        dbMs,
+      },
+    };
+
+    if (diagEnabled) {
+      const diagPayload = {
+        requestId: context.requestId,
+        querySha256: queryFeatures?.sha256?.slice(0, 16),
+        imageFormat: queryFeatures?.format,
+        imageDimensions:
+          queryFeatures?.width && queryFeatures?.height
+            ? `${queryFeatures.width}x${queryFeatures.height}`
+            : undefined,
+        descriptorVersion: VISUAL_FEATURE_VERSION,
+        indexVersion: indexStatus.lastIndexedAt,
+        indexedImagesCount: indexStatus.indexedImagesCount,
+        indexedProductsCount: indexStatus.indexedProductsCount,
+        candidateCount: visualMatches.length,
+        matchMode,
+        thresholds: VISUAL_MATCH_THRESHOLDS,
+        topCandidates: topDiagnostics || [],
+        dbFiltering: dbFilterStats,
+        returnedProductIds: formattedProducts.map((p: any) => p.id),
+      };
+      console.log('[VisualSearchDiag]', JSON.stringify(diagPayload));
+      // Only attach diagnostics payload to response when caller explicitly authorized (ADMIN + flag)
+      if (context.includeDiagnostics) {
+        metadata._diagnostics = diagPayload;
+      }
+    }
 
     return {
       queryId,
@@ -377,27 +440,7 @@ export class RuleBasedVisualSearchProvider implements IVisualSearchProvider {
       bestMatch,
       similarProducts,
       products: formattedProducts,
-      metadata: {
-        imageProvided: hasImage,
-        mimetype: context.mimetype,
-        matchMode,
-        totalMatched,
-        page,
-        limit,
-        hasMore: offset + pagedProducts.length < totalMatched,
-        visualMatchesCount: visualProducts.length,
-        textMatchesCount: textProducts.length,
-        hasExactMatch: Boolean(bestMatch),
-        noVisualMatches: hasImage && visualProducts.length === 0,
-        closestDistance: visualMatches[0]?.distance,
-        highestScore: visualMatches[0]?.score,
-        dominantColor: queryFeatures?.dominantColor,
-        timingMs: {
-          preprocessMs,
-          matchMs,
-          dbMs,
-        },
-      },
+      metadata,
     };
   }
 }

@@ -204,16 +204,28 @@ router.get('/', searchLimiter, optionalAuth, async (req: Request, res: Response,
 // GET /api/v1/search/suggestions — Instant multi-type typed suggestions
 router.get('/suggestions', searchLimiter, optionalAuth, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { q } = req.query;
+    const { q, limit, locale: queryLocale } = req.query;
     if (!q || String(q).trim().length === 0) {
       return ResponseUtil.success(res, []);
     }
+
+    const parsedLimit = limit !== undefined ? parseInt(String(limit), 10) : 10;
+    const safeLimit = Number.isFinite(parsedLimit)
+      ? Math.min(Math.max(parsedLimit, 1), 10)
+      : 10;
+    const localeHeader = String(req.headers['accept-language'] || '').toLowerCase();
+    const locale: 'ar' | 'en' =
+      String(queryLocale || '').toLowerCase() === 'en' ||
+      (!queryLocale && localeHeader.startsWith('en'))
+        ? 'en'
+        : 'ar';
 
     const destination = await deliveryServiceabilityService.resolveCustomerDestination(req);
     const suggestions = await searchService.getSuggestions(
       String(q),
       req.user?.userId,
-      destination
+      destination,
+      { limit: safeLimit, locale }
     );
 
     ResponseUtil.success(res, suggestions);
@@ -238,7 +250,13 @@ router.get('/trending', async (req: Request, res: Response, next: NextFunction) 
 // GET /api/v1/search/popular — Popular phrases from catalog
 router.get('/popular', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const popular = await searchService.getPopularKeywords();
+    const localeHeader = String(req.headers['accept-language'] || '').toLowerCase();
+    const locale: 'ar' | 'en' =
+      String(req.query.locale || '').toLowerCase() === 'en' ||
+      (!req.query.locale && localeHeader.startsWith('en'))
+        ? 'en'
+        : 'ar';
+    const popular = await searchService.getPopularKeywords(locale);
     ResponseUtil.success(res, popular);
   } catch (error) {
     next(error);
@@ -413,6 +431,13 @@ router.post(
         }
       }
 
+      // Secure staging/admin-only diagnostic output: NEVER exposed to ordinary customers
+      const isDiagEnvEnabled = process.env.VISUAL_SEARCH_DIAGNOSTICS === 'true';
+      const includeDiagnostics =
+        isDiagEnvEnabled &&
+        req.headers['x-visual-debug'] === '1' &&
+        (req.user?.role === 'ADMIN' || process.env.NODE_ENV !== 'production');
+
       const visualResult = await visualSearchService.executeVisualSearch(file, {
         textQuery: textQuery ? String(textQuery).trim() : undefined,
         categoryId: categoryId ? String(categoryId).trim() : undefined,
@@ -426,6 +451,7 @@ router.post(
         cityId: destination?.canonicalCityId || destination?.cityId,
         requestId,
         signal: abortController.signal,
+        includeDiagnostics,
       });
 
       if (abortController.signal.aborted || res.writableEnded) {

@@ -149,6 +149,114 @@ export const CANONICAL_VOCABULARY = Array.from(new Set([
   ...Object.values(MORPHOLOGICAL_PAIRS).flat(),
 ]));
 
+// Intelligent multi-word keyword expansions for Arabic & English autocomplete.
+// Keyed by normalized term; values are clean, customer-friendly search phrases.
+export const SMART_KEYWORD_EXPANSIONS: Record<string, string[]> = {
+  // Phones
+  'هاتف': ['هاتف سامسونج', 'هاتف آيفون', 'هاتف شاومي', 'هاتف هواوي', 'هواتف ذكية'],
+  'هواتف': ['هاتف سامسونج', 'هاتف آيفون', 'هاتف شاومي', 'هواتف ذكية'],
+  'جوال': ['جوال سامسونج', 'جوال آيفون', 'جوال شاومي', 'جوال هواوي'],
+  'جوالات': ['جوال سامسونج', 'جوال آيفون', 'جوال شاومي'],
+  'موبايل': ['موبايل سامسونج', 'موبايل آيفون', 'موبايل شاومي'],
+  'phone': ['Samsung phone', 'iPhone', 'Xiaomi phone', 'Smartphones'],
+  // Watches
+  'ساعه': ['ساعة ذكية', 'ساعة رجالية', 'ساعات نسائية', 'ساعة أطفال'],
+  'ساعات': ['ساعات ذكية', 'ساعات رجالية', 'ساعات نسائية', 'ساعة أطفال'],
+  'watch': ['Smart watch', 'Men watch', 'Women watch', 'Kids watch'],
+  // Samsung / iPhone / Xiaomi
+  'سامسونج': ['سامسونج', 'سامسونج جالكسي', 'سامسونج S25', 'سامسونج S24', 'هاتف سامسونج'],
+  'سامسونغ': ['سامسونج', 'سامسونج جالكسي', 'سامسونج S25'],
+  'samsung': ['Samsung', 'Samsung Galaxy', 'Samsung S25', 'Samsung S24', 'Samsung phone'],
+  'ايفون': ['آيفون', 'آيفون 17', 'آيفون 16', 'آيفون 15 برو', 'كفر آيفون'],
+  'iphone': ['iPhone', 'iPhone 17', 'iPhone 16', 'iPhone 15 Pro', 'iPhone case'],
+  'شاومي': ['شاومي', 'شاومي ريدمي', 'هاتف شاومي', 'ساعة شاومي'],
+  'xiaomi': ['Xiaomi', 'Xiaomi Redmi', 'Xiaomi phone', 'Xiaomi watch'],
+  // Shoes
+  'حذاء': ['حذاء رجالي', 'حذاء رياضي', 'حذاء نسائي', 'أحذية نايك'],
+  'احذيه': ['أحذية رجالية', 'أحذية رياضية', 'أحذية نسائية'],
+  'shoes': ['Men\'s shoes', 'Sports shoes', 'Women\'s shoes', 'Running shoes'],
+  // Perfumes
+  'عطر': ['عطر رجالي', 'عطر نسائي', 'عطور أصلية', 'عطر عود'],
+  'عطور': ['عطور أصلية', 'عطور رجالية', 'عطور نسائية', 'بخور وعود'],
+  'perfume': ['Original perfumes', 'Men perfume', 'Women perfume', 'Oud perfume'],
+  // Audio / Electronics / Accessories
+  'سماعه': ['سماعة بلوتوث', 'سماعة آيفون', 'سماعة ألعاب', 'سماعة لاسلكية'],
+  'سماعات': ['سماعات بلوتوث', 'سماعات أصلية', 'سماعات لاسلكية', 'سماعات ألعاب'],
+  'headphone': ['Bluetooth headphones', 'Wireless earbuds', 'Gaming headset'],
+  'لابتوب': ['لابتوب ديل', 'لابتوب لينوفو', 'لابتوب اتش بي', 'لابتوب ألعاب'],
+  'laptop': ['Dell laptop', 'Lenovo laptop', 'HP laptop', 'Gaming laptop'],
+  'شاحن': ['شاحن سريع', 'شاحن آيفون', 'شاحن لاسلكي', 'شاحن أنكر'],
+  'charger': ['Fast charger', 'iPhone charger', 'Wireless charger', 'Anker charger'],
+  'شاشه': ['شاشة ذكية', 'شاشة سامسونج', 'شاشة تلفزيون'],
+  'شنطه': ['شنطة ظهر', 'شنطة نسائية', 'شنطة لابتوب', 'حقيبة سفر'],
+  'ملابس': ['ملابس رجالية', 'ملابس نسائية', 'ملابس أطفال', 'ملابس رياضية'],
+  'الكترونيات': ['أجهزة إلكترونية', 'هواتف ذكية', 'ساعات ذكية', 'سماعات بلوتوث'],
+  'electronics': ['Electronics', 'Smart phones', 'Smart watches', 'Headphones'],
+};
+
+/**
+ * Generates compact Arabic spelling variants for SQL ILIKE/contains queries
+ * without requiring database extensions or migrations (capped at 4 variants).
+ */
+export function getArabicSearchVariants(raw: string): string[] {
+  const clean = (raw || '').trim();
+  if (!clean) return [];
+
+  const variants = new Set<string>([clean]);
+  const norm = normalizeArabic(clean);
+  if (norm && norm !== clean.toLowerCase()) {
+    variants.add(norm);
+  }
+
+  // Strip definite article 'ال'
+  const stripped = stripArabicPrefix(clean);
+  if (stripped && stripped !== clean) {
+    variants.add(stripped);
+  }
+
+  // Common Alef leading variant (e.g. 'احذية' <-> 'أحذية', 'ايفون' <-> 'آيفون', 'الكترونيات' <-> 'إلكترونيات')
+  if (clean.startsWith('ا')) {
+    variants.add('أ' + clean.slice(1));
+    variants.add('إ' + clean.slice(1));
+    variants.add('آ' + clean.slice(1));
+  } else if (/^[أإآ]/.test(clean)) {
+    variants.add('ا' + clean.slice(1));
+  }
+
+  // Teh Marbuta <-> Heh ending variant (e.g. 'ساعه' <-> 'ساعة')
+  if (clean.endsWith('ه') && clean.length >= 3) {
+    variants.add(clean.slice(0, -1) + 'ة');
+  } else if (clean.endsWith('ة') && clean.length >= 3) {
+    variants.add(clean.slice(0, -1) + 'ه');
+  }
+
+  // Alif Maqsura <-> Yaa ending variant
+  if (clean.endsWith('ي') && clean.length >= 3) {
+    variants.add(clean.slice(0, -1) + 'ى');
+  } else if (clean.endsWith('ى') && clean.length >= 3) {
+    variants.add(clean.slice(0, -1) + 'ي');
+  }
+
+  return Array.from(variants).filter(v => v.length > 0).slice(0, 5);
+}
+
+/**
+ * Filters out image filenames, temp upload artifacts, and meaningless noise queries.
+ */
+export function isGarbageSearchQuery(q: string): boolean {
+  const lower = (q || '').toLowerCase().trim();
+  if (lower.length <= 1) return true;
+  if (/^[^\p{L}\p{N}]+$/u.test(lower)) return true;
+  return (
+    /\.(png|jpg|jpeg|webp|gif|svg|bmp)$/i.test(lower) ||
+    lower.startsWith('scaled_') ||
+    lower.startsWith('media_') ||
+    lower.startsWith('img_') ||
+    lower.startsWith('photo_') ||
+    lower.includes('sticker')
+  );
+}
+
 /**
  * Converts Arabic-Indic and Persian digits to Western ASCII digits.
  * e.g. "ايفون ١٥" -> "ايفون 15"

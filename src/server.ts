@@ -104,6 +104,12 @@ const startServer = async () => {
 🌐 Cloudflare  : ${config.cloudflare.enabled ? 'Active/Proxied' : 'Direct'}
 ---------------------------------------------
       `);
+      // Non-blocking visual search index warm-up (avoids cold-start delay on first photo search)
+      setTimeout(() => {
+        import('./modules/search/visual/catalog-visual-index.service')
+          .then(({ catalogVisualIndexService }) => catalogVisualIndexService.ensureIndex())
+          .catch((err) => console.warn('[VisualIndex] Startup warm-up skipped:', err?.message));
+      }, 2000).unref();
     });
 
     // Graceful Shutdown & Connection Draining (§2)
